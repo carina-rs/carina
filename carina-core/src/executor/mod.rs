@@ -457,7 +457,7 @@ impl AcceptedRequest {
         &self.kind
     }
 
-    pub(crate) fn binding_operation(&self) -> BindingOperation<'_> {
+    pub(crate) fn binding_operation(&self) -> BindingOperation {
         match self.kind() {
             AcceptedRequestKind::Create(_) => BindingOperation::Created,
             AcceptedRequestKind::Update { .. } => BindingOperation::Updated,

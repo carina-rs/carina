@@ -1751,9 +1751,7 @@ mod process_basic_result_tests {
             }
         };
         let mut initial = empty_execution_result();
-        initial
-            .bindings
-            .protect_for_test(&id, &history, &desired, Default::default());
+        initial.bindings.protect_for_test(&id, &history, &desired);
         let (mut accumulator, _) = ExecutionAccumulator::new(initial);
         let schemas = crate::schema::SchemaRegistry::new();
         let mut failed = HashSet::new();
@@ -2174,12 +2172,40 @@ mod assert_known_attribute_tests {
                     crate::value::json_to_dsl_value(&observed).unwrap().unwrap(),
                 )],
             );
-            let ignored = std::collections::BTreeSet::from([attribute.to_owned()]);
+            let mut resource: Resource = Resource::from_id(state.id.clone()).with_root_binding("r");
+            resource.attributes = desired.clone().into_iter().collect();
+            resource.directives.ignore_changes =
+                vec![crate::resource::ParsedIgnorePath::new(vec![
+                    crate::resource::ParsedIgnorePathSegment::Attribute(attribute.into()),
+                ])];
+            use crate::schema::{
+                PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
+            };
+            let value_type = PatternAttributeType::map(PatternAttributeType::string());
+            let value_type = if attribute == "rules" {
+                PatternAttributeType::list(value_type)
+            } else {
+                value_type
+            };
+            let mut schemas = crate::schema::SchemaRegistry::new();
+            schemas.insert(
+                &state.id.provider,
+                PatternResourceSchema::new(&state.id.resource_type)
+                    .attribute(PatternAttributeSchema::optional(attribute, value_type).build())
+                    .validate()
+                    .unwrap(),
+            );
+            let resource =
+                crate::resource::ResolvedResource::resolve_raw_fixture(resource, &schemas).unwrap();
+            let rows = HashMap::from([(state.id.clone(), history)]);
             for binding in ["r", "w"] {
-                let mut bindings =
-                    crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default());
-                let attributes = SecretPreservingAttributes::from_planned_values(&desired);
-                bindings.protect_for_test(&state.id, &history, &attributes, ignored.clone());
+                let mut bindings = crate::binding_index::ExecutionBindings::new(
+                    ResolvedBindings::default(),
+                    std::slice::from_ref(&resource),
+                    &crate::plan::Plan::new(),
+                    Some(&rows),
+                    &schemas,
+                );
                 bindings.record_applied(
                     Some("r"),
                     &SecretPreservingAttributes::from_planned_values(&desired),

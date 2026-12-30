@@ -2469,7 +2469,7 @@ impl SecretPreservingAttributes {
     }
 }
 
-/// Owns one table of resource facts, built before execution.
+/// Owns one table of configured resource facts, built before execution.
 /// Updates and waits read it to stay consistent; callers state only what happened.
 #[derive(Debug, Clone)]
 pub struct ExecutionBindings {
@@ -2504,12 +2504,11 @@ impl ReferenceFacts {
     }
 }
 
-/// The operation that produced a resource observation; never a trust judgement.
+/// The write that produced a resource observation; never a trust judgement.
 #[derive(Clone, Copy)]
-pub enum BindingOperation<'a> {
+pub enum BindingOperation {
     Created,
     Updated,
-    TakenOver { from: Option<&'a ResourceId> },
 }
 
 impl std::ops::Deref for ExecutionBindings {
@@ -2527,11 +2526,7 @@ impl ExecutionBindings {
         rows: Option<&dyn crate::value::BindingState>,
         schemas: &crate::schema::SchemaRegistry,
     ) -> Self {
-        let mut resources: HashMap<_, _> = rows
-            .into_iter()
-            .flat_map(|rows| rows.observation_rows())
-            .map(|(id, row)| (id, ReferenceFacts::from_row(row)))
-            .collect();
+        let mut resources = HashMap::new();
         for resource in managed {
             let mut facts = crate::value::observation_history_for_plan(plan, rows, &resource.id)
                 .map(ReferenceFacts::from_row)
@@ -2574,18 +2569,19 @@ impl ExecutionBindings {
         id: &ResourceId,
         row: &crate::provider::PersistedAttributes,
         configured: &SecretPreservingAttributes,
-        untrusted: BTreeSet<String>,
     ) {
         self.resources.insert(
             id.clone(),
             ReferenceFacts {
                 configured: configured.clone(),
-                untrusted,
                 ..ReferenceFacts::from_row(row)
             },
         );
     }
 
+    /// Publish a configured resource after a write using the pre-execution table.
+    /// Provider values win unless recorded protection requires keeping former
+    /// secrets out of references. Creates discard that protection.
     pub fn record_applied<P: crate::resource::StateValueLeaf>(
         &mut self,
         binding: Option<&str>,
@@ -2593,24 +2589,11 @@ impl ExecutionBindings {
         state: &State<P>,
         completeness: BindingCompleteness,
         schemas: &crate::schema::SchemaRegistry,
-        operation: BindingOperation<'_>,
+        operation: BindingOperation,
     ) {
-        let protection = match operation {
-            BindingOperation::Created => Some(BTreeMap::new()),
-            BindingOperation::Updated => None,
-            BindingOperation::TakenOver { from } => Some(
-                self.resources
-                    .get(from.unwrap_or(&state.id))
-                    .map(|facts| facts.protection.clone())
-                    .unwrap_or_default(),
-            ),
-        };
         let facts = self.resources.entry(state.id.clone()).or_default();
-        if let Some(protection) = protection {
-            facts.protection = protection;
-        }
-        if matches!(operation, BindingOperation::TakenOver { .. }) {
-            facts.untrusted.extend(facts.protection.keys().cloned());
+        if matches!(operation, BindingOperation::Created) {
+            facts.protection.clear();
         }
         facts.configured = attributes.clone();
         self.record_observation(
@@ -8116,13 +8099,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 ], "description": "b"
             })),
         );
-        let ignored = BTreeSet::new();
         let mut bindings = ExecutionBindings::for_test(ResolvedBindings::default());
         bindings.protect_for_test(
             &state.id,
             &history,
             &SecretPreservingAttributes::from_planned_values(&desired),
-            ignored.clone(),
         );
         bindings.record_applied(
             Some("r"),
@@ -8228,55 +8209,6 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     }
 
     #[test]
-    fn takeover_then_wait_keeps_protection_from_origin() {
-        let from = ResourceId::with_provider_identity("mock", "test.Item", "old", None);
-        let id = ResourceId::with_provider_identity("mock", "test.Item", "r", None);
-        let history = binding_history(serde_json::json!({"comment": old_binding_secret()}));
-        let observed =
-            serde_json::json!({"comment": "EXAMPLEoldsecret", "identifier": "provider-id"});
-        let state = State::existing(id.clone(), binding_fixture_attributes(observed.clone()));
-        for configured in [true, false] {
-            let desired = if configured {
-                serde_json::json!({"comment": "n"})
-            } else {
-                serde_json::json!({})
-            };
-            let desired = SecretPreservingAttributes::from_planned_values(
-                &binding_fixture_attributes(desired),
-            );
-            let mut bindings = ExecutionBindings::for_test(ResolvedBindings::default());
-            bindings.protect_for_test(
-                &from,
-                &history,
-                &SecretPreservingAttributes::default(),
-                BTreeSet::new(),
-            );
-            bindings.record_applied(
-                Some("r"),
-                &desired,
-                &state,
-                BindingCompleteness::Complete,
-                &SchemaRegistry::new(),
-                BindingOperation::TakenOver { from: Some(&from) },
-            );
-            if configured {
-                crate::assert_differ_eq!(
-                    bindings.get("r").unwrap()["comment"],
-                    desired.values()["comment"]
-                );
-            } else {
-                assert!(!bindings.get("r").unwrap().contains_key("comment"));
-                assert!(bindings.reference_was_withheld(&AccessPath::root("r", "comment")));
-            }
-            crate::assert_differ_eq!(
-                bindings.get("r").unwrap()["identifier"],
-                state.attributes["identifier"].to_snapshot()
-            );
-            assert_wait_matches_recorded_binding(bindings, observed.clone());
-        }
-    }
-
-    #[test]
     fn wait_after_unignored_update_uses_provider_value_without_old_protection() {
         let history = binding_history(serde_json::json!({"comment": old_binding_secret()}));
         let ignored = BTreeSet::new();
@@ -8310,23 +8242,18 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     fn wait_before_any_in_run_record_uses_persisted_protection() {
         let history = binding_history(serde_json::json!({"comment": old_binding_secret()}));
         let mut bindings = ResolvedBindings::default();
-        bindings.set(
-            "r",
-            binding_fixture_attributes(serde_json::json!({"comment": "n"})),
-            BindingValueSource::Managed,
-        );
+        let desired = binding_fixture_attributes(serde_json::json!({"comment": "n"}));
+        bindings.set("r", desired.clone(), BindingValueSource::Managed);
         let state = State::existing(
             ResourceId::with_provider_identity("mock", "test.Item", "r", None),
             binding_fixture_attributes(serde_json::json!({"comment": "EXAMPLEoldsecret"})),
         );
-        let configured =
-            SecretPreservingAttributes::from_planned_values(bindings.get("r").unwrap());
-        let mut bindings = ExecutionBindings::for_test(bindings);
-        bindings.protect_for_test(
-            &state.id,
+        let mut bindings = recorded_binding_fixture(
+            bindings,
+            desired,
             &history,
-            &configured,
-            BTreeSet::from(["comment".into()]),
+            &BTreeSet::from(["comment".into()]),
+            &SchemaRegistry::new(),
         );
         bindings
             .record_wait("w", &absolute_binding("r"), &state, &SchemaRegistry::new())
@@ -8353,12 +8280,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 BindingValueSource::Managed,
             );
             let mut bindings = ExecutionBindings::for_test(raw);
-            bindings.protect_for_test(
-                &id,
-                &history,
-                &SecretPreservingAttributes::default(),
-                BTreeSet::new(),
-            );
+            bindings.protect_for_test(&id, &history, &SecretPreservingAttributes::default());
             let state = State::existing(id.clone(), binding_fixture_attributes(observed));
             bindings
                 .record_wait("w", &absolute_binding("r"), &state, &SchemaRegistry::new())
@@ -8389,12 +8311,17 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 } else {
                     BTreeMap::new()
                 };
-                let mut bindings = ExecutionBindings::for_test(ResolvedBindings::default());
-                bindings.protect_for_test(
-                    &state.id,
+                let ignored = if configured {
+                    BTreeSet::from(["comment".into()])
+                } else {
+                    BTreeSet::new()
+                };
+                let mut bindings = recorded_binding_fixture(
+                    ResolvedBindings::default(),
+                    desired.clone(),
                     &history,
-                    &SecretPreservingAttributes::from_planned_values(&desired),
-                    BTreeSet::from(["comment".into()]),
+                    &ignored,
+                    &SchemaRegistry::new(),
                 );
                 bindings.record_applied(
                     Some("r"),
@@ -8479,25 +8406,13 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         ignored: &BTreeSet<String>,
         schemas: &SchemaRegistry,
     ) -> ExecutionBindings {
-        let desired_values = SecretPreservingAttributes::from_planned_values(
-            &binding_fixture_attributes(desired.clone()),
+        let mut bindings = recorded_binding_fixture(
+            ResolvedBindings::default(),
+            binding_fixture_attributes(desired.clone()),
+            history,
+            ignored,
+            schemas,
         );
-        let id = ResourceId::with_provider_identity("mock", "test.Item", "r", None);
-        let mut bindings = ExecutionBindings::for_test(ResolvedBindings::default());
-        let mut untrusted = ignored.clone();
-        if let Some(schema) = schemas.get(
-            &id.provider,
-            &id.resource_type,
-            crate::schema::SchemaKind::Resource,
-        ) {
-            untrusted.extend(
-                schema
-                    .effective_attributes()
-                    .filter(|a| a.keyed_partial_update().is_some())
-                    .map(|a| a.name().to_owned()),
-            );
-        }
-        bindings.protect_for_test(&id, history, &desired_values, untrusted);
         record_binding_fixture_into(
             &mut bindings,
             desired,
@@ -8508,11 +8423,56 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         bindings
     }
 
+    fn recorded_binding_fixture(
+        bindings: ResolvedBindings,
+        desired: BTreeMap<String, Value>,
+        history: &crate::provider::PersistedAttributes,
+        ignored: &BTreeSet<String>,
+        schemas: &SchemaRegistry,
+    ) -> ExecutionBindings {
+        use crate::resource::{ParsedIgnorePath, ParsedIgnorePathSegment, ResolvedResource};
+
+        let mut resource: crate::resource::Resource =
+            crate::resource::Resource::with_provider("mock", "test.Item", "r", None)
+                .with_root_binding("r");
+        resource.attributes = desired.into_iter().collect();
+        resource.directives.ignore_changes = ignored
+            .iter()
+            .map(|key| ParsedIgnorePath::new(vec![ParsedIgnorePathSegment::Attribute(key.clone())]))
+            .collect();
+        let mut schemas = schemas.clone();
+        if schemas.get_for(&resource).is_none() && !ignored.is_empty() {
+            let string = PatternAttributeType::string;
+            let mut schema = PatternResourceSchema::new("test.Item");
+            for key in ignored {
+                let value_type = match key.as_str() {
+                    "config" => PatternAttributeType::map(PatternAttributeType::map(string())),
+                    "tags" => PatternAttributeType::map(string()),
+                    "rules" => PatternAttributeType::list(PatternAttributeType::map(string())),
+                    "comment" => string(),
+                    _ => panic!("missing fixture schema for {key}"),
+                };
+                schema =
+                    schema.attribute(PatternAttributeSchema::optional(key, value_type).build());
+            }
+            schemas.insert("mock", schema.validate().unwrap());
+        }
+        let resource = ResolvedResource::resolve_raw_fixture(resource, &schemas).unwrap();
+        let rows = HashMap::from([(resource.id.clone(), history.clone())]);
+        ExecutionBindings::new(
+            bindings,
+            &[resource],
+            &crate::plan::Plan::new(),
+            Some(&rows),
+            &schemas,
+        )
+    }
+
     fn record_binding_fixture_into(
         bindings: &mut ExecutionBindings,
         desired: serde_json::Value,
         observed: serde_json::Value,
-        operation: BindingOperation<'_>,
+        operation: BindingOperation,
         schemas: &SchemaRegistry,
     ) {
         let desired =

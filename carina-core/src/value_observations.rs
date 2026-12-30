@@ -7,13 +7,20 @@ use crate::resource::{Current, ResourceId, SnapshotState};
 
 /// Binding annotation uses a separate lookup and never mints output products.
 pub trait BindingState {
-    fn observation_rows(
-        &self,
-    ) -> Box<dyn Iterator<Item = (ResourceId, &crate::provider::PersistedAttributes)> + '_>;
     fn observation_attributes(
         &self,
         id: &ResourceId,
     ) -> Option<&crate::provider::PersistedAttributes>;
+}
+
+#[cfg(test)]
+impl BindingState for HashMap<ResourceId, crate::provider::PersistedAttributes> {
+    fn observation_attributes(
+        &self,
+        id: &ResourceId,
+    ) -> Option<&crate::provider::PersistedAttributes> {
+        self.get(id)
+    }
 }
 
 /// A complete decoded state-file authority. Any crate may decode a complete

@@ -1456,24 +1456,9 @@ pub(super) async fn execute_effects_sequential<
                 attempted_takeovers.insert(resource.id.clone());
                 match outcome {
                     Ok(Some(state)) => {
-                        let attributes =
-                            crate::binding_index::SecretPreservingAttributes::from_planned_values(
-                                &resource.attributes,
-                            );
-                        let from = match action.as_ref() {
-                            DeferredChildAction::Move { edge, .. } => Some(edge.from().as_inner()),
-                            _ => None,
-                        };
                         accumulated.mutate(|result| {
                             result.success_count += 1;
-                            result.bindings.record_applied(
-                                resource.binding.as_ref().map(|binding| binding.as_str()),
-                                &attributes,
-                                &state,
-                                crate::binding_index::BindingCompleteness::Complete,
-                                input.schemas,
-                                crate::binding_index::BindingOperation::TakenOver { from },
-                            );
+                            // Deferred-for children cannot be referenced by configuration, so publish no binding.
                             if let DeferredChildAction::Move { edge, .. } = action.as_ref() {
                                 result.managed_current.remove(edge.from().as_inner());
                             }
