@@ -556,6 +556,10 @@ its `moved` block by hand. Check the last plan before applying: when several cal
 changed, Carina can also match a call to the recorded address of another one, and
 the plan then shows its resources as replaced.
 
+Delete these blocks once they are applied in every environment. If a later edit
+gives the call its old arguments and address back, a block that is still there
+can move the resource the wrong way, and `carina plan` then stops with an error.
+
 `carina apply` of a saved plan cannot print blocks for such a call, because the
 plan file does not record the current address. It asks you to run `carina plan`
 instead.
