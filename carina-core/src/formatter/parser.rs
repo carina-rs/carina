@@ -1,6 +1,5 @@
 //! Pest parser for the formatter grammar
 
-use crate::parser::ParseErrorLeaf;
 use pest::Parser;
 use pest_derive::Parser;
 
@@ -98,24 +97,21 @@ pub(super) fn parse_rule_for_test(
     parse_rule(rule, source, None)
 }
 
-/// Reuse the main parser's dedicated syntax diagnostic before formatting.
+/// Reject every canonical syntax error before formatting.
 /// Consult the authored source so heredoc preprocessing cannot shift its position.
 pub(super) fn parse_preprocessed(
     source: &crate::heredoc::PreprocessResult,
 ) -> Result<pest::iterators::Pairs<'_, Rule>, FormatParseError> {
     let syntax = crate::parser::preprocess_file(source.authored_source())
         .and_then(|file| file.parse().map(|_| ()));
-    if let Err(
-        error @ crate::parser::ParseError::Leaf(ParseErrorLeaf::RequireOutsideArguments { .. }),
-    ) = syntax
-    {
-        let range = error.diagnostic_range().expect("syntax keyword range");
+    if let Err(error) = syntax {
+        let range = error.diagnostic_range().expect("syntax error range");
         return Err(FormatParseError {
             message: error
                 .diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
                 .into_iter()
                 .next()
-                .expect("one require keyword diagnostic")
+                .expect("one syntax diagnostic")
                 .message()
                 .to_owned(),
             line: range.start_line,
@@ -128,6 +124,73 @@ pub(super) fn parse_preprocessed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formatter::{FormatConfig, format};
+
+    #[test]
+    fn format_rejects_canonical_syntax_errors() {
+        for (case, source) in [
+            ("missing colon", "fn f(input String) { 'x' }"),
+            ("missing comma", "fn f(a b) { a }"),
+            ("duplicate comma", "fn f(a,,b) { a }"),
+            ("trailing comma", "fn f(a,) { a }"),
+            (
+                "after heredoc",
+                "let text = <<EOF\nfirst\nsecond\nEOF\nfn f(input String) { 'x' }\n",
+            ),
+            ("protected file", "fn f(input String) { secret('CANARY') }"),
+            ("empty function body", "fn f() {}"),
+            ("empty if body", "if true {}"),
+            ("empty for body", "for x in xs {}"),
+            (
+                "for body with only a let binding",
+                "for x in xs { let a = x }",
+            ),
+            ("if body with only a let binding", "if true { let a = 1 }"),
+            (
+                "function body with only a let binding",
+                "fn f() { let a = 1 }",
+            ),
+        ] {
+            let error = format(source, &FormatConfig::default()).expect_err(case);
+            let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
+            parse(preprocessed.transformed_source())
+                .expect("the formatter grammar must accept the regression fixture");
+            let canonical_error = crate::parser::preprocess_file(source)
+                .and_then(|file| file.parse().map(|_| ()))
+                .expect_err("the canonical parser must reject the regression fixture");
+            let range = canonical_error.diagnostic_range().unwrap();
+            let message = canonical_error
+                .diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
+                .into_iter()
+                .next()
+                .unwrap()
+                .message()
+                .to_owned();
+
+            assert_eq!(error.message, message, "{case}");
+            assert_eq!(
+                (error.line, error.column),
+                (range.start_line, range.start_column),
+                "{case}"
+            );
+            if case == "after heredoc" {
+                assert_eq!(error.line, 5, "{case}");
+            }
+            assert!(!error.message.contains("CANARY"), "{case}: {error}");
+        }
+    }
+
+    #[test]
+    fn format_accepts_corrected_typed_parameter_and_is_idempotent() {
+        let source = "fn f(input: String) { 'x' }";
+        crate::parser::preprocess_file(source)
+            .and_then(|file| file.parse().map(|_| ()))
+            .expect("the corrected parameter must parse");
+        let config = FormatConfig::default();
+        let formatted = format(source, &config).unwrap();
+        assert_eq!(formatted, "fn f(input: String) {\n  'x'\n}\n");
+        assert_eq!(format(&formatted, &config).unwrap(), formatted);
+    }
 
     #[test]
     fn formatter_admission_rejects_reserved_names_without_the_semantic_parser() {
