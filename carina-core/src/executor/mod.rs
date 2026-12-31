@@ -16,6 +16,8 @@ pub(crate) mod checkpoint;
 mod deferred_dispatch;
 mod delete;
 mod import;
+mod mutation_log;
+pub use mutation_log::{MutationEntry, MutationLog, MutationMark, MutationOperation};
 pub(crate) mod input_discharge;
 pub mod normalized;
 #[cfg(test)]
@@ -208,7 +210,12 @@ pub async fn dispatch_update<P: HostProvider + ?Sized>(
     let request = permit.write.request().clone();
     let identifier = permit.identifier.clone();
     let attempt = crate::provider::UpdateAttempt::new(permit);
-    provider.update(&id, &identifier, request, attempt).await
+    let call = provider
+        .mutation_log()
+        .append(MutationOperation::Update, id.clone());
+    let result = provider.update(&id, &identifier, request, attempt).await;
+    call.answered();
+    result
 }
 
 /// Dispatch a checked resume request through the same sent-attribute
@@ -231,7 +238,12 @@ async fn dispatch_resume_create_raw<P: HostProvider + ?Sized>(
     let id = request.id().clone();
     let starting = request.pending_for_dispatch();
     let request_attributes = writeback.sent_attributes().as_set();
-    match provider.resume_create(request).await {
+    let call = provider
+        .mutation_log()
+        .append(MutationOperation::Create, id.clone());
+    let outcome = provider.resume_create(request).await;
+    call.answered();
+    match outcome {
         Ok(outcome) if outcome.id() == &id => Ok(outcome.into_writeback(writeback)),
         Ok(_outcome) => Err(starting.into_writeback(writeback).into_resume_failure(
             HostError::internal("provider returned a resume outcome for another resource")
@@ -1541,6 +1553,7 @@ impl FailureSink {
 pub struct ExecutionResult<S = ModuleSource> {
     pub success_count: usize,
     failures: FailureSink,
+    mutation_mark: Option<MutationMark>,
     pub partial_count: usize,
     pub partial_diagnostics: Vec<(ResourceId, HostPartialReadDiagnostic)>,
     pub skip_count: usize,
@@ -1558,10 +1571,15 @@ pub struct ExecutionResult<S = ModuleSource> {
 }
 
 impl<S> ExecutionResult<S> {
+    pub fn mutation_mark(&self) -> Option<&MutationMark> {
+        self.mutation_mark.as_ref()
+    }
+
     pub fn empty() -> Self {
         Self {
             success_count: 0,
             failures: FailureSink::default(),
+            mutation_mark: None,
             partial_count: 0,
             partial_diagnostics: Vec::new(),
             skip_count: 0,
@@ -1622,6 +1640,7 @@ impl<S> ExecutionResultFields<S> {
     fn into_result(
         self,
         applied_states: std::collections::HashMap<ResourceId, Applied>,
+        mutation_mark: Option<MutationMark>,
     ) -> ExecutionResult<S> {
         let Self {
             success_count,
@@ -1642,6 +1661,7 @@ impl<S> ExecutionResultFields<S> {
         ExecutionResult {
             success_count,
             failures,
+            mutation_mark,
             partial_count,
             partial_diagnostics,
             skip_count,
@@ -1666,6 +1686,7 @@ pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     applied_states: std::collections::HashMap<ResourceId, checkpoint::AccumulatedApplied>,
     wait_identifiers: wait::SharedWaitIdentifiers,
     dirty: bool,
+    settled: Option<MutationMark>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1679,6 +1700,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
         let ExecutionResult {
             success_count,
             failures,
+            mutation_mark,
             partial_count,
             partial_diagnostics,
             skip_count,
@@ -1718,8 +1740,13 @@ impl<S: Clone> ExecutionAccumulator<S> {
             applied_states: HashMap::new(),
             wait_identifiers: wait_identifiers.clone(),
             dirty: false,
+            settled: mutation_mark,
         };
         (accumulator, wait_identifiers)
+    }
+
+    pub(super) fn settle(&mut self, log: &MutationLog) {
+        self.settled = Some(log.mark());
     }
 
     pub(super) fn result(&self) -> &ExecutionResultFields<S> {
@@ -1857,7 +1884,9 @@ impl<S: Clone> ExecutionAccumulator<S> {
             .collect();
         creates.sort_by(|left, right| left.0.cmp(&right.0));
         sink.publish_checkpoint(ExecutionCheckpoint::from_cumulative(
-            self.fields.clone().into_result(self.snapshot_states()),
+            self.fields
+                .clone()
+                .into_result(self.snapshot_states(), self.settled.clone()),
             creates.into_iter().map(|(_, ack)| ack).collect(),
         ));
     }
@@ -1865,7 +1894,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {
         self.publish_if_dirty(sink);
         let states = self.snapshot_states();
-        self.fields.into_result(states)
+        self.fields.into_result(states, self.settled)
     }
 }
 

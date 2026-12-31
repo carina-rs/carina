@@ -274,7 +274,12 @@ async fn dispatch_recorded_create<P: HostProvider + ?Sized>(
     let writeback = super::CreateResultWriteback::fresh(prepared, Arc::clone(&slot.record));
     let id = request.resource().id.clone();
     let request_attributes = writeback.sent_attributes().as_set();
-    let outcome = match provider.create(&id, request, attempt).await {
+    let call = provider
+        .mutation_log()
+        .append(super::MutationOperation::Create, id.clone());
+    let result = provider.create(&id, request, attempt).await;
+    call.answered();
+    let outcome = match result {
         Ok(outcome) => Ok(outcome),
         Err(failure) => match failure.into_kind() {
             crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
@@ -695,6 +700,12 @@ pub trait CreateRecordRows {
 pub struct Written<'d, D: ?Sized> {
     document: &'d D,
     _receipt: StateWritten,
+}
+
+impl<D: ?Sized> Written<'_, D> {
+    pub fn receipt(&self) -> &StateWritten {
+        &self._receipt
+    }
 }
 
 impl<D: ?Sized> std::fmt::Debug for Written<'_, D> {

@@ -42,7 +42,7 @@ use carina_state::{
 
 use crate::commands::apply::{
     ApplyResult, ApplyTarget, detect_drift_for_test, finalize_apply, refresh_pending_states,
-    save_state_locked,
+    save_state,
 };
 use crate::commands::plan::{
     CurrentStateEntry, MovedOrigins, PlanFile, PlanFileContents, RecordedProviderArtifact,
@@ -2504,7 +2504,7 @@ async fn lock_released_on_write_state_failure() {
         write_state_fails: true,
         lock_released: lock_released.clone(),
     };
-    let state_lock = StateLock::Held(carina_state::HeldLock::for_test("apply"));
+    let state_lock = StateLock::held(carina_state::HeldLock::for_test("apply"));
     let crate::commands::shared::lock_heartbeat::StateLockMode::Held(lock) =
         state_lock.as_ref().mode()
     else {
@@ -2636,25 +2636,26 @@ impl StateBackend for LockTrackingBackend {
 }
 
 #[tokio::test]
-async fn save_state_locked_calls_renew_lock_and_write_state_locked() {
+async fn save_state_calls_renew_lock_and_write_state_locked() {
     let backend = LockTrackingBackend::new();
     let lock = carina_state::HeldLock::for_test("apply");
     let mut state = StateFile::new();
 
-    let result = save_state_locked(&backend, &lock, &mut state).await;
-    assert!(result.is_ok(), "save_state_locked should succeed");
+    let lock = crate::commands::shared::lock_heartbeat::StateLock::held(lock);
+    let result = save_state(&backend, lock.as_ref(), &mut state).await;
+    assert!(result.is_ok(), "save_state should succeed");
 
     assert!(
         backend.renew_lock_called.load(Ordering::SeqCst),
-        "save_state_locked must call renew_lock before writing"
+        "save_state must call renew_lock before writing"
     );
     assert!(
         backend.write_state_locked_called.load(Ordering::SeqCst),
-        "save_state_locked must call write_state_locked, not write_state"
+        "save_state must call write_state_locked, not write_state"
     );
     assert!(
         !backend.write_state_called.load(Ordering::SeqCst),
-        "save_state_locked must NOT call write_state (the unguarded version)"
+        "save_state must NOT call write_state (the unguarded version)"
     );
 }
 
@@ -2683,7 +2684,7 @@ async fn finalize_apply_uses_write_state_locked() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -2837,7 +2838,7 @@ async fn state_refresh_removes_orphaned_resource_deleted_externally() {
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -2898,7 +2899,7 @@ async fn state_refresh_locked_reconciles_deposed_generation_deleted_externally()
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -2976,7 +2977,7 @@ async fn state_refresh_locked_updates_alive_deposed_generation() {
     let result = run_state_refresh_locked(
         validated_config,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         &carina_core::paths::ResolvedPath::new(std::path::Path::new(".")).unwrap(),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         carina_core::shutdown::ShutdownToken::running(),
@@ -2999,35 +3000,27 @@ async fn state_refresh_locked_updates_alive_deposed_generation() {
     );
 }
 
-/// Test that save_state_unlocked uses write_state (not write_state_locked) and
+/// Test that save_state uses write_state (not write_state_locked) and
 /// does NOT call renew_lock.
 #[tokio::test]
-async fn save_state_unlocked_uses_write_state_without_lock() {
-    use crate::commands::apply::save_state_unlocked;
-
+async fn save_state_uses_write_state_without_lock() {
     let backend = LockTrackingBackend::new();
     let mut state = StateFile::new();
     let state_lock = StateLock::disabled_for_test();
-    let crate::commands::shared::lock_heartbeat::StateLockMode::Disabled(disabled) =
-        state_lock.as_ref().mode()
-    else {
-        unreachable!("test lock must be disabled");
-    };
-
-    let result = save_state_unlocked(&backend, disabled, &mut state).await;
-    assert!(result.is_ok(), "save_state_unlocked should succeed");
+    let result = save_state(&backend, state_lock.as_ref(), &mut state).await;
+    assert!(result.is_ok(), "save_state should succeed");
 
     assert!(
         backend.write_state_called.load(Ordering::SeqCst),
-        "save_state_unlocked must call write_state"
+        "save_state must call write_state"
     );
     assert!(
         !backend.renew_lock_called.load(Ordering::SeqCst),
-        "save_state_unlocked must NOT call renew_lock"
+        "save_state must NOT call renew_lock"
     );
     assert!(
         !backend.write_state_locked_called.load(Ordering::SeqCst),
-        "save_state_unlocked must NOT call write_state_locked"
+        "save_state must NOT call write_state_locked"
     );
 }
 
@@ -3139,7 +3132,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5275,7 +5268,7 @@ async fn persist_exports_only_clears_state_exports_when_params_empty() {
         NoProviderWrites::for_test(),
         color_mode,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         Some(state_in),
         &[],
         &DataSourceValues::empty(),
@@ -5324,7 +5317,7 @@ async fn persist_exports_only_writes_state_with_new_exports() {
         NoProviderWrites::for_test(),
         color_mode,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         Some(StateFile::new()),
         &[],
         &DataSourceValues::empty(),
@@ -5377,7 +5370,7 @@ async fn persist_exports_only_saves_state_then_errors_for_unresolved_export() {
         NoProviderWrites::for_test(),
         color_mode,
         &backend,
-        crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+        crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
         Some(state_in),
         &[],
         &DataSourceValues::empty(),
@@ -5455,7 +5448,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5506,7 +5499,7 @@ async fn finalize_apply_preserves_state_exports_when_params_none() {
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: None,
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5615,7 +5608,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },
@@ -5730,7 +5723,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
-            lock: crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
+            lock: crate::commands::shared::lock_heartbeat::StateLock::held(lock).as_ref(),
             wait_aliases: &[],
             pre_resolve_compositions: &[],
         },

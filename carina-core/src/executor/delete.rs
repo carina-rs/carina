@@ -32,7 +32,12 @@ pub async fn dispatch_delete<P: HostProvider + ?Sized>(
     permit: DeletePermit,
     schemas: &SchemaRegistry,
 ) -> HostResult<()> {
-    provider.delete(DeleteAttempt::new(permit, schemas)).await
+    let call = provider
+        .mutation_log()
+        .append(super::MutationOperation::Delete, permit.id().clone());
+    let result = provider.delete(DeleteAttempt::new(permit, schemas)).await;
+    call.answered();
+    result
 }
 
 #[derive(Debug, thiserror::Error)]

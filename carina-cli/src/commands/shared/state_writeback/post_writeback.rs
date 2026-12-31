@@ -66,6 +66,7 @@ impl<S: Clone> PostWritebackState<S> {
 /// A checkpoint write only. Row failures are rebuilt and reported by the final write.
 pub(crate) struct CheckpointState {
     state: StateFile,
+    complete: bool,
 }
 
 impl CheckpointState {
@@ -76,11 +77,16 @@ impl CheckpointState {
         serial: StateWriteSerial,
     ) -> Result<(), AppError> {
         let prepared = serial.assign_to(&mut self.state);
-        checkpoint
+        let written = checkpoint
             .commit(&prepared, |state| writer.write_state(state))
             .await
-            .map(|_| ())
-            .map_err(AppError::Checkpoint)
+            .map_err(AppError::Checkpoint)?;
+        if self.complete
+            && let Some(mark) = checkpoint.mutation_mark()
+        {
+            mark.confirm(written.receipt());
+        }
+        Ok(())
     }
 }
 
@@ -116,9 +122,11 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         base: &StateFile,
         result: &CheckpointResult<S>,
     ) -> CheckpointState {
-        let (assembled, _) = self.assemble_state(base.clone(), result);
+        let (assembled, skipped_retirements) = self.assemble_state(base.clone(), result);
+        let complete = !assembled.has_failures() && skipped_retirements.is_empty();
         CheckpointState {
             state: assembled.state,
+            complete,
         }
     }
 

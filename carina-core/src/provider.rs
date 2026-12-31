@@ -7616,9 +7616,14 @@ mod host_provider_sealed {
     pub trait Sealed {}
 }
 /// Host CRUD interface. Every returned diagnostic has crossed its call boundary.
-pub trait HostProvider: Provider<Bound> + host_provider_sealed::Sealed {}
-impl HostProvider for ProviderBoundary<'_> {}
-impl HostProvider for ProviderRouter {}
+pub trait HostProvider: Provider<Bound> + host_provider_sealed::Sealed {
+    fn mutation_log(&self) -> &crate::executor::MutationLog;
+}
+impl HostProvider for ProviderRouter {
+    fn mutation_log(&self) -> &crate::executor::MutationLog {
+        &self.mutation_log
+    }
+}
 impl host_provider_sealed::Sealed for ProviderBoundary<'_> {}
 impl host_provider_sealed::Sealed for ProviderRouter {}
 mod host_normalizer_sealed {
@@ -8587,6 +8592,7 @@ impl ProviderNormalizer<Bound> for NormalizerRouter {
 ///   `directives { provider = <name> }`.
 #[derive(Clone)]
 pub struct ProviderRouter {
+    mutation_log: crate::executor::MutationLog,
     providers: HashMap<ProviderInstanceKey, InitializedProvider>,
     normalizers: NormalizerRouter,
 }
@@ -8905,6 +8911,7 @@ impl ProviderRouter {
 
     pub fn new() -> Self {
         Self {
+            mutation_log: crate::executor::MutationLog::default(),
             providers: HashMap::new(),
             normalizers: NormalizerRouter::new(),
         }

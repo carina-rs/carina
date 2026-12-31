@@ -230,7 +230,7 @@ impl HeartbeatGuard {
             .as_mut()
             .expect("heartbeat task must exist until stop")
             .await
-            .expect("state lock heartbeat task panicked");
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         self.task.take();
         self.finish(outcome).await
     }
@@ -249,7 +249,7 @@ impl HeartbeatGuard {
             match task.await {
                 Ok(outcome) => outcome,
                 Err(error) if error.is_cancelled() => Ok(()),
-                Err(error) => panic!("state lock heartbeat task panicked: {error}"),
+                Err(error) => std::panic::resume_unwind(error.into_panic()),
             }
         } else {
             Ok(())

@@ -51,10 +51,12 @@ use super::{
     verify_for_mutation,
 };
 use crate::commands::plan::load_and_resolve_refresh_provider_configs;
-use crate::commands::shared::finalize::{
-    FinalizationContext, LockCommandOutcome, finish_lock_command,
+
+#[cfg(test)]
+use crate::commands::shared::lock_heartbeat::StateLock;
+use crate::commands::shared::lock_heartbeat::{
+    StateLockPreparation, StateLockRef, with_state_lock,
 };
-use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::managed_refresh::{
     ManagedRefreshRead, MissingStateRetirements, read_deposed_observation,
     read_managed_observation, retire_confirmed_deposed, retire_confirmed_missing,
@@ -553,38 +555,36 @@ pub async fn run_state_forget(
         .map_err(AppError::Backend)?;
 
     let section = cancel.enter_cleanup_section()?;
-    println!("{}", "Acquiring state lock...".cyan(color_mode));
-    let lock = backend
-        .acquire_lock("state forget", section)
-        .await
-        .map_err(|error| map_lock_error(error, path))?;
-    println!("  {} Lock acquired", "✓".green(color_mode));
-    let reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let result = run_state_forget_locked(
-        runtime,
-        backend.as_ref(),
-        &lock,
-        &address,
-        path,
-        auto_approve,
-        reader,
-        cancel.clone(),
-    )
-    .await;
-    let lock = StateLock::Held(lock);
-    finish_lock_command(
+    with_state_lock(
         color_mode,
-        FinalizationContext::new(&backend, path),
-        LockCommandOutcome::Kept { result, lock },
+        &backend,
+        path,
+        true,
+        "state forget",
+        StateLockPreparation::new(section),
+        async |lock| {
+            let reader = tokio::io::BufReader::new(tokio::io::stdin());
+            Box::pin(run_state_forget_locked(
+                runtime,
+                backend.as_ref(),
+                lock.as_ref()?,
+                &address,
+                path,
+                auto_approve,
+                reader,
+                cancel.clone(),
+            ))
+            .await
+        },
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_state_forget_locked<R>(
+pub(super) async fn run_state_forget_locked<R>(
     runtime: &crate::runtime::CommandRuntime,
     backend: &dyn StateBackend,
-    lock: &carina_state::HeldLock,
+    lock: StateLockRef<'_>,
     address: &StateBlockAddress,
     project_dir: &Path,
     auto_approve: bool,
@@ -612,7 +612,7 @@ where
             StateFile::forget(row);
         }
     }
-    crate::commands::apply::save_state_locked(backend, lock, &mut state).await?;
+    crate::commands::apply::save_state(backend, lock, &mut state).await?;
     println!(
         "{} {}",
         "Forgot create-outcome-unknown current instance:"
@@ -1417,39 +1417,24 @@ pub async fn run_state_refresh(
 
     let section = cancel.enter_cleanup_section()?;
 
-    // Acquire lock (unless --lock=false)
-    let lock = if lock {
-        println!("{}", "Acquiring state lock...".cyan(color_mode));
-        let li = backend
-            .acquire_lock("refresh", section)
-            .await
-            .map_err(|error| map_lock_error(error, path))?;
-        println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::Held(li)
-    } else {
-        println!(
-            "{}",
-            "Warning: State locking is disabled. This is unsafe if others might run commands against the same state."
-                .yellow(color_mode)
-                .bold(color_mode)
-        );
-        StateLock::disabled_by_cli_flag(section)
-    };
-
-    let result = run_state_refresh_locked(
-        validated_config,
-        backend.as_ref(),
-        lock.as_ref(),
-        base_dir,
-        provider_context,
-        cancel.clone(),
-    )
-    .await;
-
-    finish_lock_command(
+    with_state_lock(
         color_mode,
-        FinalizationContext::new(&backend, path),
-        LockCommandOutcome::Kept { result, lock },
+        &backend,
+        path,
+        lock,
+        "refresh",
+        StateLockPreparation::new(section),
+        async |lock| {
+            Box::pin(run_state_refresh_locked(
+                validated_config,
+                backend.as_ref(),
+                lock.as_ref()?,
+                base_dir,
+                provider_context,
+                cancel.clone(),
+            ))
+            .await
+        },
     )
     .await
 }
@@ -1991,14 +1976,7 @@ pub(crate) async fn run_state_refresh_locked(
     };
 
     // Save state (with or without lock validation)
-    match lock.mode() {
-        StateLockMode::Held(lock) => {
-            crate::commands::apply::save_state_locked(backend, lock, &mut state).await?
-        }
-        StateLockMode::Disabled(disabled) => {
-            crate::commands::apply::save_state_unlocked(backend, disabled, &mut state).await?
-        }
-    }
+    crate::commands::apply::save_state(backend, lock, &mut state).await?;
 
     // Summary
     println!(

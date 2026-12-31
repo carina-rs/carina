@@ -105,18 +105,27 @@ impl Scenario {
         let lock = read_json(&self.state.with_extension("lock"));
         let id = lock["id"].as_str().expect("retained lock has an id");
         assert!(!id.is_empty(), "retained lock id must not be empty");
-        let recovery = ProjectCommand::new("force-unlock", self.project.path())
+        let recovery = ProjectCommand::new("force-unlock", Path::new("."))
             .with_argument(id)
             .to_string();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(&format!("carina force-unlock {id}")) && stderr.contains(&recovery),
-            "panic must advertise the retained lock's recovery command {recovery:?}:\n{}",
-            output_text(output),
-        );
+        let printed = stderr
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Check them against the provider, then run: `")
+                    .and_then(|command| command.strip_suffix('`'))
+            })
+            .expect("panic must advertise the retained lock's recovery command");
+        assert_eq!(printed, recovery, "{}", output_text(output));
+        // The default project path is omitted; execute the printed arguments
+        // with the same project directory as the panicking command.
+        let args: Vec<_> = printed
+            .strip_prefix("carina ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
         let unlocked = self
-            .command(&["force-unlock", id])
-            .arg(self.project.path())
+            .command(&args)
             .output()
             .expect("run advertised force-unlock command");
         assert_success(&unlocked);

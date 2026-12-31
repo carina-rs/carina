@@ -366,6 +366,7 @@ pub(super) async fn execute_effects_sequential<
     let result = ExecutionResult {
         success_count: input.precompleted_success_count,
         failures: super::FailureSink::default(),
+        mutation_mark: None,
         partial_count: 0,
         partial_diagnostics: Vec::new(),
         skip_count: 0,
@@ -539,6 +540,9 @@ pub(super) async fn execute_effects_sequential<
     let cleanup_loop = shutdown.cleanup_aware_loop();
 
     'execution: loop {
+        if in_flight.is_empty() && pending_refreshes.is_empty() {
+            accumulated.settle(provider.mutation_log());
+        }
         let undispatched_at_loop_start = actionable_indices
             .iter()
             .filter(|&&idx| !dispatched.contains(&idx))
@@ -1652,6 +1656,7 @@ pub(super) async fn execute_effects_sequential<
     // Every loop exit passes through this point, so the total includes both
     // cleanup abandonment and any release-mode fail-safe interruptions that
     // were emitted while processing a completed future.
+    let had_in_flight = !in_flight.is_empty();
     let abandonment = in_flight.abandon(observer);
     if abandonment.interrupted_count > 0 {
         accumulated.mutate(|result| result.interrupted_count += abandonment.interrupted_count);
@@ -1676,6 +1681,9 @@ pub(super) async fn execute_effects_sequential<
         }
     };
     cancelled |= refresh_cancelled;
+    if !refresh_cancelled && !had_in_flight && abandonment.interrupted_count == 0 {
+        accumulated.settle(provider.mutation_log());
+    }
 
     let report_unresolved_constraints =
         accumulated.result().failure_count() == 0 && accumulated.result().skip_count == 0;
