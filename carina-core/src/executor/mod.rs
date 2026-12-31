@@ -152,6 +152,7 @@ use std::time::Duration;
 use crate::binding_index::{ResolvedBindings, SecretPreservingAttributes};
 use crate::effect::{DeletedInstanceKey, Effect};
 use crate::parser::ResolvedProviderConfigs;
+use crate::plan::Plan;
 use crate::provider::{
     AppliedIdentifier, CreateRequest, HostCreateOutcome, HostError, HostIdentifiedCreate,
     HostNormalizer, HostPartialReadDiagnostic, HostProvider, HostResumeFailure, HostResumeOutcome,
@@ -1568,6 +1569,76 @@ pub struct ExecutionResult<S = ModuleSource> {
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub bindings: ResolvedBindings,
     pub failed_refreshes: HashSet<ResourceId>,
+    sent_updates: HashSet<ResourceId>,
+}
+
+/// Dependency authority for a row without a completed provider write.
+///
+/// ```compile_fail,E0599
+/// use carina_core::executor::CarriedDependencies;
+/// let forged = CarriedDependencies::Unchanged;
+/// ```
+#[derive(Debug, Clone)]
+pub struct CarriedDependencies {
+    policy: CarriedDependencyPolicy,
+    moves: HashMap<ResourceId, ResourceId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CarriedDependencyPolicy {
+    Unchanged,
+    NotSent,
+    SentUpdate,
+}
+
+impl CarriedDependencies {
+    fn mapped_address(
+        &self,
+        id: ResolvedResourceId,
+    ) -> Result<ResolvedResourceId, crate::resource::NotAManagedRow> {
+        Ok(self
+            .moves
+            .get(id.as_inner())
+            .cloned()
+            .map(ResolvedResourceId::new)
+            .unwrap_or(id))
+    }
+
+    pub fn value_dependencies(
+        &self,
+        recorded: &crate::resource::StateDestroyDependencies,
+        desired: &crate::resource::StateDestroyDependencies,
+    ) -> crate::resource::StateDestroyDependencies {
+        if matches!(self.policy, CarriedDependencyPolicy::Unchanged) {
+            return desired.clone();
+        }
+        let mut dependencies = recorded
+            .clone()
+            .try_map_addresses(|id| self.mapped_address(id))
+            .unwrap_or_else(|_| recorded.clone());
+        if matches!(self.policy, CarriedDependencyPolicy::SentUpdate) {
+            dependencies.extend_projected(desired);
+        }
+        dependencies
+    }
+
+    pub fn explicit_dependencies(
+        &self,
+        recorded: &crate::resource::PersistedDestroyDependencies,
+        desired: &crate::resource::PersistedDestroyDependencies,
+    ) -> crate::resource::PersistedDestroyDependencies {
+        if matches!(self.policy, CarriedDependencyPolicy::Unchanged) {
+            return desired.clone();
+        }
+        let mut dependencies = recorded
+            .clone()
+            .try_map_addresses(|id| self.mapped_address(id))
+            .unwrap_or_else(|_| recorded.clone());
+        if matches!(self.policy, CarriedDependencyPolicy::SentUpdate) {
+            dependencies.extend_projected(desired);
+        }
+        dependencies
+    }
 }
 
 impl<S> ExecutionResult<S> {
@@ -1593,6 +1664,31 @@ impl<S> ExecutionResult<S> {
             data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(),
             bindings: ResolvedBindings::default(),
             failed_refreshes: HashSet::new(),
+            sent_updates: HashSet::new(),
+        }
+    }
+
+    pub fn carried_dependencies(&self, plan: &Plan<S>, id: &ResourceId) -> CarriedDependencies {
+        let policy = if !plan.effects().iter().any(|effect| {
+            (effect.resource_id() == id && effect.mutates_current())
+                || effect
+                    .deferred_child_ops()
+                    .iter()
+                    .filter_map(|operation| operation.move_authority())
+                    .any(|movement| movement.to() == id)
+        }) {
+            CarriedDependencyPolicy::Unchanged
+        } else if self.sent_updates.contains(id) {
+            CarriedDependencyPolicy::SentUpdate
+        } else {
+            CarriedDependencyPolicy::NotSent
+        };
+        CarriedDependencies {
+            policy,
+            moves: plan
+                .move_authorities()
+                .map(|movement| (movement.from().clone(), movement.to().clone()))
+                .collect(),
         }
     }
 
@@ -1630,6 +1726,7 @@ pub(super) struct ExecutionResultFields<S = ModuleSource> {
     pub(super) data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub(super) bindings: ResolvedBindings,
     pub(super) failed_refreshes: HashSet<ResourceId>,
+    pub(super) sent_updates: HashSet<ResourceId>,
 }
 
 impl<S> ExecutionResultFields<S> {
@@ -1657,6 +1754,7 @@ impl<S> ExecutionResultFields<S> {
             data_source_values,
             bindings,
             failed_refreshes,
+            sent_updates,
         } = self;
         ExecutionResult {
             success_count,
@@ -1675,9 +1773,12 @@ impl<S> ExecutionResultFields<S> {
             data_source_values,
             bindings,
             failed_refreshes,
+            sent_updates,
         }
     }
 }
+
+type SharedSentUpdates = Arc<std::sync::Mutex<HashSet<ResourceId>>>;
 
 /// The executor's single mutable result, with applied-state publication and
 /// checkpoint dirtiness attached.
@@ -1685,6 +1786,7 @@ pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     fields: ExecutionResultFields<S>,
     applied_states: std::collections::HashMap<ResourceId, checkpoint::AccumulatedApplied>,
     wait_identifiers: wait::SharedWaitIdentifiers,
+    sent_updates: SharedSentUpdates,
     dirty: bool,
     settled: Option<MutationMark>,
 }
@@ -1714,6 +1816,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
             data_source_values,
             bindings,
             failed_refreshes,
+            sent_updates,
         } = result;
         assert!(
             applied_states.is_empty(),
@@ -1736,9 +1839,11 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 data_source_values,
                 bindings,
                 failed_refreshes,
+                sent_updates: sent_updates.clone(),
             },
             applied_states: HashMap::new(),
             wait_identifiers: wait_identifiers.clone(),
+            sent_updates: Arc::new(std::sync::Mutex::new(sent_updates)),
             dirty: false,
             settled: mutation_mark,
         };
@@ -1863,6 +1968,9 @@ impl<S: Clone> ExecutionAccumulator<S> {
     pub(super) fn publish_if_dirty(&mut self, sink: &ExecutionCheckpointSink<S>) {
         // Slot transitions can require a write even if no result field changed.
         self.reconcile_creates();
+        let sent_updates = self.snapshot_sent_updates();
+        self.dirty |= self.fields.sent_updates != sent_updates;
+        self.fields.sent_updates = sent_updates;
         if !std::mem::take(&mut self.dirty) {
             return;
         }
@@ -1893,8 +2001,16 @@ impl<S: Clone> ExecutionAccumulator<S> {
 
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {
         self.publish_if_dirty(sink);
+        self.fields.sent_updates = self.snapshot_sent_updates();
         let states = self.snapshot_states();
         self.fields.into_result(states, self.settled)
+    }
+
+    fn snapshot_sent_updates(&self) -> HashSet<ResourceId> {
+        self.sent_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 

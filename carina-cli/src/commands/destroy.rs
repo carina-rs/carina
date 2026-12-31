@@ -25,6 +25,7 @@ use carina_core::executor::{
     ExecutionEvent, ExecutionObserver, FailureEventContext, FailureReport, FailureSink,
     MutationMark, ProgressCounter, classify_stalled_effects as classify_destroy_stall,
 };
+use carina_core::hint::ProjectCommand;
 use carina_core::plan::Plan;
 #[cfg(test)]
 use carina_core::plan::PlanError;
@@ -716,7 +717,20 @@ validated_config.provider_plan())
         &delete_depths,
         &resource_names,
     )
-    .map_err(AppError::Config)?;
+    .map_err(|error| {
+        AppError::Config(format!(
+            "{error}\n\
+             The recorded state and the current configuration together make these resources \
+             depend on each other, so destroy cannot decide which one to delete first. \
+             Nothing was deleted. This can happen after a failed apply. To continue, do one of:\n  \
+             - run `{apply}` until it succeeds, then run `{destroy}`\n  \
+             - restore the previous configuration, run `{apply}`, then run `{destroy}`\n\
+             If that `{apply}` reports no changes, the recorded dependencies stay as they are: \
+             change one attribute of any resource, run `{apply}`, then run `{destroy}`.",
+            apply = ProjectCommand::for_display_path("apply", base_dir.display()),
+            destroy = ProjectCommand::for_display_path("destroy", base_dir.display()),
+        ))
+    })?;
 
     if delete_effects.is_empty()
         && removed_rows.is_empty()

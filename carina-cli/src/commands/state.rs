@@ -2583,7 +2583,7 @@ fn diff_display_update_resource_with_provider(
                             resource,
                             carina_state::ResourceStateWrite::Provider {
                                 state: fresh_state,
-                                basis: RowBasis::Carried,
+                                basis: RowBasis::Refreshed,
                             },
                             Some(existing_rs),
                             resource_schema,
@@ -6550,6 +6550,16 @@ mod tests {
         };
         assert_eq!(changed_attributes, vec![changed_attribute.to_string()]);
 
+        let mut failed_plan = carina_core::plan::Plan::new();
+        failed_plan.add(carina_core::effect::Effect::Update {
+            from: Box::new(provider_state.to_snapshot()),
+            identifier: carina_core::provider::AppliedIdentifier::new("provider-id").unwrap(),
+            to: desired.clone(),
+            changed_attributes,
+        });
+        let dependencies =
+            carina_core::executor::ExecutionResult::empty().carried_dependencies(&failed_plan, &id);
+
         // A failed update has no Applied result, so apply writeback carries the
         // fresh pre-update provider state against the new desired resource.
         let failed_writeback = ResourceState::from_provider_state_for_resource_and_schema(
@@ -6557,7 +6567,7 @@ mod tests {
             &provider_state,
             Some(&prior),
             None,
-            RowBasis::Carried,
+            RowBasis::Carried(&dependencies),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
