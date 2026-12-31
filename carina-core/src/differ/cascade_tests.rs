@@ -156,10 +156,17 @@ fn plan_for(
     current_states: HashMap<ResourceId, State>,
     schemas: &SchemaRegistry,
 ) -> Plan {
-    let unresolved = ResolvedResource::collect_resolved(unresolved)
-        .expect("cascade test resources must have resolved identities");
-    let resolved = ResolvedResource::collect_resolved(managed)
-        .expect("cascade test resources must have resolved identities");
+    let resolve = |resources: Vec<Resource>| {
+        let graph = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&resources)
+            .expect("cascade test graph must resolve");
+        resources
+            .into_iter()
+            .map(|resource| graph.resolve_resource(resource, schemas))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("cascade test resources and ignore paths must resolve")
+    };
+    let unresolved = resolve(unresolved);
+    let resolved = resolve(managed);
     plan_from_resolved_fixture(resolved, unresolved, current_states, schemas)
 }
 
@@ -606,6 +613,211 @@ fn cascade_generates_replace_when_nested_create_only_field_references_replaced_r
             .contains(&("network".to_string(), "vpc.vpc_id".to_string()))
     );
     assert!(delete_blocked_by(&plan, &vpc_id).contains(&resolved_id(&subnet_id)));
+}
+
+fn ignore_path(parts: &[&str]) -> crate::resource::ParsedIgnorePath {
+    crate::resource::ParsedIgnorePath::new(
+        parts
+            .iter()
+            .map(|part| crate::resource::ParsedIgnorePathSegment::Attribute((*part).to_string()))
+            .collect(),
+    )
+}
+
+fn ignored_reader_plan(
+    ignored_create_only: bool,
+    other_reference: Option<&str>,
+) -> (Plan, ResourceId, ResourceId) {
+    let schemas = base_schemas(ignored_create_only);
+    let (managed_vpc, unresolved_vpc) = vpc_resources(true);
+    let (mut managed_subnet, mut unresolved_subnet) = subnet_resources(ignored_create_only, false);
+    let vpc_id = managed_vpc.id.clone();
+    let subnet_id = managed_subnet.id.clone();
+    let mut states = standard_states();
+    managed_subnet.directives.ignore_changes = vec![ignore_path(&["vpc_id"])];
+    unresolved_subnet.directives.ignore_changes = managed_subnet.directives.ignore_changes.clone();
+    if let Some(attribute) = other_reference {
+        managed_subnet
+            .attributes
+            .insert(attribute.into(), string("vpc-old"));
+        unresolved_subnet
+            .attributes
+            .insert(attribute.into(), ref_value("vpc", "vpc_id"));
+        states
+            .get_mut(&subnet_id)
+            .unwrap()
+            .attributes
+            .insert(attribute.into(), string("vpc-old").to_snapshot());
+    }
+    (
+        plan_for(
+            vec![managed_vpc, managed_subnet],
+            vec![unresolved_vpc, unresolved_subnet],
+            states,
+            &schemas,
+        ),
+        vpc_id,
+        subnet_id,
+    )
+}
+
+#[test]
+fn cascade_wholly_ignored_create_only_reader_has_no_effect() {
+    let (plan, vpc_id, _) = ignored_reader_plan(true, None);
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
+    assert_eq!(plan.replace_display.len(), 1);
+    assert!(
+        plan.effects()
+            .iter()
+            .all(|effect| effect.resource_id() == &vpc_id)
+    );
+}
+
+#[test]
+fn cascade_wholly_ignored_updatable_reader_has_no_effect() {
+    let (plan, vpc_id, _) = ignored_reader_plan(false, None);
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
+    assert_eq!(plan.replace_display.len(), 1);
+    assert!(
+        plan.effects()
+            .iter()
+            .all(|effect| effect.resource_id() == &vpc_id)
+    );
+}
+
+#[test]
+fn cascade_update_lists_only_the_non_ignored_reading_attribute() {
+    for ignored_create_only in [false, true] {
+        let (plan, _, subnet_id) = ignored_reader_plan(ignored_create_only, Some("cidr_block"));
+        assert!(!plan.has_errors(), "{:?}", plan.errors());
+        assert_eq!(plan.replace_display.len(), 1);
+        let Effect::Update {
+            changed_attributes, ..
+        } = update_for(&plan, &subnet_id).expect("non-ignored reader must update")
+        else {
+            unreachable!()
+        };
+        assert_eq!(changed_attributes, &["cidr_block".to_string()]);
+    }
+}
+
+#[test]
+fn cascade_replace_lists_only_the_non_ignored_create_only_reading_attribute() {
+    for ignored_create_only in [false, true] {
+        let (plan, _, subnet_id) =
+            ignored_reader_plan(ignored_create_only, Some("availability_zone"));
+        assert!(!plan.has_errors(), "{:?}", plan.errors());
+        assert_eq!(plan.replace_display.len(), 2);
+        assert!(update_for(&plan, &subnet_id).is_none());
+        let metadata = replacement_metadata(&plan, &subnet_id);
+        assert_eq!(
+            metadata.changed_create_only.deref(),
+            &["availability_zone".to_string()]
+        );
+        assert_eq!(
+            metadata.cascade_ref_hints,
+            [("availability_zone".to_string(), "vpc.vpc_id".to_string())]
+        );
+    }
+}
+
+fn ignored_struct_reader_plan(keep_reference: bool) -> (Plan, ResourceId, ResourceId) {
+    let mut schemas = base_schemas(false);
+    let (mut managed_subnet, mut unresolved_subnet, _, _) = nested_subnet_resources();
+    schemas.insert(
+        "",
+        ResourceSchema::new("ec2.NestedSubnet")
+            .attribute(
+                AttributeSchema::optional("name", AttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                AttributeSchema::optional(
+                    "network",
+                    AttributeType::struct_(
+                        "Network",
+                        vec![
+                            StructField::optional("vpc_id", AttributeType::string())
+                                .create_only()
+                                .build(),
+                            StructField::optional("cidr_block", AttributeType::string()).build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .unwrap(),
+    );
+    let network = |reference: Value| {
+        let mut fields = IndexMap::from([("vpc_id".to_string(), reference.clone())]);
+        if keep_reference {
+            fields.insert("cidr_block".into(), reference);
+        }
+        Value::Concrete(ConcreteValue::Map(fields))
+    };
+    managed_subnet
+        .attributes
+        .insert("network".into(), network(string("vpc-old")));
+    unresolved_subnet
+        .attributes
+        .insert("network".into(), network(ref_value("vpc", "vpc_id")));
+    managed_subnet.directives.ignore_changes = vec![ignore_path(&["network", "vpc_id"])];
+    unresolved_subnet.directives.ignore_changes = managed_subnet.directives.ignore_changes.clone();
+    let (managed_vpc, unresolved_vpc) = vpc_resources(true);
+    let vpc_id = managed_vpc.id.clone();
+    let subnet_id = managed_subnet.id.clone();
+    let mut states = standard_states();
+    states.remove(&ResourceId::with_identity("ec2.Subnet", "my-subnet"));
+    states.insert(
+        subnet_id.clone(),
+        state(
+            &subnet_id,
+            &[
+                ("name", string("subnet-main")),
+                ("network", network(string("vpc-old"))),
+            ],
+            "subnet-123",
+        ),
+    );
+    (
+        plan_for(
+            vec![managed_vpc, managed_subnet],
+            vec![unresolved_vpc, unresolved_subnet],
+            states,
+            &schemas,
+        ),
+        vpc_id,
+        subnet_id,
+    )
+}
+
+#[test]
+fn cascade_struct_with_only_an_ignored_leaf_has_no_effect() {
+    let (plan, vpc_id, _) = ignored_struct_reader_plan(false);
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
+    assert_eq!(plan.replace_display.len(), 1);
+    assert!(
+        plan.effects()
+            .iter()
+            .all(|effect| effect.resource_id() == &vpc_id)
+    );
+}
+
+#[test]
+fn cascade_partially_ignored_struct_with_another_reading_leaf_still_updates() {
+    let (plan, _, subnet_id) = ignored_struct_reader_plan(true);
+    assert!(!plan.has_errors(), "{:?}", plan.errors());
+    assert_eq!(plan.replace_display.len(), 1);
+    let Effect::Update {
+        changed_attributes, ..
+    } = update_for(&plan, &subnet_id).expect("non-ignored leaf must update")
+    else {
+        unreachable!()
+    };
+    assert_eq!(changed_attributes, &["network".to_string()]);
 }
 
 #[test]
