@@ -37,7 +37,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{EphemeralId, PersistentId};
+use super::{
+    AbsoluteBindingAddress, EphemeralId, PersistentId, ResourceIdentity,
+    map_absolute_binding_string,
+};
 
 // NOTE: keyed by `PersistentId` via `HashMap` (not `BTreeMap`) because
 // the inner `ResourceId` does not implement `Ord` workspace-wide.
@@ -115,6 +118,37 @@ pub struct ExpansionTrace {
 }
 
 impl ExpansionTrace {
+    pub(crate) fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self { leaf_to_call_sites } = self;
+        *leaf_to_call_sites = std::mem::take(leaf_to_call_sites)
+            .into_iter()
+            .map(|(leaf, mut call_sites)| {
+                let mut leaf = leaf.into_inner();
+                if let Some(identity) = leaf.identity_str() {
+                    leaf.set_identity(ResourceIdentity::new(map_absolute_binding_string(
+                        identity, map,
+                    )));
+                }
+                for call_site in &mut call_sites {
+                    let CallSite {
+                        id,
+                        source_path: _source_path,
+                    } = call_site;
+                    *id = EphemeralId::new(id.inner().instantiate_with_identity(
+                        ResourceIdentity::new(map_absolute_binding_string(
+                            id.inner().identity_str(),
+                            map,
+                        )),
+                    ));
+                }
+                (PersistentId::new(leaf), call_sites)
+            })
+            .collect();
+    }
+
     /// Create an empty trace.
     pub fn new() -> Self {
         Self {
