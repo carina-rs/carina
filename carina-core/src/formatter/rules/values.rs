@@ -161,11 +161,12 @@ mod tests {
     use crate::formatter::{FormatConfig, format};
     use crate::parser::{Rule, parse_rule_for_test};
 
-    fn canonical_tree(source: &str) -> Vec<(Rule, String)> {
-        fn collect(pair: Pair<'_, Rule>, tree: &mut Vec<(Rule, String)>) {
+    fn canonical_tree(source: &str) -> Vec<(usize, Rule, String)> {
+        fn collect(pair: Pair<'_, Rule>, depth: usize, tree: &mut Vec<(usize, Rule, String)>) {
             let rule = pair.as_rule();
             if rule == Rule::string {
                 tree.push((
+                    depth,
                     rule,
                     crate::parser::decode_attribute_key(pair.as_str()).unwrap(),
                 ));
@@ -173,15 +174,15 @@ mod tests {
             }
             let mut children = pair.clone().into_inner().peekable();
             // Composite spans contain trivia and optional commas. Keep their
-            // rules and terminal text instead; plain strings are atoms above.
+            // rules, depth, and terminal text instead; plain strings are atoms above.
             let text = if children.peek().is_none() && !matches!(rule, Rule::list | Rule::map) {
                 pair.as_str().trim().to_owned()
             } else {
                 String::new()
             };
-            tree.push((rule, text));
+            tree.push((depth, rule, text));
             for child in children {
-                collect(child, tree);
+                collect(child, depth + 1, tree);
             }
         }
 
@@ -190,7 +191,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("canonical parser: {error}\n{source}"));
         let mut tree = Vec::new();
         for pair in pairs {
-            collect(pair, &mut tree);
+            collect(pair, 0, &mut tree);
         }
         tree
     }
@@ -212,23 +213,28 @@ mod tests {
     fn canonical_tree_distinguishes_a_list_after_xs_from_indexing_xs() {
         let list = canonical_tree("fn f(xs) { let b = xs\n[1,] |> f() }");
         let index = canonical_tree("fn f(xs) { let b = xs[1]\nf() }");
-        let terminals = |tree: &[(Rule, String)]| {
+        let terminals = |tree: &[(usize, Rule, String)]| {
             tree.iter()
-                .map(|(_, text)| text)
+                .map(|(_, _, text)| text)
                 .filter(|text| !text.is_empty())
                 .cloned()
                 .collect::<Vec<_>>()
         };
         assert_eq!(terminals(&list), terminals(&index));
-        assert!(list.iter().any(|(rule, _)| *rule == Rule::list));
-        assert!(index.iter().any(|(rule, _)| *rule == Rule::index_access));
+        assert!(list.iter().any(|(_, rule, _)| *rule == Rule::list));
+        assert!(index.iter().any(|(_, rule, _)| *rule == Rule::index_access));
         assert_ne!(list, index);
+        assert_ne!(
+            canonical_tree("let xs = [[1], 2]\n"),
+            canonical_tree("let xs = [[1, 2]]\n")
+        );
     }
 
     #[test]
     fn body_result_lists_preserve_disambiguating_commas() {
         let cases = [
             ("  let b=xs\n  [1,]", "  let b = xs\n  [1,]"),
+            ("  let b=x as T\n  [1,]", "  let b = x as T\n  [1,]"),
             ("  let b=xs\n  ['a',]", "  let b = xs\n  ['a',]"),
             ("  let b=xs\n  [\"a\",]", "  let b = xs\n  ['a',]"),
             ("  let b=xs\n  [b,]", "  let b = xs\n  [b,]"),
