@@ -1418,9 +1418,7 @@ impl<P: ValueKind> ParsedDeferredForExpression<P, AbsoluteBindingAddress> {
             DeferredForTarget::Bound(bound) => {
                 *bound = bound.clone().map_bindings(&mut |binding| map(&binding));
             }
-            DeferredForTarget::Unbound {
-                template: _template,
-            } => {}
+            DeferredForTarget::Unbound { template } => template.map_absolute_bindings(map),
         }
         iterable.map_absolute_bindings(map);
         match body {
@@ -1452,9 +1450,7 @@ impl<P: ValueKind, T: ValueKind> DeferredForExpression<ModuleSource, P, T, Absol
             DeferredForTarget::Bound(bound) => {
                 *bound = bound.clone().map_bindings(&mut |binding| map(&binding));
             }
-            DeferredForTarget::Unbound {
-                template: _template,
-            } => {}
+            DeferredForTarget::Unbound { template } => template.map_absolute_bindings(map),
         }
         iterable.map_absolute_bindings(map);
         template_resource.resource.map_absolute_bindings(map);
@@ -5490,7 +5486,7 @@ impl<P: ValueKind> ModuleCall<P, AbsoluteBindingAddress> {
             binding_name,
             arguments,
             source: _source,
-            loop_origin: _loop_origin,
+            loop_origin,
         } = self;
         if let Some(binding) = binding_name {
             *binding = map(binding);
@@ -5502,6 +5498,9 @@ impl<P: ValueKind> ModuleCall<P, AbsoluteBindingAddress> {
                 value_span: _value_span,
             } = authored;
             argument.map_absolute_bindings(map);
+        }
+        if let Some(origin) = loop_origin {
+            origin.map_absolute_bindings(map);
         }
     }
 }
@@ -8352,7 +8351,7 @@ where
             deferred_for_phase,
             template_placeholder: _template_placeholder,
             deferred_module_ifs,
-            expansion_trace: _expansion_trace,
+            expansion_trace,
             authored_inputs: _authored_inputs,
         } = self;
 
@@ -8487,6 +8486,7 @@ where
         for deferred in deferred_module_ifs {
             deferred.map_absolute_bindings(map);
         }
+        expansion_trace.map_absolute_bindings(map);
     }
 }
 

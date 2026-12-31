@@ -30,7 +30,7 @@ use super::{
     AbsoluteBindingAddress, AccessPath, BindingAddress, DeferredValue, LeftoverPlaceholder,
     LeftoverPlaceholderContext, LeftoverPlaceholderPolicy, ModuleInstanceScope, NoPlaceholder,
     ParserPlaceholder, PlanValueKind, RelativeBindingName, ResolvedResourceId, ResourceIdentity,
-    RootScope, SameContent, SnapshotLeaf, StructuralOperand, Value, ValueKind,
+    SameContent, SnapshotLeaf, StructuralOperand, Value, ValueKind, map_absolute_binding_string,
 };
 
 /// How a composition attribute is produced from the rest of the
@@ -1122,13 +1122,15 @@ impl CompositionCall<AbsoluteBindingAddress> {
             instance,
             module_source: _module_source,
             module_directory: _module_directory,
-            loop_origin: _loop_origin,
+            loop_origin,
         } = self;
         if let Some(binding) = binding {
             *binding = map(binding);
         }
-        *instance =
-            map(&RootScope::new().resolve(RelativeBindingName::new(instance.as_str()))).to_string();
+        *instance = map_absolute_binding_string(instance, map);
+        if let Some(origin) = loop_origin {
+            origin.map_absolute_bindings(map);
+        }
     }
 }
 
@@ -1241,7 +1243,7 @@ impl CompositionCallPath {
         Self::direct(CompositionCall {
             id: crate::parser::ModuleCallId::test_dummy_in(source_file),
             module_name: "test_module".to_string(),
-            binding: Some(RootScope::new().resolve(RelativeBindingName::new("test_call"))),
+            binding: Some(super::RootScope::new().resolve(RelativeBindingName::new("test_call"))),
             instance: "test_call".to_string(),
             module_source: None,
             module_directory: None,
@@ -2097,8 +2099,7 @@ impl<P: ValueKind> LiveComposition<P, AbsoluteBindingAddress> {
         } = self;
         *id = id
             .instantiate_with_identity(ResourceIdentity::new(map(&id.binding_address()).as_str()));
-        *instance =
-            map(&RootScope::new().resolve(RelativeBindingName::new(instance.as_str()))).to_string();
+        *instance = map_absolute_binding_string(instance, map);
         let LiveCompositionSignature {
             arguments,
             attributes,

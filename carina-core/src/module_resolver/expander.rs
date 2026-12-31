@@ -4562,8 +4562,8 @@ impl ModuleRematchScope {
 /// case by Hamming-distance matching: for each current DSL instance prefix
 /// whose address is absent from state, find a state-only prefix for the same
 /// module within `SIMHASH_HAMMING_THRESHOLD` bits; if exactly one candidate
-/// qualifies, rewrite managed state identities and then traverse the complete
-/// finalized file to move composition identities and every absolute binding
+/// qualifies, traverse the complete finalized file once to move identities,
+/// deferred templates, module and loop provenance, and every absolute binding
 /// slot together to the same state-backed address.
 ///
 /// `find_state_names_by_type` returns every state resource name for a given
@@ -4728,71 +4728,6 @@ where
 
     if prefix_remap.is_empty() {
         return scope;
-    }
-
-    // State-row identities retain their existing provenance transition.
-    // Composition identities and references move together in the exhaustive
-    // file traversal below, through the same binding mapper.
-    for r in &mut file.resources {
-        let Some(identity) = r.id.identity_str() else {
-            continue;
-        };
-        let Some((prefix, rest)) = split_instance_prefix(identity) else {
-            continue;
-        };
-        let Some((module, simhash)) = parse_synthetic_instance_prefix(prefix) else {
-            continue;
-        };
-        if let Some(&target) = prefix_remap.get(&(module.to_string(), simhash)) {
-            let old_prefix = prefix.to_string();
-            let new_prefix = format!("{}_{:016x}", module, target);
-            let new_name = format!("{}.{}", new_prefix, rest);
-            r.id.set_identity(ResourceIdentity::new(new_name));
-            r.loop_provenance.remap_identity_prefix(
-                &ResourceIdentity::new(old_prefix.clone()),
-                &ResourceIdentity::new(new_prefix.clone()),
-            );
-            if let Some(crate::resource::ModuleSource::Module(module)) = &r.module_source {
-                r.module_source = Some(crate::resource::ModuleSource::expanded_module(
-                    module.name(),
-                    new_prefix.clone(),
-                    module
-                        .identity_scope()
-                        .remap_prefix(&old_prefix, &new_prefix),
-                    module.module_call_path().clone(),
-                ));
-            }
-        }
-    }
-
-    for data_source in &mut file.data_sources {
-        let Some(identity) = data_source.id.identity_str() else {
-            continue;
-        };
-        let Some((prefix, rest)) = split_instance_prefix(identity) else {
-            continue;
-        };
-        let Some((module_name, simhash)) = parse_synthetic_instance_prefix(prefix) else {
-            continue;
-        };
-        if let Some(&target) = prefix_remap.get(&(module_name.to_string(), simhash)) {
-            let old_prefix = prefix.to_string();
-            let new_prefix = format!("{}_{:016x}", module_name, target);
-            data_source
-                .id
-                .set_identity(ResourceIdentity::new(format!("{}.{}", new_prefix, rest)));
-            if let Some(crate::resource::ModuleSource::Module(module)) = &data_source.module_source
-            {
-                data_source.module_source = Some(crate::resource::ModuleSource::expanded_module(
-                    module.name(),
-                    new_prefix.clone(),
-                    module
-                        .identity_scope()
-                        .remap_prefix(&old_prefix, &new_prefix),
-                    module.module_call_path().clone(),
-                ));
-            }
-        }
     }
 
     let mut remap_binding = |binding: &AbsoluteBindingAddress| {
