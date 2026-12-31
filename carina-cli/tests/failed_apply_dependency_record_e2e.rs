@@ -168,6 +168,23 @@ impl Scenario {
         let text = self.run(&["plan", "."], None, 0);
         assert!(text.contains("No changes"), "{text}");
     }
+    fn stopped_destroy(&self) {
+        let (rows, mock) = (self.rows(), self.mock());
+        let text = self.run(DESTROY, None, 1);
+        assert!(text.contains("Circular dependency"), "{text}");
+        assert!(text.contains("Nothing was deleted."), "{text}");
+        for hint in [
+            "  - run `carina apply` until it succeeds, then run `carina destroy`",
+            "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
+            "If that `carina apply` reports no changes, the recorded dependencies stay as they are: \
+             change one attribute of any resource, run `carina apply`, then run `carina destroy`.",
+        ] {
+            assert!(text.contains(hint), "{text}");
+        }
+        assert!(!text.contains("✓ Delete "), "{text}");
+        assert_eq!(self.rows(), rows);
+        assert_eq!(self.mock(), mock);
+    }
     fn destroy(&self) -> String {
         let text = self.run(DESTROY, None, 0);
         assert!(self.rows().is_empty());
@@ -272,19 +289,7 @@ fn never_sent_updates_do_not_record_a_false_destroy_cycle() {
         let text = s.fail(CREATE, "n", false);
         s.kept(&text, "a", &a);
         s.kept(&text, "d", &d);
-        let (rows, mock) = (s.rows(), s.mock());
-        let text = s.run(DESTROY, None, 1);
-        assert!(text.contains("Circular dependency"), "{text}");
-        assert!(text.contains("Nothing was deleted."), "{text}");
-        for hint in [
-            "  - run `carina apply` until it succeeds, then run `carina destroy`",
-            "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
-        ] {
-            assert!(text.contains(hint), "{text}");
-        }
-        assert!(!text.contains("✓ Delete "), "{text}");
-        assert_eq!(s.rows(), rows);
-        assert_eq!(s.mock(), mock);
+        s.stopped_destroy();
         if followup == "restore" {
             s.write("main.crn", config("plain", false));
         }
@@ -427,19 +432,7 @@ fn reversed_edges_allow_apply_recovery_but_block_unsafe_destroy() {
             let text = s.fail(UPDATE, "d", false);
             s.kept(&text, "d", &d);
         }
-        let (rows, mock) = (s.rows(), s.mock());
-        let text = s.run(DESTROY, None, 1);
-        assert!(text.contains("Circular dependency"), "{text}");
-        assert!(text.contains("Nothing was deleted."), "{text}");
-        for hint in [
-            "  - run `carina apply` until it succeeds, then run `carina destroy`",
-            "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
-        ] {
-            assert!(text.contains(hint), "{text}");
-        }
-        assert!(!text.contains("✓ Delete "), "{text}");
-        assert_eq!(s.rows(), rows);
-        assert_eq!(s.mock(), mock);
+        s.stopped_destroy();
         if followup == "restore" {
             s.write("main.crn", config("plain", false));
         }
@@ -451,6 +444,36 @@ fn reversed_edges_allow_apply_recovery_but_block_unsafe_destroy() {
         s.no_changes();
         let (first, last) = if restore { ("d", "a") } else { ("a", "d") };
         ordered(&s.destroy(), ("Delete", first), ("Delete", last));
+    }
+}
+
+#[test]
+fn destroy_cycle_from_equal_literals_clears_after_an_apply_with_changes() {
+    let z = resource("z", "z", "");
+    let base =
+        resource("a", "a", "comment = 'd-id'") + &resource("d", "d", "comment = a.identifier") + &z;
+    let next =
+        resource("a", "a", "comment = d.identifier") + &resource("d", "d", "comment = 'a-id'") + &z;
+    for changed in ["a", "d", "z"] {
+        let s = Scenario::new(&base);
+        s.write("main.crn", &next);
+        s.run(&["state", "refresh", "."], None, 0);
+        s.stopped_destroy();
+        let text = s.run(APPLY, None, 0);
+        assert!(text.contains("No changes"), "{text}");
+        s.stopped_destroy();
+        s.write(
+            "main.crn",
+            next.replace(
+                &format!("name = '{changed}'"),
+                &format!("name = '{changed}' tags = {{ k = 'v' }}"),
+            ),
+        );
+        s.run(APPLY, None, 0);
+        assert_eq!(s.edges("a", false), ["d"]);
+        assert!(s.edges("d", false).is_empty());
+        s.no_changes();
+        ordered(&s.destroy(), ("Delete", "a"), ("Delete", "d"));
     }
 }
 
