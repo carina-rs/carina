@@ -8879,6 +8879,7 @@ impl Provider for ComparisonFixtureProvider {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for ProviderRouter {
     fn default() -> Self {
         Self::new()
@@ -8909,6 +8910,7 @@ impl ProviderRouter {
             .ok_or_else(|| HostError::internal("provider function instance is not initialized"))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new() -> Self {
         Self::with_mutation_log(crate::executor::MutationLog::default())
     }

@@ -27,6 +27,7 @@ struct Entries {
 /// Updates and deletes count from dispatch, even without an answer; creates
 /// count only after an answer because their create record is durable before
 /// dispatch and already covers an unanswered create.
+/// Use one log per command, passed explicitly to every provider boundary and router.
 #[derive(Clone, Default)]
 pub struct MutationLog {
     entries: Arc<Mutex<Entries>>,

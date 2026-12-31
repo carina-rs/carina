@@ -1,5 +1,6 @@
 //! The only ingestion boundary for a configured provider instance.
 use super::RedactionSet;
+use crate::executor::MutationLog;
 use crate::provider::*;
 #[cfg(test)]
 use crate::resource::{DataSource, Resource};
@@ -485,7 +486,7 @@ impl ProviderBoundary<'static> {
             crate::validation::admission::configuration::provider::construction_for_test(
                 factory, session,
             )?;
-        Self::initialize(&construction).await
+        Self::initialize(&construction, &MutationLog::default()).await
     }
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn initialize_normalizer_for_test(
@@ -503,6 +504,7 @@ impl ProviderBoundary<'static> {
         construction: &crate::validation::admission::configuration::provider::ProviderConstruction<
             '_,
         >,
+        mutation_log: &MutationLog,
     ) -> HostResult<InitializedProvider> {
         let factory = construction.factory();
         let session = construction.session();
@@ -515,7 +517,7 @@ impl ProviderBoundary<'static> {
         let normalizer = Self::initialize_normalizer(construction).await?;
         Ok(InitializedProvider {
             provider: std::sync::Arc::new(Self {
-                mutation_log: crate::executor::MutationLog::default(),
+                mutation_log: mutation_log.clone(),
                 provider: provider.provider,
                 schemas: normalizer.schemas.clone(),
                 normalizer,
