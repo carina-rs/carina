@@ -900,12 +900,14 @@ async fn input_discharge_every_write_update_uses_runtime_value() {
         );
         let requests = provider.captured_update_requests();
         if value == "valid-update" {
+            assert!(result.sent_updates.contains(&consumer().id));
             assert_eq!(requests.len(), 1);
             crate::assert_differ_eq!(
                 requests[0].patch().ops[0].sent_value(),
                 Some(&string(value))
             );
         } else {
+            assert!(result.sent_updates.is_empty());
             assert!(requests.is_empty());
             assert_eq!(result.failures()[0].kind().label(), "input rule violation");
         }

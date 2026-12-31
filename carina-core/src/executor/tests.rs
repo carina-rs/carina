@@ -1891,6 +1891,146 @@ fn empty_execution_result() -> ExecutionResult {
     ExecutionResult::empty()
 }
 
+#[test]
+fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
+    use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
+    let id = |name: &'static str| {
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None)
+    };
+    let (a, b, n, d, old_d) = (id("a"), id("b"), id("n"), id("d"), id("old_d"));
+    let recorded = StateDestroyDependencies::from_graph_projection([a.clone()], Kind::NotRecorded);
+    let desired = StateDestroyDependencies::from_graph_projection([n.clone()], Kind::Value);
+    for mutation in [false, true] {
+        for sent in [false, true] {
+            let mut result = empty_execution_result();
+            let mut plan = Plan::new();
+            for (from, to) in [(&a, &b), (&old_d, &d)] {
+                plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+                    from.clone(),
+                    to.clone(),
+                    None,
+                )));
+            }
+            let state = State::existing(d.as_inner().clone(), []).with_identifier("d-id");
+            result.applied_states.insert(
+                d.as_inner().clone(),
+                Applied::Moved {
+                    state: state.clone(),
+                    from: old_d.clone(),
+                },
+            );
+            if mutation {
+                plan.add(Effect::Update {
+                    from: Box::new(state),
+                    identifier: fixture_applied_identifier("d-id"),
+                    to: ResolvedResource::from_id(d.clone()),
+                    changed_attributes: vec!["comment".into()],
+                });
+            }
+            if sent {
+                result.sent_updates.insert(d.as_inner().clone());
+            }
+            let evidence = result.carried_dependencies(&plan, d.as_inner());
+            let values = evidence.value_dependencies(&recorded, &desired);
+            let explicit =
+                evidence.explicit_dependencies(&recorded.to_persisted(), &desired.to_persisted());
+            assert_eq!(values.contains(&b), mutation);
+            assert_eq!(values.contains(&n), !mutation || sent);
+            assert!(!values.contains(&a));
+            assert_eq!(values.to_persisted(), explicit);
+        }
+    }
+}
+
+#[test]
+fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
+    use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
+
+    let old = ResolvedResourceId::with_provider_identity("mock", "test.resource", "old", None);
+    let desired_target =
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", "desired", None);
+    let recorded =
+        StateDestroyDependencies::from_graph_projection([old.clone()], Kind::NotRecorded);
+    let desired = StateDestroyDependencies::from_graph_projection([desired_target], Kind::Value);
+    for policy in [
+        CarriedDependencyPolicy::NotSent,
+        CarriedDependencyPolicy::SentUpdate,
+    ] {
+        let dependencies = CarriedDependencies {
+            policy,
+            moves: HashMap::from([(
+                old.as_inner().clone(),
+                ResolvedResourceId::with_provider_identity("", "__wait", "invalid", None)
+                    .into_inner(),
+            )]),
+        };
+        let mut expected = recorded.clone();
+        if matches!(policy, CarriedDependencyPolicy::SentUpdate) {
+            expected.extend_projected(&desired);
+        }
+        assert_eq!(
+            dependencies.value_dependencies(&recorded, &desired),
+            expected
+        );
+        assert_eq!(
+            dependencies.explicit_dependencies(&recorded.to_persisted(), &desired.to_persisted()),
+            expected.to_persisted()
+        );
+    }
+}
+
+#[test]
+fn carried_dependencies_use_desired_edges_for_a_deposed_delete_only_row() {
+    use crate::resource::{DeposedKey, StateDependencyKind as Kind, StateDestroyDependencies};
+
+    let id = |name: &'static str| {
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None)
+    };
+    let (row, old, desired_target) = (id("row"), id("old"), id("desired"));
+    let recorded = StateDestroyDependencies::from_graph_projection([old], Kind::NotRecorded);
+    let desired = StateDestroyDependencies::from_graph_projection([desired_target], Kind::Value);
+    let mut plan = Plan::new();
+    plan.add(Effect::Delete {
+        id: row.clone(),
+        identifier: fixture_applied_identifier("old-generation-id"),
+        generation: crate::effect::EffectGeneration::Deposed(DeposedKey::new_unique()),
+        directives: Default::default(),
+        binding: None,
+        dependencies: Default::default(),
+        explicit_dependencies: Default::default(),
+        blocked_by_updates: Default::default(),
+    });
+
+    let dependencies = empty_execution_result().carried_dependencies(&plan, row.as_inner());
+    assert_eq!(
+        dependencies.value_dependencies(&recorded, &desired),
+        desired
+    );
+    assert_eq!(
+        dependencies.explicit_dependencies(&recorded.to_persisted(), &desired.to_persisted()),
+        desired.to_persisted()
+    );
+}
+
+#[test]
+fn sent_updates_are_checkpointed_without_other_accumulator_changes() {
+    let (mut accumulator, _) = ExecutionAccumulator::new(empty_execution_result());
+    let id = ResourceId::with_identity("test", "update");
+    let sent_updates = accumulator.sent_updates.clone();
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let published = snapshots.clone();
+    let sink = ExecutionCheckpointSink::new(move |checkpoint| {
+        published.lock().unwrap().push(checkpoint);
+    });
+
+    sent_updates.lock().unwrap().insert(id.clone());
+    accumulator.publish_if_dirty(&sink);
+    accumulator.publish_if_dirty(&sink);
+    assert_eq!(snapshots.lock().unwrap().len(), 1);
+    assert!(snapshots.lock().unwrap()[0].sent_updates.contains(&id));
+    assert!(accumulator.finish(&sink).sent_updates.contains(&id));
+}
+
 fn provider_config_with_default_tags(
     tags: indexmap::IndexMap<String, Value>,
 ) -> crate::parser::ExpandedProviderConfig {
@@ -4728,6 +4868,7 @@ async fn invalid_resolved_update_value_never_reaches_provider() {
     assert_eq!(result.success_count, 0);
     assert_eq!(result.failure_count(), 1);
     assert!(provider.calls().is_empty());
+    assert!(result.sent_updates.is_empty());
 }
 
 #[tokio::test]
@@ -4813,6 +4954,7 @@ async fn execute_plan_missing_update_schema_fails_before_provider_update() {
                 "provider update must not run when the managed schema is missing"
             );
             assert!(provider.captured_update_requests().is_empty());
+            assert!(result.sent_updates.is_empty());
         },
     )
     .await
@@ -7299,6 +7441,63 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
 }
 
 #[tokio::test(start_paused = true)]
+async fn cleanup_abandonment_preserves_sent_update_in_checkpoint_and_final_result() {
+    let provider = YieldingUpdateProvider::pending();
+    let observer = CancelsWhenStarted::with_cleanup_priority("target");
+    let shutdown = observer.token();
+    let resource = make_resource("target", &[]);
+    let id = resource.id.clone();
+    let mut plan = Plan::new();
+    plan.add(Effect::Update {
+        from: Box::new(ok_state(&id)),
+        identifier: fixture_applied_identifier("target-id"),
+        to: resolved(resource),
+        changed_attributes: vec!["comment".into()],
+    });
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let published = snapshots.clone();
+    let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
+        provider_context: crate::parser::ProviderContext::clone(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+        ),
+        plan: &checked_fixture_plan(&plan),
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings: ResolvedBindings::default(),
+        managed_current: HashMap::new(),
+        data_source_values: ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: &crate::test_utils::resolved_provider_configs(&[]),
+        factories: &[],
+        schemas: &TEST_SCHEMAS,
+        parallelism: NonZeroUsize::new(1).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink: ExecutionCheckpointSink::new(move |checkpoint| {
+            published.lock().unwrap().push(checkpoint);
+        }),
+    };
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        execute_plan(&provider, input, &observer, shutdown),
+    )
+    .await
+    .expect("cleanup priority did not abandon the pending update");
+    let result = match outcome {
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
+        ExecutionOutcome::Completed(_) => panic!("cleanup-priority run returned Completed"),
+    };
+
+    assert_eq!(provider.max_active(), 1);
+    assert_eq!(result.interrupted_count, 1);
+    assert!(result.applied_states.is_empty());
+    assert!(result.sent_updates.contains(&id));
+    let snapshots = snapshots.lock().unwrap();
+    assert!(snapshots.last().unwrap().sent_updates.contains(&id));
+}
+
+#[tokio::test(start_paused = true)]
 async fn cleanup_abandonment_checkpoints_unknown_outcome_after_guest_egress() {
     let provider = DelayedCountingProvider::new(std::time::Duration::from_secs(60))
         .with_guest_egress("unknown");
@@ -9229,9 +9428,20 @@ async fn test_failed_effect_propagates_to_dependent() {
     let provider = MockProvider::new();
     let ra = make_resource("a", &[]);
     let rb = make_resource("b", &["a"]);
-    let _rid_a = ra.id.clone();
+    let rc = make_resource("c", &["a"]);
+    let rid_a = ra.id.clone();
 
-    let plan = create_plan_from_fixture_resources(vec![ra, rb]);
+    let mut resources = resolved_fixture_resources(vec![ra, rb, rc]);
+    let mut plan = Plan::new();
+    plan.add(Effect::Create(resources.remove(0)));
+    plan.add(Effect::Create(resources.remove(0)));
+    let to = resources.remove(0);
+    plan.add(Effect::Update {
+        from: Box::new(ok_state(&to.id)),
+        identifier: fixture_applied_identifier("c-id"),
+        to,
+        changed_attributes: vec!["comment".into()],
+    });
 
     // First create fails
     provider.push_create(Err(ProviderError::api_error("create failed")));
@@ -9261,7 +9471,13 @@ async fn test_failed_effect_propagates_to_dependent() {
         completed_result(execute_plan(&provider, input, &observer, uncancelled_shutdown()).await);
 
     assert_eq!(result.failure_count(), 1);
-    assert_eq!(result.skip_count, 1);
+    assert_eq!(result.skip_count, 2);
+    assert!(result.sent_updates.is_empty());
+    assert!(provider.captured_update_requests().is_empty());
+    assert_eq!(
+        provider.calls(),
+        vec![("create".to_string(), rid_a.to_string())]
+    );
     assert!(observer.events().iter().any(|e| e.contains("failed:")));
     assert!(
         observer
@@ -9827,6 +10043,7 @@ async fn test_fine_grained_scheduling_starts_dependent_before_slow_peer_complete
 
 struct YieldingUpdateProvider {
     change_unrelated_id: bool,
+    pending: bool,
     active: Arc<std::sync::atomic::AtomicUsize>,
     max_active: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -9835,6 +10052,7 @@ impl YieldingUpdateProvider {
     fn new() -> Self {
         Self {
             change_unrelated_id: false,
+            pending: false,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -9843,6 +10061,7 @@ impl YieldingUpdateProvider {
     fn violates_unrelated_id() -> Self {
         Self {
             change_unrelated_id: true,
+            pending: false,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -9850,6 +10069,13 @@ impl YieldingUpdateProvider {
 
     fn max_active(&self) -> usize {
         self.max_active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pending() -> Self {
+        Self {
+            pending: true,
+            ..Self::new()
+        }
     }
 }
 
@@ -9897,11 +10123,15 @@ impl Provider for YieldingUpdateProvider {
         let id = id.clone();
         let identifier = identifier.clone();
         let change_unrelated_id = self.change_unrelated_id;
+        let pending = self.pending;
         let active = self.active.clone();
         let max_active = self.max_active.clone();
         Box::pin(async move {
             let now_active = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             max_active.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
+            if pending {
+                std::future::pending::<()>().await;
+            }
             tokio::task::yield_now().await;
             active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -10494,6 +10724,11 @@ async fn test_update_effect_binding_map_propagation() {
     assert_eq!(result.success_count, 1);
     assert_eq!(result.failure_count(), 0);
     assert!(result.applied_states.contains_key(&ra_id));
+    assert!(result.sent_updates.contains(&ra_id));
+    assert!(matches!(
+        result.carried_dependencies(&plan, &ra_id).policy,
+        CarriedDependencyPolicy::SentUpdate
+    ));
 
     let events = observer.events();
     assert!(events.iter().any(|e| e.starts_with("started:")));
@@ -10524,6 +10759,9 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
         )])),
     )));
 
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let published = Arc::clone(&snapshots);
+
     let input = ExecutionInput {
         observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
@@ -10541,7 +10779,9 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
         schemas: &TEST_SCHEMAS,
         parallelism: crate::executor::TEST_UNCAPPED,
         precompleted_success_count: 0,
-        checkpoint_sink: crate::executor::ExecutionCheckpointSink::noop(),
+        checkpoint_sink: ExecutionCheckpointSink::new(move |checkpoint| {
+            published.lock().unwrap().push(checkpoint)
+        }),
     };
 
     let observer = MockObserver::new();
@@ -10549,6 +10789,15 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
         completed_result(execute_plan(&provider, input, &observer, uncancelled_shutdown()).await);
 
     assert_eq!((result.success_count, result.failure_count()), (0, 1));
+    assert!(result.sent_updates.contains(&id));
+    let snapshots = snapshots.lock().unwrap();
+    assert!(
+        snapshots
+            .iter()
+            .any(|checkpoint| checkpoint.sent_updates.contains(&id)
+                && !checkpoint.applied_states.contains_key(&id)
+                && checkpoint.failure_count() == 1)
+    );
     assert!(matches!(
         result.failures()[0].kind(),
         EffectFailureKind::Provider { .. }

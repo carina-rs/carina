@@ -379,6 +379,7 @@ pub(super) async fn execute_effects_sequential<
         data_source_values: input.data_source_values.clone(),
         bindings: std::mem::take(&mut input.bindings),
         failed_refreshes: HashSet::new(),
+        sent_updates: HashSet::new(),
     };
     let (mut accumulated, wait_identifiers) = ExecutionAccumulator::new(result);
     if input.precompleted_success_count > 0 {
@@ -943,6 +944,7 @@ pub(super) async fn execute_effects_sequential<
             // Snapshot bindings for this effect's resolution.
             let binding_snapshot = accumulated.result().bindings.clone();
             let wait_identifiers = wait_identifiers.clone();
+            let sent_updates = accumulated.sent_updates.clone();
             let provider_check_inputs = &input.provider_check_inputs;
             let runtime_authored = runtime_authored_resource_ids.contains(effect.resource_id());
             let module_gate = &module_gate;
@@ -1042,6 +1044,7 @@ pub(super) async fn execute_effects_sequential<
                     runtime_authored,
                     preparation: &preparation,
                     progress: progress_ref,
+                    sent_updates: &sent_updates,
                 };
                 // Preparation and dispatch each retain a large provider state
                 // machine. Store them separately on the heap so their frames

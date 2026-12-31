@@ -314,6 +314,16 @@ impl StateDestroyDependencies {
         self.0.get(dependency).copied()
     }
 
+    pub fn backfill_kinds(&mut self, desired: &Self) {
+        for (id, kind) in &mut self.0 {
+            if *kind == StateDependencyKind::NotRecorded
+                && let Some(desired_kind) = desired.kind(id)
+            {
+                *kind = desired_kind;
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -10,7 +10,7 @@ pub use create_rows::{
 use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
-use carina_core::executor::{AcceptedRequest, AcceptedRequestKind};
+use carina_core::executor::{AcceptedRequest, AcceptedRequestKind, CarriedDependencies};
 use carina_core::explicit::{
     self, DesiredAuthoringBasis, ExplicitFieldsView, PriorStoredAuthoring, StoredExplicit,
 };
@@ -581,7 +581,15 @@ pub enum RowBasis<'a> {
     /// No desired write completed; rebuild desired metadata while retaining
     /// live pending removals at any authored depth from known prior metadata.
     /// Ambiguous list-element removals remain whole-value comparisons.
-    Carried,
+    Carried(&'a CarriedDependencies),
+    /// Fresh provider values can prove additions, but cannot retire old edges.
+    Refreshed,
+}
+
+enum DependencyBasis<'a> {
+    Desired,
+    Carried(&'a CarriedDependencies),
+    Refreshed(Option<&'a FinalDesiredAttributes>),
 }
 
 /// Provenance of a row rebuilt from provider material. An observation never
@@ -3200,6 +3208,7 @@ impl ResourceState {
         recorded_write_only_keys(schema, attributes, &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_desired_metadata<S, R: ReferenceEquality>(
         &mut self,
         resource: &ResolvedResource<S>,
@@ -3207,6 +3216,7 @@ impl ResourceState {
         stored_attributes: &BTreeMap<String, SnapshotValue>,
         schema: Option<&ResourceSchema>,
         authoring_basis: DesiredAuthoringBasis<'_>,
+        dependency_basis: DependencyBasis<'_>,
         comparison: &ComparisonContext<'_, R>,
     ) {
         if let Some(existing) = existing {
@@ -3240,6 +3250,51 @@ impl ResourceState {
         self.set_stored_explicit(authoring);
         self.binding = resource.binding.clone();
         self.dependency_bindings = resource.state_value_destroy_dependencies().clone();
+        if let Some(existing) = existing {
+            match dependency_basis {
+                DependencyBasis::Desired => {}
+                DependencyBasis::Carried(evidence) => {
+                    self.dependency_bindings = evidence.value_dependencies(
+                        &existing.dependency_bindings,
+                        &self.dependency_bindings,
+                    );
+                    self.directives.depends_on = evidence.explicit_dependencies(
+                        &existing.directives.depends_on,
+                        &self.directives.depends_on,
+                    );
+                }
+                DependencyBasis::Refreshed(final_desired) => {
+                    let desired = resource.state_value_destroy_dependencies();
+                    self.dependency_bindings = existing.dependency_bindings.clone();
+                    self.dependency_bindings.backfill_kinds(desired);
+                    let proven = final_desired.is_some_and(|final_desired| {
+                        resource.attributes.iter().all(|(key, value)| {
+                            let mut references =
+                                carina_core::resource::contains_resource_ref(value);
+                            value.visit_binding_refs(&mut |_| references = true);
+                            if !references {
+                                return true;
+                            }
+                            stored_attributes
+                                .get(key)
+                                .and_then(|value| value.to_value_at(key).ok())
+                                .is_some_and(|provider| {
+                                    carina_core::differ::public_final_desired_matches_provider(
+                                        &provider,
+                                        final_desired,
+                                        key,
+                                        schema,
+                                    )
+                                })
+                        })
+                    });
+                    if proven {
+                        self.dependency_bindings.extend_projected(desired);
+                    }
+                    self.directives.depends_on = existing.directives.depends_on.clone();
+                }
+            }
+        }
     }
 
     /// Build an applied row for a create whose provider reported an identifier
@@ -3431,6 +3486,7 @@ impl ResourceState {
             &stored_attributes,
             schema,
             authoring_basis,
+            DependencyBasis::Desired,
             comparison,
         );
         Ok(row)
@@ -3540,6 +3596,7 @@ impl ResourceState {
             &BTreeMap::new(),
             schema,
             authoring_basis,
+            DependencyBasis::Desired,
             comparison,
         );
         row.bind_to_id(&id);
@@ -3585,6 +3642,7 @@ impl ResourceState {
             &BTreeMap::new(),
             schema,
             DesiredAuthoringBasis::DesiredRead,
+            DependencyBasis::Desired,
             comparison,
         );
         row.bind_to_id(&id);
@@ -3671,7 +3729,7 @@ impl ResourceState {
                 resource,
                 request.resolved_desired_attributes(),
             )?),
-            RowBasis::Imported | RowBasis::Carried => None,
+            RowBasis::Imported | RowBasis::Carried(_) | RowBasis::Refreshed => None,
         };
         let writeback_resource = applied_desired.as_ref().unwrap_or(resource);
         let mut rs = Self::new(
@@ -3707,7 +3765,7 @@ impl ResourceState {
                     );
                 }
             },
-            RowBasis::Imported | RowBasis::Carried => {}
+            RowBasis::Imported | RowBasis::Carried(_) | RowBasis::Refreshed => {}
         }
         let desired_fallback = Sent::only(
             accepted
@@ -3723,7 +3781,9 @@ impl ResourceState {
                 existing,
                 preferred_hashes,
             )?,
-            RowBasis::Imported | RowBasis::Carried => PersistedAttributes::default(),
+            RowBasis::Imported | RowBasis::Carried(_) | RowBasis::Refreshed => {
+                PersistedAttributes::default()
+            }
         };
 
         let mut selected = SelectedStateAttributes::try_from_provider_values(
@@ -3744,7 +3804,7 @@ impl ResourceState {
                 }
             } else {
                 let carries_previous = match row_basis {
-                    RowBasis::Imported | RowBasis::Carried => true,
+                    RowBasis::Imported | RowBasis::Carried(_) | RowBasis::Refreshed => true,
                     RowBasis::Applied(request) => match request.kind() {
                         AcceptedRequestKind::Create(_) => false,
                         AcceptedRequestKind::Update { removed, .. } => !removed.contains(key),
@@ -3782,7 +3842,7 @@ impl ResourceState {
                     final_desired: final_desired.and_then(|values| values.get(&resource.id)),
                 }
             }
-            (Some(previous), RowBasis::Carried | RowBasis::Imported) => {
+            (Some(previous), RowBasis::Carried(_) | RowBasis::Refreshed | RowBasis::Imported) => {
                 match final_desired.and_then(|values| values.get(&resource.id)) {
                     Some(desired) => {
                         PreviousSecretHashAuthority::MatchingFinalDesiredValue { previous, desired }
@@ -3824,7 +3884,9 @@ impl ResourceState {
                 }
             },
             RowBasis::Imported => (NestedWriteOnlyRecord::default(), Vec::new()),
-            RowBasis::Carried => (previous_nested_write_only.clone(), Vec::new()),
+            RowBasis::Carried(_) | RowBasis::Refreshed => {
+                (previous_nested_write_only.clone(), Vec::new())
+            }
         };
         if let Some(schema) = schema {
             nested_write_only.record_sent(
@@ -3858,7 +3920,14 @@ impl ResourceState {
                 DesiredAuthoringBasis::Sent(request.sent_desired_attributes())
             }
             RowBasis::Imported => DesiredAuthoringBasis::DesiredRead,
-            RowBasis::Carried => DesiredAuthoringBasis::CarriedRead,
+            RowBasis::Carried(_) | RowBasis::Refreshed => DesiredAuthoringBasis::CarriedRead,
+        };
+        let dependency_basis = match row_basis {
+            RowBasis::Applied(_) | RowBasis::Imported => DependencyBasis::Desired,
+            RowBasis::Carried(evidence) => DependencyBasis::Carried(evidence),
+            RowBasis::Refreshed => DependencyBasis::Refreshed(
+                final_desired.and_then(|values| values.get(&resource.id)),
+            ),
         };
         rs.populate_desired_metadata(
             resource,
@@ -3866,6 +3935,7 @@ impl ResourceState {
             &state.to_snapshot().attributes,
             schema,
             authoring_basis,
+            dependency_basis,
             comparison,
         );
         Ok(rs)
