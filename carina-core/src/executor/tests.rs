@@ -1943,6 +1943,48 @@ fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
 }
 
 #[test]
+fn carried_dependencies_keep_recorded_edges_for_deferred_child_moves() {
+    use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
+
+    let child = ResolvedResourceId::with_identity("test", "validation_records[0]");
+    let mut payload =
+        crate::test_support::compiled_loop(Box::new(validation_deferred_for_expression()));
+    payload.takeovers.push(crate::effect::DeferredChildOp::Move(
+        crate::effect::MoveEdge::for_test(
+            ResolvedResourceId::with_identity("test", "old"),
+            child.clone(),
+            None,
+        ),
+    ));
+    let mut plan = Plan::new();
+    plan.add(Effect::DeferredCreate(payload));
+    let recorded = StateDestroyDependencies::from_graph_projection(
+        [ResolvedResourceId::with_identity("test", "a")],
+        Kind::Value,
+    );
+    let desired = StateDestroyDependencies::from_graph_projection(
+        [ResolvedResourceId::with_identity("test", "n")],
+        Kind::Value,
+    );
+    for sent in [false, true] {
+        let mut result = empty_execution_result();
+        if sent {
+            result.sent_updates.insert(child.as_inner().clone());
+        }
+        let evidence = result.carried_dependencies(&plan, child.as_inner());
+        let mut expected = recorded.clone();
+        if sent {
+            expected.extend_projected(&desired);
+        }
+        assert_eq!(evidence.value_dependencies(&recorded, &desired), expected);
+        assert_eq!(
+            evidence.explicit_dependencies(&recorded.to_persisted(), &desired.to_persisted()),
+            expected.to_persisted()
+        );
+    }
+}
+
+#[test]
 fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
     use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
 

@@ -1651,11 +1651,14 @@ impl<S> ExecutionResult<S> {
     }
 
     pub fn carried_dependencies(&self, plan: &Plan<S>, id: &ResourceId) -> CarriedDependencies {
-        let policy = if !plan
-            .effects()
-            .iter()
-            .any(|effect| effect.resource_id() == id && effect.mutates_current())
-        {
+        let policy = if !plan.effects().iter().any(|effect| {
+            (effect.resource_id() == id && effect.mutates_current())
+                || effect
+                    .deferred_child_ops()
+                    .iter()
+                    .filter_map(|operation| operation.move_authority())
+                    .any(|movement| movement.to() == id)
+        }) {
             CarriedDependencyPolicy::Unchanged
         } else if self.sent_updates.contains(id) {
             CarriedDependencyPolicy::SentUpdate

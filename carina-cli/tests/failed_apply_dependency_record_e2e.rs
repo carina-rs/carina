@@ -95,6 +95,7 @@ impl Scenario {
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
             .env("CARINA_MOCK_STATE_FILE", self.0.path().join(MOCK))
+            .env("CARINA_MOCK_GENERATED_STRINGS", r#"["x","y"]"#)
             .env_remove(CREATE)
             .env_remove(UPDATE)
             .envs(failure)
@@ -104,6 +105,9 @@ impl Scenario {
         let status = output.status.code();
         let text = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
         assert_eq!(status, Some(code), "{args:?} {failure:?}\n{text}");
+        if matches!(args[0], "plan" | "apply") {
+            assert!(!text.contains("until it succeeds"), "{text}");
+        }
         text
     }
     fn fail(&self, key: &str, identity: &str, saved: bool) -> String {
@@ -254,7 +258,7 @@ fn failed_writeback_records_only_sent_edges_and_destroy_keeps_reader_order() {
 
 #[test]
 fn never_sent_updates_do_not_record_a_false_destroy_cycle() {
-    for args in [DESTROY, APPLY] {
+    for followup in ["apply", "restore", "empty"] {
         let s = Scenario::new(&config("plain", false));
         let (a, d) = (s.row("a"), s.row("d"));
         let next = config("plain", true) + &resource("a", "a", "comment = d.comment");
@@ -264,18 +268,40 @@ fn never_sent_updates_do_not_record_a_false_destroy_cycle() {
         s.kept(&text, "d", &d);
         assert!(s.edges("a", false).is_empty());
         assert_eq!(s.edges("d", false), ["a"]);
-        if args == DESTROY {
-            let (rows, mock) = (s.rows(), s.mock());
-            let text = s.run(DESTROY, None, 1);
-            assert!(text.contains("Circular dependency"), "{text}");
-            assert!(!text.contains("✓ Delete "), "{text}");
-            assert_eq!(s.rows(), rows);
-            assert_eq!(s.mock(), mock);
-            s.write("main.crn", config("plain", false));
-        } else {
-            s.write("main.crn", "");
+        s.run(&["plan", "."], None, 0);
+        let text = s.fail(CREATE, "n", false);
+        s.kept(&text, "a", &a);
+        s.kept(&text, "d", &d);
+        let (rows, mock) = (s.rows(), s.mock());
+        let text = s.run(DESTROY, None, 1);
+        assert!(text.contains("Circular dependency"), "{text}");
+        assert!(text.contains("Nothing was deleted."), "{text}");
+        for hint in [
+            "  - run `carina apply` until it succeeds, then run `carina destroy`",
+            "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
+        ] {
+            assert!(text.contains(hint), "{text}");
         }
-        ordered(&s.run(args, None, 0), ("Delete", "d"), ("Delete", "a"));
+        assert!(!text.contains("✓ Delete "), "{text}");
+        assert_eq!(s.rows(), rows);
+        assert_eq!(s.mock(), mock);
+        if followup == "restore" {
+            s.write("main.crn", config("plain", false));
+        }
+        let text = if followup == "empty" {
+            s.write("main.crn", "");
+            s.run(APPLY, None, 0)
+        } else {
+            s.run(APPLY, None, 0);
+            s.no_changes();
+            s.destroy()
+        };
+        let (first, last) = if followup == "apply" {
+            ("a", "d")
+        } else {
+            ("d", "a")
+        };
+        ordered(&text, ("Delete", first), ("Delete", last));
         assert!(s.rows().is_empty());
         assert!(s.mock().as_object().unwrap().is_empty());
     }
@@ -309,6 +335,44 @@ fn moved_rows_keep_the_dependencies_of_the_same_live_objects() {
         assert_eq!(s.edges(reader, false), expected);
         s.retired(&a);
         s.no_changes();
+    }
+}
+
+#[test]
+fn deferred_child_moves_keep_recorded_dependencies_until_updated() {
+    let base = resource("a", "a", "") + &resource("d", "c-x", "comment = a.identifier");
+    let next = resource("n", "n", "")
+        + "let early = mock.test.deferred_source { name = 'early' }\n\
+           let cs = for v in early.generated_strings { mock.test.resource { name = \"c-${v}\" comment = n.identifier } }\n\
+           moved { from = mock.test.resource 'd' to = mock.test.resource 'cs.x' }\n";
+    for followup in ["apply", "destroy", "empty"] {
+        let s = Scenario::new(&base);
+        let (a, d) = (s.row("a"), s.row("d"));
+        s.write("main.crn", resource("a", "a", "") + &next);
+        let text = s.run(APPLY, None, 0);
+        s.kept(&text, "cs.x", &d);
+        assert_eq!(s.attrs("cs.x")["comment"], "a-id");
+        assert_eq!(s.edges("cs.x", false), ["a"]);
+        s.write("main.crn", &next);
+        let text = s.fail(UPDATE, "cs.x", false);
+        s.kept(&text, "a", &a);
+        s.kept(&text, "cs.x", &d);
+        match followup {
+            "apply" => {
+                ordered(&s.run(APPLY, None, 0), ("Update", "cs.x"), ("Delete", "a"));
+                assert_eq!(s.attrs("cs.x")["comment"], "n-id");
+                s.retired(&a);
+                s.no_changes();
+            }
+            "destroy" => ordered(&s.destroy(), ("Delete", "cs.x"), ("Delete", "a")),
+            "empty" => {
+                s.write("main.crn", "");
+                ordered(&s.run(APPLY, None, 0), ("Delete", "cs.x"), ("Delete", "a"));
+                assert!(s.rows().is_empty());
+                assert!(s.mock().as_object().unwrap().is_empty());
+            }
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -348,7 +412,7 @@ fn refresh_preserves_recorded_edges_and_backfills_legacy_kinds() {
 
 #[test]
 fn reversed_edges_allow_apply_recovery_but_block_unsafe_destroy() {
-    for followup in ["retry", "destroy", "restore"] {
+    for followup in ["retry", "apply", "restore"] {
         let s = Scenario::new(&config("plain", false));
         let d = s.row("d");
         let reversed =
@@ -358,18 +422,25 @@ fn reversed_edges_allow_apply_recovery_but_block_unsafe_destroy() {
         assert!(operation(&text, "Update", "a").is_some(), "{text}");
         s.kept(&text, "d", &d);
         assert_eq!(s.attrs("a")["comment"], "d-id");
+        s.run(&["plan", "."], None, 0);
         if followup == "retry" {
-            s.run(&["plan", "."], None, 0);
             let text = s.fail(UPDATE, "d", false);
             s.kept(&text, "d", &d);
-        } else if followup == "destroy" {
-            let (rows, mock) = (s.rows(), s.mock());
-            let text = s.run(DESTROY, None, 1);
-            assert!(text.contains("Circular dependency"), "{text}");
-            assert!(!text.contains("✓ Delete "), "{text}");
-            assert_eq!(s.rows(), rows);
-            assert_eq!(s.mock(), mock);
-        } else {
+        }
+        let (rows, mock) = (s.rows(), s.mock());
+        let text = s.run(DESTROY, None, 1);
+        assert!(text.contains("Circular dependency"), "{text}");
+        assert!(text.contains("Nothing was deleted."), "{text}");
+        for hint in [
+            "  - run `carina apply` until it succeeds, then run `carina destroy`",
+            "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
+        ] {
+            assert!(text.contains(hint), "{text}");
+        }
+        assert!(!text.contains("✓ Delete "), "{text}");
+        assert_eq!(s.rows(), rows);
+        assert_eq!(s.mock(), mock);
+        if followup == "restore" {
             s.write("main.crn", config("plain", false));
         }
         s.run(APPLY, None, 0);
@@ -409,6 +480,44 @@ fn failed_reader_update_retains_the_deposed_generation_until_recovery() {
         s.retired(&a);
         s.no_changes();
     }
+}
+
+#[test]
+fn a_deposed_reader_is_deleted_before_the_object_it_reads() {
+    let base = resource("a", "a", "");
+    let reader = resource("d", "d", "comment = src.identifier");
+    let s =
+        Scenario::new(&(base.clone() + &resource("src", "s1", "comment = a.identifier") + &reader));
+    let (a, src) = (s.row("a"), s.row("src"));
+    let old_id = src["current"]["identifier"].as_str().unwrap();
+    let next = resource("src", "s2", "comment = 'lit'") + &reader;
+    s.write("main.crn", base + &next);
+    s.fail(UPDATE, "d", false);
+    let row = s.row("src");
+    assert_eq!(row["current"]["attributes"]["name"], "s2");
+    assert_ne!(row["current"]["identifier"], old_id);
+    let deposed = row["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1);
+    assert_eq!(deposed[0]["identifier"], old_id);
+    let identities: Vec<_> = deposed[0]["dependency_bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["identity"].as_str().unwrap())
+        .collect();
+    assert_eq!(identities, ["a"]);
+    s.write("main.crn", &next);
+    let text = s.fail(UPDATE, "d", false);
+    assert!(operation(&text, "Delete", "src").is_none(), "{text}");
+    s.kept(&text, "a", &a);
+    assert_eq!(s.mock()[old_id], src["current"]["attributes"]);
+    let text = s.run(APPLY, None, 0);
+    ordered(&text, ("Update", "d"), ("Delete", "src"));
+    ordered(&text, ("Delete", "src"), ("Delete", "a"));
+    assert_eq!(s.attrs("d")["comment"], "s2-id");
+    s.retired(&a);
+    assert!(s.mock()[old_id].is_null());
+    s.no_changes();
 }
 
 #[test]

@@ -50,8 +50,10 @@ An apply that changes something rewrites every state row in v23. An apply with
 no changes writes nothing, so it does not migrate the state file. Run
 `carina state refresh` to migrate in that case.
 A live apply records graph-derived dependency kinds for completed writes and
-unchanged rows. Failed updates retain recorded edges and add desired edges only
-when the update was sent. `carina state refresh` retains recorded edges and fills
+unchanged rows. A row whose change failed or was skipped keeps its recorded
+edges, and adds desired edges only when its update was sent to the provider. A row
+that `moved` transfers into a `for` over a list known only during apply also keeps
+its recorded edges until a later apply updates it. `carina state refresh` retains recorded edges and fills
 in missing kinds on edges also present in the configuration. It adds desired value dependencies only
 when fresh provider values prove that every reference-bearing attribute matches
 the final desired value; explicit `depends_on` edges remain recorded. If a replacement
