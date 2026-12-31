@@ -71,7 +71,7 @@ let rs = for x in producer.generated_strings {
         &context,
     )
     .1
-    .resolve_graph(&graph)
+    .resolve_graph(&graph, &crate::schema::SchemaRegistry::new())
     .unwrap();
     let (schemas, provider) = crate::provider::comparison_fixture_for_test(
         &schemas,
@@ -523,7 +523,9 @@ fn deposed_only_deferred_preflight(explicit: bool) {
         ..Default::default()
     };
     let graph = crate::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
-    let (template, dependencies) = graph.compile_deferred_for(target).unwrap();
+    let (template, dependencies) = graph
+        .compile_deferred_for(target, &crate::schema::SchemaRegistry::new())
+        .unwrap();
     plan.add(Effect::DeferredCreate(DeferredCreatePayload::new(
         Box::new(template),
         dependencies,
@@ -677,7 +679,10 @@ fn issue_4418_promote_renders_deferred_effect_identity() {
     )
     .unwrap();
     let (template, dependencies) = graph
-        .compile_deferred_for(deferred_replace_test_target())
+        .compile_deferred_for(
+            deferred_replace_test_target(),
+            &crate::schema::SchemaRegistry::new(),
+        )
         .unwrap();
     let expected = template.deferred_effect_id().to_string();
     let producer = ResolvedResource::new(producer.into_value_snapshot());

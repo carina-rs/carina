@@ -431,7 +431,9 @@ fn module_directives_resolve_before_deferred_loop_is_saved() {
     assert_eq!(expanded.deferred_for_expressions().len(), 1);
     let deferred = expanded.deferred_for_expressions()[0].clone();
     let graph = crate::resolved_graph::resolve_expanded_graph(expanded.into()).unwrap();
-    let (compiled, _dependencies) = graph.compile_deferred_for(deferred).unwrap();
+    let (compiled, _dependencies) = graph
+        .compile_deferred_for(deferred, &crate::schema::SchemaRegistry::new())
+        .unwrap();
     let saved = crate::parser::SavedDeferredForExpression::from(compiled);
     let json = serde_json::to_value(&saved)
         .expect("resolved template directives keep the saved-plan format");

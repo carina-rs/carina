@@ -305,7 +305,7 @@ fn compiled_loop_fixture(
     let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(&[producer])
         .expect("fixture graph");
     let (template, dependencies) = graph
-        .compile_deferred_for(*template)
+        .compile_deferred_for(*template, &carina_core::schema::SchemaRegistry::new())
         .expect("fixture loop compilation");
     carina_core::effect::DeferredCreatePayload::new(Box::new(template), dependencies)
 }
