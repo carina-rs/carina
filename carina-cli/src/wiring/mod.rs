@@ -161,16 +161,15 @@ use carina_core::resolved_graph::DataSourceReadGraphMetadata;
 use carina_core::resource::{
     AbsoluteBindingAddress, BindingAddress, Current, DataSource, Directives, LiveComposition,
     ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind,
-    PreventDestroySource, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
-    SnapshotState as State, Value,
+    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
 };
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, DeferredValue};
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
-    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaKind, SchemaRegistry,
-    TypeError, resolve_file_block_names_with_schemas,
+    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaRegistry, TypeError,
+    resolve_file_block_names_with_schemas,
 };
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
 use carina_core::state_row_configuration::{StateRowAddress, StateRowClaim, StateRowConfiguration};
@@ -6372,11 +6371,10 @@ pub(crate) struct DestroyRows {
     rows: IndexMap<StateRowAddress, DestroyRow>,
 }
 
-/// A refreshable row with resolved claims and added move protection.
+/// A refreshable row with claims used for display and retirement metadata.
 pub(crate) struct DestroyRow {
     refreshable: RefreshableOrphan,
     claims: Vec<StateRowClaim>,
-    move_protection: Option<PreventDestroySource>,
 }
 
 impl DestroyRows {
@@ -6391,35 +6389,7 @@ impl DestroyRow {
     }
 
     fn protected_claim(&self) -> Option<&StateRowClaim> {
-        self.claims
-            .iter()
-            .filter(|claim| claim.protection().is_some())
-            .min_by_key(|claim| match claim.protection() {
-                Some(PreventDestroySource::ExplicitDirective) => 0,
-                Some(PreventDestroySource::SchemaDefault) => 1,
-                None => 2,
-            })
-    }
-
-    pub(crate) fn protection(&self, schemas: &SchemaRegistry) -> Option<PreventDestroySource> {
-        if let Some(source) = self
-            .protected_claim()
-            .and_then(StateRowClaim::protection)
-            .or(self.move_protection)
-        {
-            return Some(source);
-        }
-        if self.claims.is_empty() {
-            schemas
-                .resolve_directives(
-                    self.refreshable.current().id(),
-                    SchemaKind::Resource,
-                    &self.refreshable.as_orphan().directives().into(),
-                )
-                .prevent_destroy_source()
-        } else {
-            None
-        }
+        StateRowClaim::preferred(&self.claims)
     }
 
     pub(crate) fn configured_directives(&self) -> Option<&Directives> {
@@ -6786,13 +6756,11 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
             .refreshable
             .destroy_rows()
             .map(|(id, refreshable)| {
-                let move_protection = configuration.move_protection(&id);
                 (
                     id,
                     DestroyRow {
                         refreshable,
                         claims: Vec::new(),
-                        move_protection,
                     },
                 )
             })

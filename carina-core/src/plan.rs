@@ -356,6 +356,8 @@ pub enum PlanErrorKind {
         action: PreventDestroyAction,
         source: PreventDestroySource,
     },
+    /// Additive protection from a declaration that cannot claim the persisted row.
+    DeclaredPreventDestroy(Box<crate::row_protection::DeclaredProtection>),
     SchemaNotRegistered(SchemaNotRegisteredError),
     ReplacementCannotCoexist(ReplacementCannotCoexistError),
     UnchangedUniqueName(UnchangedUniqueNameError),
@@ -795,6 +797,7 @@ impl PlanErrorKind {
                     f.write_str(SCHEMA_DEFAULT_PREVENT_DESTROY_OPT_OUT)
                 }
             },
+            Self::DeclaredPreventDestroy(protection) => f.write_str(&protection.message(crate::row_protection::ProtectionContext::Plan, project_dir)),
             Self::SchemaNotRegistered(err) => write!(f, "{err}"),
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
             Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None, project_dir),
@@ -947,6 +950,9 @@ impl PlanError {
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
             PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::PriorValueNowThroughWait(error) => write!(f, "{error}"),
+            kind @ PlanErrorKind::DeclaredPreventDestroy(_) => {
+                kind.fmt_with_project_dir(f, project_dir)
+            }
             PlanErrorKind::Knowledge { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }

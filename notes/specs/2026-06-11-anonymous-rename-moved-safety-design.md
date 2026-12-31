@@ -436,10 +436,47 @@ the one at the row's own address if no block names that one as `to`. Every other
 declaration can add protection but not remove it. Protection recorded in state
 covers only its own row.
 
-A declaration is compared with a row including the provider instance, so a
-declaration that names another instance than the row does not protect it, with
-or without a `moved` block. A declaration inside a `for` whose list is not
-known yet does not protect a row either.
+**Rows that no declaration matches exactly (2026-12-31, carina#4936 and
+carina#4937, decided by the user).** This replaces two rules of 2026-12-29: that
+a declaration naming another provider instance than the row does not protect it,
+and that a declaration inside a `for` whose list is not known does not either.
+`plan`, `apply` and `destroy` now ask one shared judgement whether a row may be
+deleted. It protects the row, besides the cases above, when `prevent_destroy`
+is on:
+
+- a declaration at the row's address that names another provider instance, unless
+  a declaration names both the address and the instance of the row;
+- a `for` with `let` whose list is not known, if the row has the name of one of
+  its children;
+- a `for` without `let` whose list is not known, if it may have created the row:
+  same module, same resource type, and no other declaration stands for the row.
+  A resource the `for` never created can match too, which was accepted because a
+  deletion cannot be undone;
+- a `for` with `let` whose list is not known, if the row still has the name it
+  got before the `let` was added, under the same three conditions.
+
+The provider instance is not compared in any of them. These rules only add
+protection. They never replace the protection recorded in state.
+
+The value of `prevent_destroy` in such a `for` can itself depend on the list
+(`prevent_destroy = x.protect`), so it is not known either. The `for` then counts
+as protecting (decided by the user, 2026-12-31), unless state records an explicit
+value for the row: `destroy` never expands the loop, so without this exception an
+apply that resolved the value to `false` would not let `destroy` continue. The
+cost is that a `false` recorded from an earlier literal cannot be told apart from
+one resolved from the list, so after changing `prevent_destroy = false` to
+`prevent_destroy = x.protect` the protection starts with the next apply.
+
+`destroy` never expands a `for` over a value that is known only at apply, so the
+last three apply to it even right after an apply. `plan` and `apply` usually
+know the list from the refreshed state; the rules apply to them only when the
+same change makes the list unknown, for example by replacing the resource it is
+read from. A child that a known list no longer contains is deleted as before.
+
+A changed `let` name without a `moved` block is outside these rules: the row
+under the old name is not protected by the declaration under the new one,
+whether the declaration is a resource or a `for`. A saved plan written before
+`prevent_destroy` was added is applied as written.
 
 For everything else one rule applies: where an address is the `from` or the `to`
 of a move that has a source row in state, the configuration is not used to

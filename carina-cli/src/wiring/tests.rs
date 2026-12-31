@@ -15,6 +15,7 @@ fn test_github_source(value: &str) -> carina_core::provider_source::GithubSource
 }
 
 use super::*;
+use carina_core::schema::SchemaKind;
 
 mod move_authority;
 
@@ -37,7 +38,6 @@ fn loaded_state_for_test(state: &StateFile) -> StateFile {
 
 #[test]
 fn historical_binding_view_preserves_managed_and_legacy_data_source_kinds() {
-    use carina_core::schema::SchemaKind;
     use carina_state::ResourceState;
 
     let ctx = WiringContext::new_for_test(
@@ -16658,7 +16658,19 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
             panic!("expected one state row");
         };
         assert_eq!(row_id.as_resolved(), &id);
-        assert_eq!(row.protection(&schemas), expected, "{claims:?}");
+        assert_eq!(
+            configuration
+                .deletion_permit(
+                    row_id,
+                    row.refreshable().as_orphan().binding_address(),
+                    row.refreshable().as_orphan().directives(),
+                    &schemas
+                )
+                .err()
+                .map(|protection| protection.source()),
+            expected,
+            "{claims:?}"
+        );
         let persisted: Directives = row.refreshable().as_orphan().directives().into();
         let retirement_directives = row.configured_directives().unwrap_or(&persisted);
         assert_eq!(
@@ -16716,15 +16728,48 @@ fn destroy_row_move_protection_adds_to_unprotected_claims_and_preserves_unclaime
         .unwrap();
     assert_eq!(row.claims.len(), 1);
     assert!(row.claims[0].protection().is_none());
-    assert_eq!(row.move_protection, Some(ExplicitDirective));
-    assert_eq!(row.protection(&schemas), Some(ExplicitDirective));
+    assert_eq!(
+        configuration
+            .declared_protections()
+            .for_row(&id("o2"), None)
+            .map(|protection| protection.source),
+        Some(ExplicitDirective)
+    );
+    assert_eq!(
+        configuration
+            .deletion_permit(
+                &StateRowAddress::from_refresh_row(row.refreshable().as_orphan()),
+                row.refreshable().as_orphan().binding_address(),
+                row.refreshable().as_orphan().directives(),
+                &schemas
+            )
+            .err()
+            .map(|protection| protection.source()),
+        Some(ExplicitDirective)
+    );
     let (_, row) = rows
         .iter()
         .find(|(address, _)| address.as_resolved() == &id("recorded"))
         .unwrap();
     assert!(row.claims.is_empty());
-    assert!(row.move_protection.is_none());
-    assert_eq!(row.protection(&schemas), Some(ExplicitDirective));
+    assert!(
+        configuration
+            .declared_protections()
+            .for_row(&id("recorded"), None)
+            .is_none()
+    );
+    assert_eq!(
+        configuration
+            .deletion_permit(
+                &StateRowAddress::from_refresh_row(row.refreshable().as_orphan()),
+                row.refreshable().as_orphan().binding_address(),
+                row.refreshable().as_orphan().directives(),
+                &schemas
+            )
+            .err()
+            .map(|protection| protection.source()),
+        Some(ExplicitDirective)
+    );
 }
 
 #[test]

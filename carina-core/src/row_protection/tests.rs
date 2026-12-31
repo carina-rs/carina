@@ -1,0 +1,1090 @@
+use super::*;
+use crate::parser::{ForBinding, SourceSpan};
+use crate::resource::{
+    CompositionCallPath, LegacyLoopAddress, LoopKind, LoopSource, ModuleInstanceScope,
+    UnboundLoopTemplate, Value, absolute_binding_address_for_test as binding,
+};
+use std::path::Path;
+
+fn id(name: &str, instance: Option<&str>) -> ResolvedResourceId {
+    ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        crate::resource::ResourceIdentity::try_from(name.to_owned()).unwrap(),
+        instance.map(str::to_owned),
+    )
+}
+
+fn resource(name: &str, instance: Option<&str>, setting: Option<bool>) -> Resource {
+    let mut resource = Resource::from_id(id(name, instance).into_inner());
+    if let Some(setting) = setting {
+        resource.directives.set_prevent_destroy(setting);
+    }
+    resource
+}
+
+fn moves(pairs: &[(&str, &str)]) -> ResolvedMovePairs {
+    let mut plan = crate::plan::Plan::new();
+    for (from, to) in pairs {
+        plan.add(crate::effect::Effect::Move(
+            crate::effect::MoveEdge::for_test(id(from, None), id(to, None), None),
+        ));
+    }
+    ResolvedMovePairs::from_saved_plan(plan.move_effects())
+}
+
+fn template(
+    bound: Option<&str>,
+    module: Option<&str>,
+    instance: Option<&str>,
+    setting: Option<bool>,
+) -> DeferredForExpression {
+    let target = match bound {
+        Some(name) => DeferredForTarget::bound(binding(name)).unwrap(),
+        None => DeferredForTarget::Unbound {
+            template: UnboundLoopTemplate::new(
+                LoopSource::authored(
+                    Path::new("main.crn"),
+                    SourceSpan::dummy(),
+                    "for x in g.generated_strings",
+                    LoopKind::For,
+                ),
+                LegacyLoopAddress::new("_for0"),
+            ),
+        },
+    };
+    let mut resource = Resource::<ModuleSource, LoopSlot>::pending_with_provider(
+        "mock",
+        "test.resource",
+        instance.map(str::to_owned),
+    );
+    let mut directives = Directives::<AbsoluteBindingAddress>::default();
+    if let Some(setting) = setting {
+        directives.set_prevent_destroy(setting);
+    }
+    resource.directives = directives.into_loop_template();
+    resource.module_source = Some(match module {
+        None => ModuleSource::Root,
+        Some(path) => ModuleSource::expanded_module(
+            "fixture",
+            path,
+            ModuleInstanceScope::for_call("fixture", Some(path), path),
+            CompositionCallPath::default(),
+        ),
+    });
+    DeferredForExpression::new(
+        Some("main.crn".to_owned()),
+        7,
+        "for x in g.generated_strings".to_owned(),
+        target,
+        Value::root_resource_ref("g", "generated_strings", Vec::new()),
+        ForBinding::Simple("x".to_owned()),
+        resource,
+    )
+}
+
+const UNKNOWN_SETTING: &str = "lookup({ keep = true }, x, false)";
+
+fn template_with_setting(bound: bool, setting: &str) -> DeferredForExpression {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let binding = if bound { "let cs = " } else { "" };
+    let file = crate::parser::parse(
+        &format!(
+            "let g = mock.test.deferred_source {{ name = 'g' }}\n{binding}for (_, x) in g.generated_strings {{ mock.test.resource {{ name = x directives {{ prevent_destroy = {setting} }} }} }}"
+        ),
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&SchemaRegistry::new(), &context)
+    .unwrap();
+    let [template] = file.deferred_for_expressions().as_slice() else {
+        panic!("expected exactly one retained loop");
+    };
+    assert_eq!(
+        matches!(
+            template
+                .template_resource()
+                .as_resource()
+                .directives
+                .template_prevent_destroy_setting(),
+            LoopDirective::PerElement(_)
+        ),
+        setting == UNKNOWN_SETTING,
+    );
+    template.clone()
+}
+
+fn protections(
+    resources: &[Resource],
+    templates: &[DeferredForExpression],
+    moves: &ResolvedMovePairs,
+    schemas: &SchemaRegistry,
+) -> DeclaredProtections {
+    DeclaredProtections::new(resources, templates, moves, schemas)
+}
+
+fn judge_configuration(
+    resources: &[Resource],
+    templates: &[DeferredForExpression],
+) -> DeclaredProtections {
+    protections(resources, templates, &moves(&[]), &SchemaRegistry::new())
+}
+
+fn permit(
+    protections: &DeclaredProtections,
+    row: &ResolvedResourceId,
+    recorded_binding: Option<&AbsoluteBindingAddress>,
+    recorded: PersistedDirectives,
+) -> Result<DeletableRow, RowDeletionProtection> {
+    protections.deletion_permit(row, recorded_binding, &recorded, &SchemaRegistry::new())
+}
+
+#[test]
+fn other_instance_adds_protection_without_claiming_the_row() {
+    let declared = resource("a", Some("east"), Some(true));
+    let judgement = judge_configuration(&[declared], &[]);
+    let row = id("a", None);
+    let protection = judgement.for_row(&row, Some(&binding("a"))).unwrap();
+    assert_eq!(protection.source, PreventDestroySource::ExplicitDirective);
+    assert!(
+        matches!(protection.reason, DeclaredProtectionReason::OtherInstance { declared } if declared == id("a", Some("east")))
+    );
+    assert!(
+        judgement
+            .claims(&StateRowAddress::from_resolved(row.clone()))
+            .is_empty()
+    );
+    assert!(matches!(
+        permit(&judgement, &row, None, PersistedDirectives::default()),
+        Err(RowDeletionProtection::Declared(_))
+    ));
+}
+
+#[test]
+fn an_exact_unprotected_declaration_replaces_recorded_protection() {
+    let judgement = judge_configuration(
+        &[
+            resource("a", None, Some(false)),
+            resource("a", Some("east"), Some(true)),
+        ],
+        &[],
+    );
+    let row = id("a", None);
+    assert!(judgement.for_row(&row, None).is_none());
+    assert!(
+        permit(
+            &judgement,
+            &row,
+            None,
+            PersistedDirectives::default().with_prevent_destroy(true)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn an_unprotected_other_instance_never_replaces_recorded_protection() {
+    let judgement = judge_configuration(&[resource("a", Some("east"), Some(false))], &[]);
+    let row = id("a", None);
+    assert!(judgement.for_row(&row, None).is_none());
+    assert_eq!(
+        permit(
+            &judgement,
+            &row,
+            None,
+            PersistedDirectives::default().with_prevent_destroy(true)
+        )
+        .unwrap_err(),
+        RowDeletionProtection::Existing(PreventDestroySource::ExplicitDirective)
+    );
+}
+
+#[test]
+fn loop_protection_never_claims_a_row_or_removes_its_recorded_protection() {
+    let row = id("old", None);
+    for setting in [None, Some(false), Some(true)] {
+        let judgement = judge_configuration(&[], &[template(None, None, None, setting)]);
+        assert_eq!(judgement.claimed_addresses().count(), 0);
+        assert!(
+            permit(
+                &judgement,
+                &row,
+                None,
+                PersistedDirectives::default().with_prevent_destroy(true)
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn recorded_protection_takes_precedence_over_all_loop_and_move_reasons() {
+    for recorded_source in [
+        PreventDestroySource::ExplicitDirective,
+        PreventDestroySource::SchemaDefault,
+    ] {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            crate::schema::ResourceSchema::new("test.resource")
+                .default_prevent_destroy()
+                .validate()
+                .unwrap(),
+        );
+        let recorded = match recorded_source {
+            PreventDestroySource::ExplicitDirective => {
+                PersistedDirectives::default().with_prevent_destroy(true)
+            }
+            PreventDestroySource::SchemaDefault => PersistedDirectives::default(),
+        };
+        for (bound, name, recorded_binding) in [
+            (Some("cs"), "cs[0]", Some(binding("cs[0]"))),
+            (None, "old", None),
+            (Some("cs"), "old", None),
+        ] {
+            let judgement = protections(
+                &[],
+                &[template(bound, None, Some("east"), Some(true))],
+                &moves(&[]),
+                &schemas,
+            );
+            let row = id(name, None);
+            let reason = judgement
+                .for_row(&row, recorded_binding.as_ref())
+                .unwrap()
+                .reason;
+            assert!(matches!(
+                (bound, name, reason),
+                (Some(_), "cs[0]", DeclaredProtectionReason::LoopChild { .. })
+                    | (None, _, DeclaredProtectionReason::PossibleLoopChild { .. })
+                    | (
+                        Some(_),
+                        "old",
+                        DeclaredProtectionReason::FormerlyUnboundLoopChild { .. }
+                    )
+            ));
+            assert_eq!(
+                judgement
+                    .deletion_permit(&row, recorded_binding.as_ref(), &recorded, &schemas)
+                    .unwrap_err(),
+                RowDeletionProtection::Existing(recorded_source),
+            );
+        }
+
+        let judgement = protections(
+            &[
+                resource("middle", None, Some(false)),
+                resource("new", None, Some(true)),
+            ],
+            &[],
+            &moves(&[("old", "middle"), ("middle", "new")]),
+            &schemas,
+        );
+        for instance in [None, Some("east")] {
+            let row = id("old", instance);
+            assert!(matches!(
+                judgement.for_row(&row, None).unwrap().reason,
+                DeclaredProtectionReason::MoveConnected { .. }
+            ));
+            assert_eq!(
+                judgement
+                    .deletion_permit(&row, None, &recorded, &schemas)
+                    .unwrap_err(),
+                RowDeletionProtection::Existing(recorded_source),
+            );
+        }
+    }
+}
+
+#[test]
+fn renaming_a_resource_binding_does_not_protect_its_old_row() {
+    let judgement = judge_configuration(&[resource("b", None, Some(true))], &[]);
+    let row = id("a", None);
+    assert!(judgement.for_row(&row, Some(&binding("a"))).is_none());
+    assert!(
+        permit(
+            &judgement,
+            &row,
+            Some(&binding("a")),
+            PersistedDirectives::default()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn moves_add_protection_on_other_instances_without_widening_the_connected_group() {
+    let judgement = protections(
+        &[
+            resource("new", None, Some(true)),
+            resource("middle", None, Some(false)),
+        ],
+        &[],
+        &moves(&[("old", "middle"), ("middle", "new"), ("unrelated", "other")]),
+        &SchemaRegistry::new(),
+    );
+    for name in ["old", "middle", "new"] {
+        for instance in [None, Some("east")] {
+            let row = id(name, instance);
+            assert!(judgement.for_row(&row, None).is_some(), "{row}");
+            assert!(
+                permit(&judgement, &row, None, PersistedDirectives::default()).is_err(),
+                "{row}"
+            );
+        }
+    }
+    assert!(matches!(
+        judgement
+            .for_row(&id("old", Some("east")), None)
+            .unwrap()
+            .reason,
+        DeclaredProtectionReason::MoveConnected { .. }
+    ));
+    assert!(judgement.for_row(&id("unrelated", None), None).is_none());
+    assert_eq!(judgement.claimed_addresses().count(), 2);
+}
+
+#[test]
+fn bound_templates_protect_only_direct_children_ignoring_instance() {
+    let judgement = judge_configuration(
+        &[],
+        &[template(Some("m.cs"), Some("m"), Some("east"), Some(true))],
+    );
+    for name in ["m.cs[0]", "m.cs['a.b']", "m.cs[\"a.b\"]"] {
+        assert!(matches!(
+            judgement
+                .for_row(&id(name, None), Some(&binding(name)))
+                .unwrap()
+                .reason,
+            DeclaredProtectionReason::LoopChild { .. }
+        ));
+    }
+    for name in ["m.cs[0].nested", "m.cs[?]", "m.other[0]", "other.cs[0]"] {
+        assert!(
+            judgement
+                .for_row(&id(name, None), Some(&binding(name)))
+                .is_none(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn unbound_templates_include_rows_with_recorded_bindings() {
+    let judgement = judge_configuration(&[], &[template(None, None, Some("east"), Some(true))]);
+    for recorded_binding in [None, Some(binding("old[0]"))] {
+        assert!(matches!(
+            judgement
+                .for_row(&id("old[0]", None), recorded_binding.as_ref())
+                .unwrap()
+                .reason,
+            DeclaredProtectionReason::PossibleLoopChild { .. }
+        ));
+    }
+}
+
+#[test]
+fn formerly_unbound_detection_uses_the_recorded_binding_and_not_the_identity() {
+    let judgement =
+        judge_configuration(&[], &[template(Some("ds"), None, Some("east"), Some(true))]);
+    for name in ["resource_hash", "cs[0]", "cs['a.b']"] {
+        assert!(matches!(
+            judgement.for_row(&id(name, None), None).unwrap().reason,
+            DeclaredProtectionReason::FormerlyUnboundLoopChild { .. }
+        ));
+        assert!(
+            judgement
+                .for_row(&id(name, None), Some(&binding(name)))
+                .is_none(),
+            "a renamed let must not acquire protection: {name}"
+        );
+    }
+}
+
+#[test]
+fn module_membership_uses_checked_address_segments() {
+    for (module, child, outsiders) in [
+        (None, "cs['a.b']", vec!["m.cs[0]", "m[0].cs[0]"]),
+        (
+            Some("m"),
+            "m.cs[0]",
+            vec!["cs[0]", "mm.cs[0]", "m.inner.cs[0]", "m[0].cs[0]"],
+        ),
+        (
+            Some("m.inner"),
+            "m.inner.cs[0]",
+            vec!["m.cs[0]", "m.inner2.cs[0]", "m.inner.deep.cs[0]"],
+        ),
+        (
+            Some("m[0]"),
+            "m[0].cs[0]",
+            vec!["m.cs[0]", "m[1].cs[0]", "m[0].inner.cs[0]"],
+        ),
+        (
+            Some("m['a.b']"),
+            "m['a.b'].cs['c.d']",
+            vec!["m['a'].b.cs[0]", "m['a.b'].inner.cs[0]"],
+        ),
+        (
+            Some("m[\"a.b\"].n[2]"),
+            "m[\"a.b\"].n[2].cs[0]",
+            vec!["m[\"a.b\"].n[3].cs[0]", "m[\"a.b\"].cs[0]"],
+        ),
+    ] {
+        for bound in [None, Some("new_cs")] {
+            let judgement =
+                judge_configuration(&[], &[template(bound, module, Some("east"), Some(true))]);
+            assert!(
+                judgement.for_row(&id(child, None), None).is_some(),
+                "{module:?}: {child}"
+            );
+            for outsider in &outsiders {
+                assert!(
+                    judgement.for_row(&id(outsider, None), None).is_none(),
+                    "{module:?}: {outsider}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn another_provider_or_type_is_never_a_loop_child() {
+    let judgement = judge_configuration(
+        &[],
+        &[
+            template(None, None, None, Some(true)),
+            template(Some("cs"), None, None, Some(true)),
+        ],
+    );
+    for (provider, kind) in [("other", "test.resource"), ("mock", "test.other")] {
+        let row = ResolvedResourceId::with_provider_identity(provider, kind, "cs[0]", None);
+        assert!(judgement.for_row(&row, None).is_none());
+    }
+}
+
+#[test]
+fn any_other_declaration_stands_for_the_row_even_without_protection() {
+    for declarations in [
+        vec![resource("old", None, Some(false))],
+        vec![resource("old", Some("east"), Some(false))],
+    ] {
+        let judgement = judge_configuration(
+            &declarations,
+            &[
+                template(None, None, None, Some(true)),
+                template(Some("cs"), None, None, Some(true)),
+            ],
+        );
+        assert!(judgement.for_row(&id("old", None), None).is_none());
+    }
+    let judgement = protections(
+        &[],
+        &[template(None, None, None, Some(true))],
+        &moves(&[("old", "new")]),
+        &SchemaRegistry::new(),
+    );
+    assert!(judgement.for_row(&id("old", Some("east")), None).is_none());
+    assert!(judgement.for_row(&id("new", Some("east")), None).is_none());
+    let judgement = judge_configuration(
+        &[],
+        &[
+            template(None, None, None, Some(true)),
+            template(Some("cs"), None, Some("east"), Some(false)),
+        ],
+    );
+    assert!(judgement.for_row(&id("cs[0]", None), None).is_none());
+}
+
+#[test]
+fn two_unbound_loops_do_not_cancel_protection_or_create_claims() {
+    for settings in [
+        [Some(false), Some(true)],
+        [Some(true), Some(false)],
+        [Some(true), Some(true)],
+    ] {
+        let judgement = judge_configuration(
+            &[],
+            &[
+                template(None, None, None, settings[0]),
+                template(None, None, None, settings[1]),
+            ],
+        );
+        assert!(matches!(
+            judgement.for_row(&id("old", None), None).unwrap().reason,
+            DeclaredProtectionReason::PossibleLoopChild { .. }
+        ));
+        assert_eq!(judgement.claimed_addresses().count(), 0);
+    }
+}
+
+#[test]
+fn explicit_false_and_absent_protection_do_not_protect_rows() {
+    for setting in [None, Some(false)] {
+        let judgement = judge_configuration(
+            &[resource("a", Some("east"), setting)],
+            &[
+                template(None, None, None, setting),
+                template(Some("cs"), None, None, setting),
+            ],
+        );
+        for name in ["a", "cs[0]", "old"] {
+            assert!(judgement.for_row(&id(name, None), None).is_none());
+            assert!(
+                permit(
+                    &judgement,
+                    &id(name, None),
+                    None,
+                    PersistedDirectives::default()
+                )
+                .is_ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_defaults_and_explicit_opt_out_apply_to_resources_and_templates() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        crate::schema::ResourceSchema::new("test.resource")
+            .default_prevent_destroy()
+            .validate()
+            .unwrap(),
+    );
+    for setting in [None, Some(false)] {
+        let judgement = protections(
+            &[resource("a", Some("east"), setting)],
+            &[template(None, None, Some("east"), setting)],
+            &moves(&[]),
+            &schemas,
+        );
+        for name in ["a", "old"] {
+            let protection = judgement.for_row(&id(name, None), None);
+            assert_eq!(
+                protection.as_ref().map(|protection| protection.source),
+                setting
+                    .is_none()
+                    .then_some(PreventDestroySource::SchemaDefault)
+            );
+            if let Some(protection) = protection {
+                let text = protection.message(ProtectionContext::Destroy, Path::new("."));
+                assert!(text.contains("set prevent_destroy = false"), "{text}");
+                assert!(!text.contains("remove prevent_destroy"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bound_template_defaults_protect_direct_and_formerly_unbound_children() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        crate::schema::ResourceSchema::new("test.resource")
+            .default_prevent_destroy()
+            .validate()
+            .unwrap(),
+    );
+    for setting in [None, Some(false)] {
+        let judgement = protections(
+            &[],
+            &[template(Some("cs"), None, Some("east"), setting)],
+            &moves(&[]),
+            &schemas,
+        );
+        for (name, recorded_binding) in [("cs[0]", Some(binding("cs[0]"))), ("old", None)] {
+            let result = judgement.deletion_permit(
+                &id(name, None),
+                recorded_binding.as_ref(),
+                &PersistedDirectives::default().with_prevent_destroy(false),
+                &schemas,
+            );
+            assert_eq!(
+                result.err().map(|protection| protection.source()),
+                setting
+                    .is_none()
+                    .then_some(PreventDestroySource::SchemaDefault)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_known_list_shrink_has_no_retained_template_to_protect_the_removed_element() {
+    let judgement = judge_configuration(&[resource("cs[0]", None, Some(true))], &[]);
+    let row = id("cs[1]", None);
+    assert!(judgement.for_row(&row, Some(&binding("cs[1]"))).is_none());
+    assert!(
+        permit(
+            &judgement,
+            &row,
+            Some(&binding("cs[1]")),
+            PersistedDirectives::default()
+        )
+        .is_ok()
+    );
+    assert!(
+        permit(
+            &judgement,
+            &row,
+            Some(&binding("cs[1]")),
+            PersistedDirectives::default().with_prevent_destroy(true)
+        )
+        .is_err(),
+        "shrinking a known list must still honor protection recorded in state"
+    );
+}
+
+#[test]
+fn loop_settings_and_recorded_settings_have_distinct_protection_semantics() {
+    for (bound, name, recorded_binding) in [
+        (true, "cs[0]", Some(binding("cs[0]"))),
+        (false, "old", None),
+        (false, "old[0]", Some(binding("old[0]"))),
+        (true, "old", None),
+    ] {
+        for setting in [UNKNOWN_SETTING, "true", "false"] {
+            let judgement = judge_configuration(&[], &[template_with_setting(bound, setting)]);
+            assert_eq!(judgement.claimed_addresses().count(), 0);
+            for recorded in [None, Some(true), Some(false)] {
+                let directives = recorded.map_or_else(PersistedDirectives::default, |value| {
+                    PersistedDirectives::default().with_prevent_destroy(value)
+                });
+                let result = permit(
+                    &judgement,
+                    &id(name, None),
+                    recorded_binding.as_ref(),
+                    directives,
+                );
+                let context = format!(
+                    "bound={bound}, row={name}, binding={recorded_binding:?}, setting={setting}, recorded={recorded:?}"
+                );
+                if recorded == Some(true) {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        RowDeletionProtection::Existing(PreventDestroySource::ExplicitDirective),
+                        "{context}",
+                    );
+                } else if setting == "true" || (setting == UNKNOWN_SETTING && recorded.is_none()) {
+                    let Err(RowDeletionProtection::Declared(protection)) = result else {
+                        panic!("{context}: expected loop protection");
+                    };
+                    assert_eq!(protection.setting_is_unknown(), setting == UNKNOWN_SETTING);
+                    assert_eq!(
+                        RowDeletionProtection::Declared(protection).resolved_source(),
+                        (setting == "true").then_some(PreventDestroySource::ExplicitDirective),
+                        "{context}",
+                    );
+                } else {
+                    assert!(result.is_ok(), "{context}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recorded_false_for_an_unknown_setting_does_not_cancel_another_protecting_loop() {
+    for (bound, known_binding, name, recorded_binding) in [
+        (false, None, "old", None),
+        (true, Some("other"), "old", None),
+        (false, Some("cs"), "cs[0]", Some(binding("cs[0]"))),
+    ] {
+        let unknown = template_with_setting(bound, UNKNOWN_SETTING);
+        let known = template(known_binding, None, None, Some(true));
+        for templates in [
+            [unknown.clone(), known.clone()],
+            [known.clone(), unknown.clone()],
+        ] {
+            let judgement = judge_configuration(&[], &templates);
+            let Err(RowDeletionProtection::Declared(protection)) = permit(
+                &judgement,
+                &id(name, None),
+                recorded_binding.as_ref(),
+                PersistedDirectives::default().with_prevent_destroy(false),
+            ) else {
+                panic!("the other loop must still protect the row, bound={bound}");
+            };
+            assert!(!protection.setting_is_unknown());
+        }
+    }
+}
+
+#[test]
+fn recorded_false_for_an_unknown_setting_does_not_cancel_a_protecting_declaration() {
+    for bound in [false, true] {
+        let name = if bound { "cs[0]" } else { "old" };
+        let recorded_binding = bound.then(|| binding(name));
+        let unknown = template_with_setting(bound, UNKNOWN_SETTING);
+        for (resources, moves) in [
+            (vec![resource(name, None, Some(true))], moves(&[])),
+            (vec![resource(name, Some("east"), Some(true))], moves(&[])),
+            (
+                vec![resource("new", None, Some(true))],
+                moves(&[(name, "new")]),
+            ),
+        ] {
+            let judgement = protections(
+                &resources,
+                std::slice::from_ref(&unknown),
+                &moves,
+                &SchemaRegistry::new(),
+            );
+            let protection = permit(
+                &judgement,
+                &id(name, None),
+                recorded_binding.as_ref(),
+                PersistedDirectives::default().with_prevent_destroy(false),
+            )
+            .unwrap_err();
+            assert_eq!(
+                protection.resolved_source(),
+                Some(PreventDestroySource::ExplicitDirective),
+                "bound={bound}, protection={protection:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_per_element_messages_list_context_specific_ways_out() {
+    for (bound, name, recorded_binding) in [
+        (true, "cs[0]", Some(binding("cs[0]"))),
+        (false, "old", None),
+        (true, "old", None),
+    ] {
+        let judgement = judge_configuration(&[], &[template_with_setting(bound, UNKNOWN_SETTING)]);
+        let Err(RowDeletionProtection::Declared(protection)) = permit(
+            &judgement,
+            &id(name, None),
+            recorded_binding.as_ref(),
+            PersistedDirectives::default(),
+        ) else {
+            panic!("an unspecified recorded setting must stop for an unknown value");
+        };
+        for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
+            let text = protection.message(context, Path::new("."));
+            assert!(
+                text.contains("the list and the value of prevent_destroy in its body are not known until apply"),
+                "{text}",
+            );
+            assert!(
+                text.contains("write `prevent_destroy = false` directly in the for body"),
+                "{text}",
+            );
+            assert!(!text.contains("remove prevent_destroy"), "{text}");
+            assert!(!text.contains("put `let`"), "{text}");
+            match context {
+                ProtectionContext::Destroy => {
+                    assert!(text.contains("run `carina apply` first"), "{text}");
+                    assert!(text.contains("or use --force"), "{text}");
+                }
+                ProtectionContext::Plan => {
+                    assert!(
+                        text.contains(
+                            "undo the change that makes the list unknown and apply first"
+                        ),
+                        "{text}",
+                    );
+                    assert!(!text.contains("run `carina apply` first"), "{text}");
+                    assert!(!text.contains("--force"), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn move_connected_message_only_requires_opting_out_on_the_declaration() {
+    let judgement = protections(
+        &[resource("new", None, Some(true))],
+        &[],
+        &moves(&[("old", "new")]),
+        &SchemaRegistry::new(),
+    );
+    let protection = judgement.for_row(&id("old", Some("east")), None).unwrap();
+    for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
+        let text = protection.message(context, Path::new("."));
+        assert_eq!(
+            text,
+            "Cannot delete mock.test.resource.old (provider instance `east`): a `moved` block connects it to mock.test.resource.new (provider instance `default`), which has prevent_destroy. To delete it on purpose: remove prevent_destroy on that declaration."
+        );
+    }
+}
+
+#[test]
+fn schema_default_messages_describe_the_default_and_restore_it_by_removing_the_opt_out() {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        crate::schema::ResourceSchema::new("test.resource")
+            .default_prevent_destroy()
+            .validate()
+            .unwrap(),
+    );
+    let judgement = protections(
+        &[resource("a", Some("east"), None)],
+        &[],
+        &moves(&[]),
+        &schemas,
+    );
+    for recorded in [false, true] {
+        let directives = if recorded {
+            PersistedDirectives::default()
+        } else {
+            PersistedDirectives::default().with_prevent_destroy(false)
+        };
+        let Err(RowDeletionProtection::Declared(protection)) =
+            judgement.deletion_permit(&id("a", None), None, &directives, &schemas)
+        else {
+            panic!("other-instance protection must retain its declaration diagnostic");
+        };
+        for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
+            let text = protection.message(context, Path::new("."));
+            assert!(
+                text.contains("resource type is protected from destruction by default"),
+                "{text}"
+            );
+            assert!(
+                text.contains("set prevent_destroy = false and apply"),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("then remove `prevent_destroy = false` again."),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("change the provider instance back"),
+                recorded,
+                "{text}"
+            );
+            assert!(!text.contains("has prevent_destroy"), "{text}");
+            assert!(!text.contains("add prevent_destroy again"), "{text}");
+        }
+    }
+    let judgement = protections(
+        &[resource("new", None, None)],
+        &[
+            template(Some("cs"), None, None, None),
+            template(None, None, None, None),
+        ],
+        &moves(&[("old", "new")]),
+        &schemas,
+    );
+    for name in ["old", "cs[0]", "anonymous"] {
+        let protection = judgement.for_row(&id(name, None), None).unwrap();
+        for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
+            let text = protection.message(context, Path::new("."));
+            assert!(
+                text.contains("resource type is protected from destruction by default"),
+                "{text}"
+            );
+            assert!(!text.contains("has prevent_destroy"), "{text}");
+            assert!(!text.contains("prevent_destroy in its body"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn messages_name_the_row_declaration_and_context_specific_ways_out() {
+    let row = id("a", None);
+    let judgement = judge_configuration(&[resource("a", Some("east"), Some(true))], &[]);
+    for recorded in [false, true] {
+        let Err(RowDeletionProtection::Declared(protection)) = permit(
+            &judgement,
+            &row,
+            None,
+            PersistedDirectives::default().with_prevent_destroy(recorded),
+        ) else {
+            panic!("expected declared protection");
+        };
+        let text = protection.message(ProtectionContext::Plan, Path::new("."));
+        assert!(
+            text.contains(&row.to_string())
+                && text.contains("`east`")
+                && text.contains("`default`"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("change the provider instance back"),
+            recorded,
+            "{text}"
+        );
+        assert!(!text.contains("--force"));
+    }
+    for bound in [None, Some("cs")] {
+        let judgement = judge_configuration(&[], &[template(bound, None, None, Some(true))]);
+        let protection = judgement.for_row(&id("old", None), None).unwrap();
+        let destroy = protection.message(ProtectionContext::Destroy, Path::new("."));
+        let plan = protection.message(ProtectionContext::Plan, Path::new("."));
+        assert!(
+            destroy.contains("main.crn:7") && destroy.contains("prevent_destroy"),
+            "{destroy}"
+        );
+        assert!(destroy.contains("run `carina apply` first"), "{destroy}");
+        let destroy = protection.message(ProtectionContext::Destroy, Path::new("../infra/project"));
+        assert!(
+            destroy.contains("run `carina apply ../infra/project` first"),
+            "{destroy}"
+        );
+        assert_eq!(destroy.contains("put `let`"), bound.is_none());
+        assert!(
+            plan.contains("undo the change that makes the list unknown"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("run `carina apply` first")
+                && !plan.contains("put `let`")
+                && !plan.contains("--force"),
+            "{plan}"
+        );
+    }
+}
+
+#[test]
+fn loop_apply_remedies_only_restore_an_instance_if_the_for_itself_changed() {
+    for (bound, name, known_destroy_remedy, known_destroy_applies) in [
+        (
+            Some("cs"),
+            "cs[0]",
+            "remove prevent_destroy in the for body",
+            0,
+        ),
+        (
+            None,
+            "old",
+            "run `carina apply` first; remove prevent_destroy in the for body; or put `let` on the `for` and apply",
+            2,
+        ),
+        (
+            Some("cs"),
+            "old",
+            "run `carina apply` first (moves it to the new name), or remove prevent_destroy in the for body",
+            1,
+        ),
+    ] {
+        for unknown_setting in [false, true] {
+            for (row_instance, loop_instance) in [
+                (None, None),
+                (Some("east"), Some("east")),
+                (None, Some("east")),
+                (Some("east"), None),
+                (Some("east"), Some("west")),
+            ] {
+                let judgement =
+                    judge_configuration(&[], &[template(bound, None, loop_instance, Some(true))]);
+                let mut protection = judgement.for_row(&id(name, row_instance), None).unwrap();
+                let declaration = match &mut protection.reason {
+                    DeclaredProtectionReason::LoopChild { declaration }
+                    | DeclaredProtectionReason::PossibleLoopChild { declaration }
+                    | DeclaredProtectionReason::FormerlyUnboundLoopChild { declaration } => {
+                        declaration
+                    }
+                    _ => panic!("expected loop protection"),
+                };
+                declaration.unknown_setting = unknown_setting;
+                let note = format!(
+                    " (if the `for` itself changed its provider instance, change it back to `{}` before that apply)",
+                    instance(row_instance),
+                );
+                for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
+                    let (expected_remedy, applies) = match context {
+                        ProtectionContext::Destroy if unknown_setting => (
+                            "run `carina apply` first; write `prevent_destroy = false` directly in the for body; or use --force",
+                            1,
+                        ),
+                        ProtectionContext::Plan if unknown_setting => (
+                            "undo the change that makes the list unknown and apply first, or write `prevent_destroy = false` directly in the for body",
+                            1,
+                        ),
+                        ProtectionContext::Destroy => (known_destroy_remedy, known_destroy_applies),
+                        ProtectionContext::Plan => (
+                            "undo the change that makes the list unknown and apply prevent_destroy first, or remove prevent_destroy in the for body",
+                            1,
+                        ),
+                    };
+                    let text = protection.message(context, Path::new("."));
+                    let (_, remedy) = text.split_once(". To continue: ").unwrap();
+                    assert_eq!(
+                        remedy.matches(note.as_str()).count(),
+                        if row_instance != loop_instance {
+                            applies
+                        } else {
+                            0
+                        },
+                        "{text}",
+                    );
+                    assert_eq!(
+                        remedy.replace(&note, ""),
+                        format!("{expected_remedy}."),
+                        "{text}",
+                    );
+                    if matches!(context, ProtectionContext::Plan) {
+                        assert!(!text.contains("--force"), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn successful_plans_keep_their_saved_format_without_diagnostics() {
+    let saved = serde_json::to_value(crate::plan::Plan::new()).unwrap();
+    assert!(saved.get("errors").is_none());
+    // The force override is explicit and retains the exact persisted instance.
+    let row = id("a", Some("east"));
+    assert_eq!(DeclaredProtections::force_delete(&row).as_resolved(), &row);
+}
+
+#[test]
+fn plans_with_declared_protection_errors_serialize_and_round_trip() {
+    use crate::plan::{Plan, PlanError, PlanErrorKind, UnresolvedSavedPlan};
+
+    let judgement = protections(
+        &[
+            resource("a", Some("east"), Some(true)),
+            resource("new", None, Some(true)),
+        ],
+        &[],
+        &moves(&[("old", "new")]),
+        &SchemaRegistry::new(),
+    );
+    let mut errors = Vec::new();
+    for name in ["a", "old"] {
+        let protection = judgement.for_row(&id(name, None), None).unwrap();
+        errors.push(PlanError::new(
+            id(name, None).into_inner(),
+            PlanErrorKind::DeclaredPreventDestroy(Box::new(protection)),
+        ));
+    }
+    for (bound, name) in [(None, "old"), (Some("cs"), "cs[0]"), (Some("cs"), "old")] {
+        let judgement = judge_configuration(&[], &[template(bound, None, None, Some(true))]);
+        let protection = judgement.for_row(&id(name, None), None).unwrap();
+        errors.push(PlanError::new(
+            id(name, None).into_inner(),
+            PlanErrorKind::DeclaredPreventDestroy(Box::new(protection)),
+        ));
+    }
+    let mut plan = Plan::new();
+    for error in &errors {
+        plan.add_error(error.clone());
+    }
+    let json = serde_json::to_value(&plan).unwrap();
+    let decoded: Vec<PlanError> = serde_json::from_value(json["errors"].clone()).unwrap();
+    assert_eq!(decoded, errors);
+    for (original, decoded) in errors.iter().zip(&decoded) {
+        assert_eq!(
+            original
+                .display_with_project_dir(Path::new("."))
+                .to_string(),
+            decoded.display_with_project_dir(Path::new(".")).to_string()
+        );
+    }
+    assert_eq!(serde_json::to_value(plan.clone()).unwrap(), json);
+    let saved: UnresolvedSavedPlan = serde_json::from_value(json.clone()).unwrap();
+    assert!(saved.has_errors());
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}

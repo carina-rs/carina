@@ -1,0 +1,681 @@
+//! Destruction policy for a persisted row, including declarations that cannot claim it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use crate::differ::{Orphan, binding_matches_deferred_template};
+use crate::effect::{DeferredReplaceDelete, EffectGeneration, ResolvedMovePairs};
+use crate::hint::ProjectCommand;
+use crate::parser::{DeferredForExpression, DeferredForTarget};
+use crate::provider::AppliedIdentifier;
+use crate::resource::{
+    AbsoluteBindingAddress, Directives, LoopDirective, LoopSlot, ModuleSource, NoPlaceholder,
+    PersistedDestroyDependencies, PersistedDirectives, PreventDestroy, PreventDestroySource,
+    ProviderDirectiveSchema, ResolvedDependencies, ResolvedResourceId, Resource, SnapshotValue,
+    StateDestroyDependencies, decompose_binding_address,
+};
+use crate::schema::{SchemaKind, SchemaRegistry};
+use crate::state_row_configuration::{StateRowAddress, StateRowClaim};
+
+pub(crate) fn same_address(a: &ResolvedResourceId, b: &ResolvedResourceId) -> bool {
+    a.provider == b.provider
+        && a.resource_type == b.resource_type
+        && a.identity_str() == b.identity_str()
+}
+
+/// Only this exact (one-hop) claim can replace directives recorded in state.
+pub(crate) fn declared_to_row(
+    id: &ResolvedResourceId,
+    moves: &ResolvedMovePairs,
+) -> StateRowAddress {
+    StateRowAddress::from_resolved(
+        moves
+            .iter()
+            .find(|edge| edge.to() == id)
+            .map(|edge| edge.from())
+            .unwrap_or(id)
+            .clone(),
+    )
+}
+
+fn connected_addresses(
+    id: &ResolvedResourceId,
+    moves: &ResolvedMovePairs,
+) -> Vec<ResolvedResourceId> {
+    if !moves
+        .iter()
+        .any(|edge| edge.from() == id || edge.to() == id)
+    {
+        return Vec::new();
+    }
+    let mut pending = vec![id];
+    let mut visited = HashSet::new();
+    let mut addresses = Vec::new();
+    while let Some(address) = pending.pop() {
+        if !visited.insert(address) {
+            continue;
+        }
+        addresses.push(address.clone());
+        for edge in moves.iter() {
+            if edge.from() == address {
+                pending.push(edge.to());
+            }
+            if edge.to() == address {
+                pending.push(edge.from());
+            }
+        }
+    }
+    addresses
+}
+
+#[derive(Debug, Clone)]
+struct Declaration {
+    id: ResolvedResourceId,
+    source: Option<PreventDestroySource>,
+}
+
+/// A retained `for`, including its location and resolved module instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForDeclaration {
+    target: DeferredForTarget,
+    provider: String,
+    resource_type: String,
+    provider_instance: Option<String>,
+    module: Option<String>,
+    file: Option<String>,
+    line: usize,
+    /// Per-element settings cannot be decided before expanding the list.
+    unknown_setting: bool,
+}
+
+impl ForDeclaration {
+    fn same_kind(&self, row: &ResolvedResourceId) -> bool {
+        self.provider == row.provider && self.resource_type == row.resource_type
+    }
+
+    fn contains(&self, row: &ResolvedResourceId) -> bool {
+        PersistedDestroyDependencies::is_managed_row_address(row)
+            && self.same_kind(row)
+            && self.target.bound_binding_address().is_some()
+            && binding_matches_deferred_template(&row.binding_address(), &self.target)
+    }
+
+    fn same_module(&self, row: &ResolvedResourceId) -> bool {
+        let Some(address) = decompose_binding_address(row.identity_str()) else {
+            return false;
+        };
+        // Ancestors end at checked segment boundaries. The last dotted field
+        // and all its subscripts belong to the resource, not its owning module.
+        let parent = address
+            .candidate_ancestors()
+            .filter(|ancestor| row.identity_str().as_bytes().get(ancestor.len()) == Some(&b'.'))
+            .last();
+        parent == self.module.as_deref()
+    }
+
+    fn description(&self) -> String {
+        let binding = self
+            .target
+            .bound_binding()
+            .map(|name| format!(" `let {name} = for`"))
+            .unwrap_or_else(|| " `for`".to_owned());
+        format!(
+            "the{binding} at {}:{} (provider instance `{}`)",
+            self.file.as_deref().unwrap_or("<configuration>"),
+            self.line,
+            instance(self.provider_instance.as_deref()),
+        )
+    }
+}
+
+/// Why a declaration adds protection without claiming the persisted row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeclaredProtectionReason {
+    OtherInstance { declared: ResolvedResourceId },
+    MoveConnected { declared: ResolvedResourceId },
+    LoopChild { declaration: ForDeclaration },
+    PossibleLoopChild { declaration: ForDeclaration },
+    FormerlyUnboundLoopChild { declaration: ForDeclaration },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredProtection {
+    pub source: PreventDestroySource,
+    pub reason: DeclaredProtectionReason,
+    row: ResolvedResourceId,
+    recorded_protection: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProtectionContext {
+    Destroy,
+    Plan,
+}
+
+fn instance(value: Option<&str>) -> &str {
+    value.unwrap_or("default")
+}
+
+impl DeclaredProtection {
+    fn setting_is_unknown(&self) -> bool {
+        match &self.reason {
+            DeclaredProtectionReason::LoopChild { declaration }
+            | DeclaredProtectionReason::PossibleLoopChild { declaration }
+            | DeclaredProtectionReason::FormerlyUnboundLoopChild { declaration } => {
+                declaration.unknown_setting
+            }
+            DeclaredProtectionReason::OtherInstance { .. }
+            | DeclaredProtectionReason::MoveConnected { .. } => false,
+        }
+    }
+
+    /// Shared command-facing text. Planning never offers destroy's force flag.
+    pub fn message(&self, context: ProtectionContext, project_dir: &Path) -> String {
+        let apply = ProjectCommand::new("apply", project_dir);
+        let opt_out = match self.source {
+            PreventDestroySource::ExplicitDirective => "remove prevent_destroy",
+            PreventDestroySource::SchemaDefault => "set prevent_destroy = false",
+        };
+        let restore = match self.source {
+            PreventDestroySource::ExplicitDirective => "add prevent_destroy again",
+            PreventDestroySource::SchemaDefault => "remove `prevent_destroy = false` again",
+        };
+        let declared_policy = |declared: &ResolvedResourceId| match self.source {
+            PreventDestroySource::ExplicitDirective => format!("{declared} has prevent_destroy"),
+            PreventDestroySource::SchemaDefault => {
+                format!("{declared}'s resource type is protected from destruction by default")
+            }
+        };
+        let row = format!(
+            "{} (provider instance `{}`)",
+            self.row,
+            instance(self.row.provider_instance.as_deref()),
+        );
+        match &self.reason {
+            DeclaredProtectionReason::OtherInstance { declared } => {
+                let old = instance(self.row.provider_instance.as_deref());
+                let new = instance(declared.provider_instance.as_deref());
+                let remedy = if self.recorded_protection {
+                    format!(
+                        "change the provider instance back to `{old}`, {opt_out} and apply; then change the provider instance and apply; then {restore}"
+                    )
+                } else {
+                    format!(
+                        "{opt_out} and apply (this deletes the existing resource and creates a new one), then {restore}"
+                    )
+                };
+                format!(
+                    "Cannot delete {row}: {}, but its provider instance (`{new}`) differs from the one the existing resource was created with (`{old}`), so continuing would delete the existing resource. To move it on purpose: {remedy}.",
+                    declared_policy(declared),
+                )
+            }
+            DeclaredProtectionReason::MoveConnected { declared } => {
+                let policy = match self.source {
+                    PreventDestroySource::ExplicitDirective => "which has prevent_destroy",
+                    PreventDestroySource::SchemaDefault => {
+                        "whose resource type is protected from destruction by default"
+                    }
+                };
+                format!(
+                    "Cannot delete {row}: a `moved` block connects it to {declared} (provider instance `{}`), {policy}. To delete it on purpose: {opt_out} on that declaration.",
+                    instance(declared.provider_instance.as_deref()),
+                )
+            }
+            DeclaredProtectionReason::LoopChild { declaration }
+            | DeclaredProtectionReason::PossibleLoopChild { declaration }
+            | DeclaredProtectionReason::FormerlyUnboundLoopChild { declaration } => {
+                let explanation = if declaration.unknown_setting {
+                    "the list and the value of prevent_destroy in its body are not known until apply, so carina cannot tell whether this resource may be deleted"
+                } else {
+                    match (&self.reason, self.source) {
+                        (
+                            DeclaredProtectionReason::LoopChild { .. },
+                            PreventDestroySource::ExplicitDirective,
+                        ) => {
+                            "the list is not known until apply; prevent_destroy in its body protects this child"
+                        }
+                        (
+                            DeclaredProtectionReason::LoopChild { .. },
+                            PreventDestroySource::SchemaDefault,
+                        ) => {
+                            "the list is not known until apply; its resource type is protected from destruction by default"
+                        }
+                        (
+                            DeclaredProtectionReason::PossibleLoopChild { .. },
+                            PreventDestroySource::ExplicitDirective,
+                        ) => {
+                            "the list is not known until apply, so carina cannot tell whether the for created this resource; prevent_destroy in its body may protect it"
+                        }
+                        (
+                            DeclaredProtectionReason::PossibleLoopChild { .. },
+                            PreventDestroySource::SchemaDefault,
+                        ) => {
+                            "the list is not known until apply, so carina cannot tell whether the for created this resource; its resource type is protected from destruction by default"
+                        }
+                        (
+                            DeclaredProtectionReason::FormerlyUnboundLoopChild { .. },
+                            PreventDestroySource::ExplicitDirective,
+                        ) => {
+                            "prevent_destroy in its body protects this resource, which still has its name from before let was added"
+                        }
+                        (
+                            DeclaredProtectionReason::FormerlyUnboundLoopChild { .. },
+                            PreventDestroySource::SchemaDefault,
+                        ) => {
+                            "its resource type is protected from destruction by default, and this resource still has its name from before let was added"
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                let apply_instance_note = if declaration.provider_instance
+                    != self.row.provider_instance
+                {
+                    format!(
+                        " (if the `for` itself changed its provider instance, change it back to `{}` before that apply)",
+                        instance(self.row.provider_instance.as_deref()),
+                    )
+                } else {
+                    String::new()
+                };
+                let remedy = match context {
+                    ProtectionContext::Destroy if declaration.unknown_setting => {
+                        format!(
+                            "run `{apply}` first{apply_instance_note}; write `prevent_destroy = false` directly in the for body; or use --force"
+                        )
+                    }
+                    ProtectionContext::Plan if declaration.unknown_setting => {
+                        format!(
+                            "undo the change that makes the list unknown and apply first{apply_instance_note}, or write `prevent_destroy = false` directly in the for body"
+                        )
+                    }
+                    ProtectionContext::Plan => {
+                        let protection = match self.source {
+                            PreventDestroySource::ExplicitDirective => "prevent_destroy",
+                            PreventDestroySource::SchemaDefault => "the default protection",
+                        };
+                        format!(
+                            "undo the change that makes the list unknown and apply {protection} first{apply_instance_note}, or {opt_out} in the for body"
+                        )
+                    }
+                    ProtectionContext::Destroy => match &self.reason {
+                        DeclaredProtectionReason::LoopChild { .. } => {
+                            format!("{opt_out} in the for body")
+                        }
+                        DeclaredProtectionReason::PossibleLoopChild { .. } => format!(
+                            "run `{apply}` first{apply_instance_note}; {opt_out} in the for body; or put `let` on the `for` and apply{apply_instance_note}"
+                        ),
+                        DeclaredProtectionReason::FormerlyUnboundLoopChild { .. } => format!(
+                            "run `{apply}` first (moves it to the new name){apply_instance_note}, or {opt_out} in the for body"
+                        ),
+                        _ => unreachable!(),
+                    },
+                };
+                format!(
+                    "Cannot delete {row}: {}: {explanation}. To continue: {remedy}.",
+                    declaration.description()
+                )
+            }
+        }
+    }
+}
+
+/// The reason the shared judgement refused a deletion permit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowDeletionProtection {
+    Existing(PreventDestroySource),
+    Declared(Box<DeclaredProtection>),
+}
+
+impl RowDeletionProtection {
+    pub fn source(&self) -> PreventDestroySource {
+        match self {
+            Self::Existing(source) => *source,
+            Self::Declared(protection) => protection.source,
+        }
+    }
+
+    /// Unknown per-element expressions block deletion without asserting that
+    /// their value has already resolved to true.
+    pub fn resolved_source(&self) -> Option<PreventDestroySource> {
+        if let Self::Declared(protection) = self
+            && protection.setting_is_unknown()
+        {
+            return None;
+        }
+        Some(self.source())
+    }
+}
+
+/// Permission to delete this exact persisted row. Only the judgement or the
+/// explicitly named force route can produce it; addresses alone are insufficient.
+///
+/// ```compile_fail,E0423
+/// use carina_core::{resource::ResolvedResourceId, row_protection::DeletableRow};
+/// fn forge(id: ResolvedResourceId) -> DeletableRow { DeletableRow(id) }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::row_protection::DeletableRow;
+/// let permit = DeletableRow::default();
+/// ```
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct DeletableRow(ResolvedResourceId);
+
+impl DeletableRow {
+    pub fn as_resolved(&self) -> &ResolvedResourceId {
+        &self.0
+    }
+
+    pub(crate) fn matches_row(&self, row: &crate::planning_state::PlanningStateRow) -> bool {
+        &self.0 == row.resolved_id()
+    }
+
+    /// Consuming the permit fixes both the address and generation of an orphan delete.
+    pub(crate) fn orphan_delete(
+        self,
+        orphan: &Orphan,
+        identifier: AppliedIdentifier,
+        previous_attributes: BTreeMap<String, SnapshotValue>,
+    ) -> DeferredReplaceDelete {
+        assert_eq!(self.0.as_inner(), orphan.current().id());
+        let persisted = orphan.directives();
+        let mut dependencies = orphan.destroy_dependencies().clone();
+        dependencies.extend_projected(&StateDestroyDependencies::without_recorded_kinds(
+            persisted.depends_on.clone(),
+        ));
+        DeferredReplaceDelete {
+            id: self.0,
+            identifier,
+            generation: EffectGeneration::Current,
+            directives: persisted.into(),
+            binding: orphan.binding_address().cloned(),
+            dependencies: dependencies.into(),
+            explicit_dependencies: persisted.depends_on.to_resolved_dependencies(),
+            blocked_by_updates: ResolvedDependencies::default(),
+            previous_attributes,
+        }
+    }
+}
+
+/// Configuration claims and all additive declaration protection, resolved once.
+/// Additive protection never enters `claims`: only exact claims replace state policy.
+pub struct DeclaredProtections {
+    claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
+    declarations: Vec<Declaration>,
+    moves: BTreeSet<ResolvedResourceId>,
+    connected: BTreeMap<ResolvedResourceId, Declaration>,
+    loops: Vec<(ForDeclaration, Option<PreventDestroySource>)>,
+}
+
+impl DeclaredProtections {
+    pub fn new<'r, 't, D: 'r, TD: 't>(
+        resources: impl IntoIterator<
+            Item = &'r Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>,
+        >,
+        templates: impl IntoIterator<
+            Item = &'t DeferredForExpression<
+                ModuleSource,
+                NoPlaceholder,
+                LoopSlot,
+                AbsoluteBindingAddress,
+                TD,
+            >,
+        >,
+        moves: &ResolvedMovePairs,
+        schemas: &SchemaRegistry,
+    ) -> Self {
+        let mut claims: IndexMap<StateRowAddress, Vec<StateRowClaim>> = IndexMap::new();
+        let mut declarations = Vec::new();
+        let mut connected = BTreeMap::new();
+        for resource in resources {
+            let Some(id) = ResolvedResourceId::try_new(resource.id.clone()) else {
+                continue;
+            };
+            let source = schemas
+                .resolve_directives(id.as_inner(), SchemaKind::Resource, &resource.directives)
+                .prevent_destroy_source();
+            claims
+                .entry(declared_to_row(&id, moves))
+                .or_default()
+                .push(StateRowClaim {
+                    directives: resource.directives.clone(),
+                    binding: resource.binding.clone(),
+                    protection: source,
+                });
+            let declaration = Declaration { id, source };
+            if source.is_some() {
+                for address in connected_addresses(&declaration.id, moves) {
+                    connected
+                        .entry(address)
+                        .or_insert_with(|| declaration.clone());
+                }
+            }
+            declarations.push(declaration);
+        }
+        let loops = templates
+            .into_iter()
+            .map(|template| {
+                let resource = template.template_resource().as_resource();
+                let (source, unknown_setting) =
+                    match resource.directives.template_prevent_destroy_setting() {
+                        LoopDirective::Resolved(setting) => (
+                            setting
+                                .resolve(ProviderDirectiveSchema::for_id(
+                                    schemas,
+                                    &resource.id,
+                                    SchemaKind::Resource,
+                                ))
+                                .source(),
+                            false,
+                        ),
+                        // This is an authored per-element expression, not an unspecified
+                        // setting. Refuse a matching deletion until its value is known.
+                        LoopDirective::PerElement(_) => {
+                            (Some(PreventDestroySource::ExplicitDirective), true)
+                        }
+                    };
+                (
+                    ForDeclaration {
+                        target: template.target().clone(),
+                        provider: resource.id.provider.clone(),
+                        resource_type: resource.id.resource_type.clone(),
+                        provider_instance: resource.id.provider_instance.clone(),
+                        module: resource
+                            .module_source
+                            .as_ref()
+                            .and_then(ModuleSource::identity_scope)
+                            .map(|scope| scope.key().to_owned()),
+                        file: template.file().map(str::to_owned),
+                        line: template.line(),
+                        unknown_setting,
+                    },
+                    source,
+                )
+            })
+            .collect();
+        Self {
+            claims,
+            declarations,
+            moves: moves
+                .iter()
+                .flat_map(|edge| [edge.from().clone(), edge.to().clone()])
+                .collect(),
+            connected,
+            loops,
+        }
+    }
+
+    pub fn claimed_addresses(&self) -> impl Iterator<Item = &StateRowAddress> {
+        self.claims.keys()
+    }
+
+    pub fn claims(&self, address: &StateRowAddress) -> &[StateRowClaim] {
+        self.claims
+            .get(address)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Additive protection only. A bound row is still eligible for an unbound
+    /// loop's conservative protection; only formerly-unbound detection uses its
+    /// recorded binding, never the spelling of its identity.
+    /// This describes declarations without state; `deletion_permit` also
+    /// consults recorded per-element settings.
+    pub fn for_row(
+        &self,
+        row: &ResolvedResourceId,
+        binding: Option<&AbsoluteBindingAddress>,
+    ) -> Option<DeclaredProtection> {
+        self.for_row_with_recorded_setting(row, binding, PreventDestroy::Unspecified)
+    }
+
+    fn for_row_with_recorded_setting(
+        &self,
+        row: &ResolvedResourceId,
+        binding: Option<&AbsoluteBindingAddress>,
+        recorded: PreventDestroy,
+    ) -> Option<DeclaredProtection> {
+        let protect = |source, reason| DeclaredProtection {
+            source,
+            reason,
+            row: row.clone(),
+            recorded_protection: false,
+        };
+        let exact = self
+            .declarations
+            .iter()
+            .any(|declaration| &declaration.id == row);
+        if !exact
+            && let Some(declaration) = self.declarations.iter().find(|declaration| {
+                same_address(&declaration.id, row) && declaration.source.is_some()
+            })
+        {
+            return Some(protect(
+                declaration.source.unwrap(),
+                DeclaredProtectionReason::OtherInstance {
+                    declared: declaration.id.clone(),
+                },
+            ));
+        }
+        if let Some(declaration) = self.connected.get(row).or_else(|| {
+            if exact {
+                return None;
+            }
+            self.connected
+                .iter()
+                .find(|(address, _)| same_address(address, row))
+                .map(|(_, declaration)| declaration)
+        }) {
+            return Some(protect(
+                declaration.source.unwrap(),
+                DeclaredProtectionReason::MoveConnected {
+                    declared: declaration.id.clone(),
+                },
+            ));
+        }
+        // Apply records per-element results even when destroy cannot expand the
+        // list. An explicit false only opts out of an unknown setting; another
+        // protecting declaration or a loop with known true must still win.
+        let protective_loops = || {
+            self.loops.iter().filter(|(declaration, _)| {
+                !declaration.unknown_setting || recorded != PreventDestroy::Explicit(false)
+            })
+        };
+        for (declaration, source) in protective_loops() {
+            if let Some(source) = source
+                && declaration.contains(row)
+            {
+                return Some(protect(
+                    *source,
+                    DeclaredProtectionReason::LoopChild {
+                        declaration: declaration.clone(),
+                    },
+                ));
+            }
+        }
+        let represented = self
+            .declarations
+            .iter()
+            .any(|declaration| same_address(&declaration.id, row))
+            || self.moves.iter().any(|address| same_address(address, row))
+            || self
+                .loops
+                .iter()
+                .any(|(declaration, _)| declaration.contains(row));
+        if represented {
+            return None;
+        }
+        for (declaration, source) in protective_loops() {
+            let Some(source) = source else {
+                continue;
+            };
+            if !declaration.same_kind(row) || !declaration.same_module(row) {
+                continue;
+            }
+            let reason = match &declaration.target {
+                DeferredForTarget::Unbound { .. } => DeclaredProtectionReason::PossibleLoopChild {
+                    declaration: declaration.clone(),
+                },
+                DeferredForTarget::Bound(_) if binding.is_none() => {
+                    DeclaredProtectionReason::FormerlyUnboundLoopChild {
+                        declaration: declaration.clone(),
+                    }
+                }
+                DeferredForTarget::Bound(_) => continue,
+            };
+            return Some(protect(*source, reason));
+        }
+        None
+    }
+
+    pub fn deletion_permit(
+        &self,
+        row: &ResolvedResourceId,
+        binding: Option<&AbsoluteBindingAddress>,
+        recorded: &PersistedDirectives,
+        schemas: &SchemaRegistry,
+    ) -> Result<DeletableRow, RowDeletionProtection> {
+        let claims = self.claims(&StateRowAddress::from_resolved(row.clone()));
+        if let Some(source) = StateRowClaim::preferred(claims).and_then(StateRowClaim::protection) {
+            return Err(RowDeletionProtection::Existing(source));
+        }
+        let recorded_source = schemas
+            .resolve_directives(
+                row.as_inner(),
+                SchemaKind::Resource,
+                &Directives::from(recorded),
+            )
+            .prevent_destroy_source();
+        if let Some(mut protection) =
+            self.for_row_with_recorded_setting(row, binding, recorded.prevent_destroy_setting())
+        {
+            if let Some(source) = recorded_source
+                && !matches!(
+                    &protection.reason,
+                    DeclaredProtectionReason::OtherInstance { .. }
+                )
+            {
+                return Err(RowDeletionProtection::Existing(source));
+            }
+            protection.recorded_protection = recorded_source.is_some();
+            return Err(RowDeletionProtection::Declared(Box::new(protection)));
+        }
+        if claims.is_empty()
+            && let Some(source) = recorded_source
+        {
+            return Err(RowDeletionProtection::Existing(source));
+        }
+        Ok(DeletableRow(row.clone()))
+    }
+
+    /// The destroy command's explicit `--force` override.
+    pub fn force_delete(row: &ResolvedResourceId) -> DeletableRow {
+        DeletableRow(row.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::provider_text_fixtures::*;
 use carina_core::explicit::{ExplicitFields, PendingRemovals};
+use carina_core::row_protection::DeclaredProtections;
 use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
@@ -525,8 +526,8 @@ fn destroy_keeps_an_undeleted_identifierless_orphan_as_an_ordering_target() {
     let rows = state.planning_rows_after_refresh(&current);
     let plan = DestroyPlan::from_state(
         rows.iter()
-            .map(carina_core::state_row_configuration::StateRowAddress::from_row)
-            .filter(|id| id.as_resolved().as_inner() == &resource.id)
+            .filter(|row| row.resolved_id().as_inner() == &resource.id)
+            .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
             .collect(),
         &current,
         &rows,
@@ -585,8 +586,8 @@ fn destroy_refresh_projection_uses_the_stored_route_observation() {
     let rows = state.planning_rows_after_refresh(&current);
     let plan = DestroyPlan::from_state(
         rows.iter()
-            .map(carina_core::state_row_configuration::StateRowAddress::from_row)
-            .filter(|id| id.as_resolved().as_inner() == &resource.id)
+            .filter(|row| row.resolved_id().as_inner() == &resource.id)
+            .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
             .collect(),
         &current,
         &rows,
@@ -644,7 +645,7 @@ fn destroy_refresh_projection_rejects_an_observation_from_another_instance() {
     let rows = state.planning_rows_after_refresh(&current);
     let result = DestroyPlan::from_state(
         rows.iter()
-            .map(carina_core::state_row_configuration::StateRowAddress::from_row)
+            .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
             .collect(),
         &current,
         &rows,
