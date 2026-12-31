@@ -24,7 +24,7 @@ fn list_items(children: &[CstChild]) -> impl Iterator<Item = ListItem<'_>> {
     })
 }
 
-impl Formatter {
+impl Formatter<'_> {
     pub(in crate::formatter) fn format_type_expr(&mut self, node: &CstNode) {
         let is_struct = node.children.iter().any(|child| {
             matches!(child,

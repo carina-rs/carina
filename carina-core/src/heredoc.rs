@@ -12,8 +12,7 @@
 use crate::parser::ParseErrorLeaf;
 use crate::parser::escape_double_quoted_character;
 
-/// Result of preprocessing: the transformed source and a list of heredoc
-/// replacements (for the formatter to restore them in the output).
+/// Result of preprocessing: the transformed source and mappings to authored text.
 /// Preprocessed and original text cannot be detached, including by crate code:
 ///
 /// ```compile_fail,E0616
@@ -34,14 +33,11 @@ use crate::parser::escape_double_quoted_character;
 ///
 /// ```compile_fail,E0616
 /// let result = carina_core::heredoc::preprocess_heredocs("let x = 1").unwrap();
-/// let originals = result.heredocs;
+/// let originals = result.original_source;
 /// ```
 pub struct PreprocessResult {
     /// Source with heredocs replaced by double-quoted strings
     source: String,
-    /// Original heredoc texts, in order of replacement.
-    /// Each entry is the full heredoc text from `<<MARKER` through the closing `MARKER` line.
-    heredocs: Vec<String>,
     /// Non-identity byte mappings, one per collapsed heredoc. Everywhere else
     /// maps through the byte delta established by the preceding segment.
     position_segments: Vec<PositionSegment>,
@@ -97,12 +93,20 @@ impl PreprocessResult {
         &self.source
     }
 
-    pub(crate) fn original_heredocs(&self) -> &[String] {
-        &self.heredocs
+    pub(crate) fn heredoc_at(&self, range: std::ops::Range<usize>) -> Option<&str> {
+        let index = self
+            .position_segments
+            .partition_point(|segment| segment.preprocessed_start < range.start);
+        self.position_segments
+            .get(index)
+            .filter(|segment| {
+                segment.preprocessed_start == range.start && segment.preprocessed_end == range.end
+            })
+            .map(|_| self.original_slice(range))
     }
 
     pub fn heredoc_count(&self) -> usize {
-        self.heredocs.len()
+        self.position_segments.len()
     }
 
     pub(crate) fn authored_source(&self) -> &str {
@@ -383,8 +387,7 @@ fn line_starts(input: &str) -> Vec<usize> {
 
 /// Preprocess heredocs in the input, replacing them with double-quoted strings.
 ///
-/// Returns the preprocessed source and a list of original heredoc texts
-/// (for round-trip preservation in the formatter).
+/// Retains position mappings to the authored text for diagnostics and formatting.
 pub fn preprocess_heredocs(input: &str) -> Result<PreprocessResult, HeredocError> {
     preprocess_heredocs_raw(input).map_err(|failure| {
         let diagnostic = match crate::parser::failed_file_text(input) {
@@ -422,7 +425,6 @@ pub(crate) fn preprocess_heredocs_raw(input: &str) -> Result<PreprocessResult, P
     let lines: Vec<&str> = input.split('\n').collect();
     let original_line_starts = line_starts(input);
     let mut source = String::with_capacity(input.len());
-    let mut heredocs = Vec::new();
     let mut position_segments = Vec::new();
     let mut i = 0;
 
@@ -440,11 +442,6 @@ pub(crate) fn preprocess_heredocs_raw(input: &str) -> Result<PreprocessResult, P
             let strip_indent = heredoc_start.strip_indent;
             let quoted = heredoc_start.quoted;
 
-            // Save original heredoc text for formatter round-trip
-            let mut original = String::new();
-            original.push_str(&line[local_prefix..]);
-            original.push('\n');
-
             // Collect body lines until we find the closing marker
             let mut body_lines: Vec<(usize, &str)> = Vec::new();
             i += 1;
@@ -453,12 +450,10 @@ pub(crate) fn preprocess_heredocs_raw(input: &str) -> Result<PreprocessResult, P
             while i < lines.len() {
                 let body_line = lines[i];
                 let trimmed = body_line.trim();
-                original.push_str(body_line);
                 if trimmed == marker {
                     found_end = true;
                     break;
                 }
-                original.push('\n');
                 body_lines.push((i, body_line));
                 i += 1;
             }
@@ -479,8 +474,6 @@ pub(crate) fn preprocess_heredocs_raw(input: &str) -> Result<PreprocessResult, P
                             + marker.len(),
                 });
             }
-
-            heredocs.push(original);
 
             let closing_line = i;
             let closing_line_start = original_line_starts[closing_line];
@@ -530,7 +523,6 @@ pub(crate) fn preprocess_heredocs_raw(input: &str) -> Result<PreprocessResult, P
     let original_source = (!position_segments.is_empty()).then(|| input.to_string());
     Ok(PreprocessResult {
         source,
-        heredocs,
         position_segments,
         original_line_starts,
         original_source,
@@ -609,39 +601,6 @@ fn escape_mapped_heredoc_body(body: &MappedText, preserve_interpolation: bool) -
     escaped
 }
 
-/// Restore heredocs in formatted output, replacing placeholder strings back
-/// with their original heredoc form.
-pub fn restore_heredocs(formatted: &str, heredocs: &[String]) -> String {
-    if heredocs.is_empty() {
-        return formatted.to_string();
-    }
-
-    let mut result = formatted.to_string();
-    for original in heredocs {
-        // Extract the heredoc body from the original text to build the placeholder
-        let preprocessed = preprocess_single_heredoc(original);
-        if let Some(placeholder) = preprocessed {
-            // Replace the first occurrence of the placeholder with the original heredoc
-            if let Some(pos) = result.find(&placeholder) {
-                result = format!(
-                    "{}{}{}",
-                    &result[..pos],
-                    original,
-                    &result[pos + placeholder.len()..]
-                );
-            }
-        }
-    }
-    result
-}
-
-/// Preprocess a single heredoc text (from `<<MARKER\n...\nMARKER`) into its
-/// placeholder double-quoted string (for matching during restore).
-fn preprocess_single_heredoc(heredoc_text: &str) -> Option<String> {
-    let result = preprocess_heredocs(heredoc_text).ok()?;
-    (result.heredocs.len() == 1).then_some(result.source)
-}
-
 /// Check if a line contains a heredoc start (`<<MARKER` or `<<-MARKER`),
 /// returning `(marker, quoted)`. The `quoted` flag distinguishes
 /// `<<'EOT'` (literal — `${...}` is NOT expanded) from `<<EOT`
@@ -656,6 +615,11 @@ pub fn find_heredoc_marker_with_quoted(line: &str) -> Option<(String, bool)> {
 /// opener is treated as syntax, not as three ordinary `<`, `<`, `-` operators.
 pub fn find_heredoc_opener_range(line: &str) -> Option<std::ops::Range<usize>> {
     find_heredoc_start(line).map(|start| start.prefix_end..line.len())
+}
+
+/// Ask the preprocessor's line-scoped recognizer about a proposed opener.
+pub(crate) fn heredoc_starts_at(line: &str, offset: usize) -> bool {
+    find_heredoc_start(line).is_some_and(|start| start.prefix_end == offset)
 }
 
 /// Error during heredoc preprocessing.
@@ -796,7 +760,7 @@ mod tests {
         let input = "x = <<EOT\nhello\nworld\nEOT\n";
         let result = preprocess_heredocs(input).unwrap();
         assert_eq!(result.source, "x = \"hello\\nworld\"\n");
-        assert_eq!(result.heredocs.len(), 1);
+        assert_eq!(result.heredoc_count(), 1);
     }
 
     #[test]
@@ -845,7 +809,7 @@ mod tests {
         let input = "x = \"<<EOT\"\n";
         let result = preprocess_heredocs(input).unwrap();
         assert_eq!(result.source, "x = \"<<EOT\"\n");
-        assert_eq!(result.heredocs.len(), 0);
+        assert_eq!(result.heredoc_count(), 0);
     }
 
     #[test]
@@ -879,11 +843,32 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_heredocs() {
+    fn test_heredoc_at() {
         let input = "x = <<EOT\nhello\nworld\nEOT\n";
         let result = preprocess_heredocs(input).unwrap();
-        let restored = restore_heredocs(&result.source, &result.heredocs);
+        let text = result.heredoc_at(4..result.source.len() - 1).unwrap();
+        let restored = format!("x = {text}\n");
         assert_eq!(restored, input);
+    }
+
+    #[test]
+    fn heredoc_lookup_requires_an_exact_span_and_ends_at_the_marker() {
+        for (input, expected) in [
+            ("<<EOT\nEOT  \t\n", "<<EOT\nEOT"),
+            ("<<-EOT\n  body  \n  EOT \t\n", "<<-EOT\n  body  \n  EOT"),
+            ("<<'EOT'\n${name}\nEOT\n", "<<'EOT'\n${name}\nEOT"),
+            ("<<-'EOT'\n  body\n  EOT\n", "<<-'EOT'\n  body\n  EOT"),
+        ] {
+            let result = preprocess_heredocs(input).unwrap();
+            let end = result.source.len() - 1;
+            assert_eq!(result.heredoc_at(0..end), Some(expected));
+            for range in [0..end - 1, 1..end, 0..end + 1, end..end + 1] {
+                assert_eq!(result.heredoc_at(range), None);
+            }
+        }
+        let result = preprocess_heredocs("\"body\"\n<<EOT\nbody\nEOT\n").unwrap();
+        assert_eq!(result.heredoc_at(0..6), None);
+        assert_eq!(result.heredoc_at(7..13), Some("<<EOT\nbody\nEOT"));
     }
 
     #[test]
@@ -903,7 +888,7 @@ mod tests {
         let input = "# x = <<EOT\ny = \"hello\"\n";
         let result = preprocess_heredocs(input).unwrap();
         assert_eq!(result.source, input);
-        assert_eq!(result.heredocs.len(), 0);
+        assert_eq!(result.heredoc_count(), 0);
     }
 
     #[test]
@@ -911,7 +896,7 @@ mod tests {
         let input = "// x = <<EOT\ny = \"hello\"\n";
         let result = preprocess_heredocs(input).unwrap();
         assert_eq!(result.source, input);
-        assert_eq!(result.heredocs.len(), 0);
+        assert_eq!(result.heredoc_count(), 0);
     }
 
     #[test]
@@ -919,7 +904,7 @@ mod tests {
         let input = "a = <<EOF\nhello\nEOF\nb = <<END\nworld\nEND\n";
         let result = preprocess_heredocs(input).unwrap();
         assert_eq!(result.source, "a = \"hello\"\nb = \"world\"\n");
-        assert_eq!(result.heredocs.len(), 2);
+        assert_eq!(result.heredoc_count(), 2);
     }
 
     #[test]

@@ -170,7 +170,7 @@ impl CstNode {
 
 /// The syntax tree and its independently owned comment writer.
 #[derive(Debug)]
-pub(super) struct Cst {
+pub(super) struct Cst<'a> {
     pub root: CstNode,
-    pub writer: super::writer::Writer,
+    pub writer: super::writer::Writer<'a>,
 }
