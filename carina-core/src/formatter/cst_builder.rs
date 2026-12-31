@@ -6,12 +6,13 @@ use super::cst::{Cst, CstChild, CstNode, NodeKind, Span, Token};
 use super::parser::Rule;
 
 /// Build a CST from pest parse result
-pub(super) fn build_cst(
-    source: &str,
-    pairs: pest::iterators::Pairs<'_, Rule>,
+pub(super) fn build_cst<'a>(
+    preprocessed: &'a crate::heredoc::PreprocessResult,
+    pairs: pest::iterators::Pairs<'a, Rule>,
     config: &super::FormatConfig,
-) -> Cst {
-    let writer = super::writer::Writer::new(source, pairs.clone(), config);
+) -> Cst<'a> {
+    let source = preprocessed.transformed_source();
+    let writer = super::writer::Writer::new(preprocessed, pairs.clone(), config);
     let root = CstBuilder { source }.build(pairs);
     Cst { root, writer }
 }
@@ -421,8 +422,9 @@ mod tests {
     #[test]
     fn test_build_simple_cst() {
         let input = "provider aws {}\n";
-        let pairs = parser::parse(input).unwrap();
-        let cst = build_cst(input, pairs, &super::super::FormatConfig::default());
+        let preprocessed = crate::heredoc::preprocess_heredocs(input).unwrap();
+        let pairs = parser::parse_preprocessed(&preprocessed).unwrap();
+        let cst = build_cst(&preprocessed, pairs, &super::super::FormatConfig::default());
 
         assert_eq!(cst.root.kind, NodeKind::File);
         assert!(!cst.root.children.is_empty());
@@ -431,8 +433,9 @@ mod tests {
     #[test]
     fn test_build_cst_with_comment() {
         let input = "# Comment\nprovider aws {}\n";
-        let pairs = parser::parse(input).unwrap();
-        let cst = build_cst(input, pairs, &super::super::FormatConfig::default());
+        let preprocessed = crate::heredoc::preprocess_heredocs(input).unwrap();
+        let pairs = parser::parse_preprocessed(&preprocessed).unwrap();
+        let cst = build_cst(&preprocessed, pairs, &super::super::FormatConfig::default());
 
         // Comments cannot be passed to a formatting rule as CST children.
         assert!(
@@ -444,9 +447,10 @@ mod tests {
     #[test]
     fn writer_has_the_complete_comment_queue_before_syntax_is_formatted() {
         let source = "let xs = [1 /* outer /* nested */ block */, f(2 # argument\n)] // tail\nlet s = \"${xs /* inside string */}\"";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let cst = build_cst(
-            source,
-            parser::parse(source).unwrap(),
+            &preprocessed,
+            parser::parse_preprocessed(&preprocessed).unwrap(),
             &super::super::FormatConfig::default(),
         );
         assert_eq!(
@@ -458,8 +462,10 @@ mod tests {
     #[test]
     fn comments_survive_even_when_the_builder_ignores_the_parse_root() {
         let source = "struct { a: String /* field */ }";
-        let pairs = parser::parse_rule_for_test(Rule::type_expr, source).unwrap();
-        let cst = build_cst(source, pairs, &super::super::FormatConfig::default());
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
+        let pairs = parser::parse_rule_for_test(Rule::type_expr, preprocessed.transformed_source())
+            .unwrap();
+        let cst = build_cst(&preprocessed, pairs, &super::super::FormatConfig::default());
         assert!(cst.root.children.is_empty());
         assert_eq!(cst.writer.finish(), "/* field */\n");
     }

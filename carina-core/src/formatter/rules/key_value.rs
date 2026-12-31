@@ -51,7 +51,7 @@ impl<'a> KeyValueParts<'a> {
     }
 }
 
-impl Formatter {
+impl Formatter<'_> {
     pub(super) fn entry_node(node: &CstNode) -> &CstNode {
         if node.kind == NodeKind::WaitAttr {
             let Some(CstChild::Node(inner)) = node.children.first() else {

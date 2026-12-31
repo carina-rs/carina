@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 use super::config::FormatConfig;
 use super::cst::{Span, Token};
 use super::parser::Rule;
+use crate::heredoc::{PreprocessResult, heredoc_starts_at};
 use crate::parser::{encode_string_literal, unescape_string};
 
 // Neither comments nor their text can be taken out of the writer. Each removal
@@ -68,29 +69,39 @@ pub(super) struct BlockGap {
 struct Written {
     text: String,
     content_end: usize,
-    line_comment: bool,
+    line_end: LineEnd,
     line_comments: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LineEnd {
+    #[default]
+    Open,
+    LineComment,
+    Heredoc,
 }
 
 struct Items {
     prefix: Written,
     written: Vec<(Option<String>, Written)>,
+    separator: String,
+    sorted: bool,
 }
 
-pub(super) struct Writer {
+pub(super) struct Writer<'a> {
     output: String,
-    // Whitespace belonging to comment text is content, not layout to trim.
+    // Whitespace belonging to comments and heredocs is content, not layout.
     content_end: usize,
-    line_comment: bool,
+    line_end: LineEnd,
     line_comments: Vec<usize>,
-    source: String,
+    preprocessed: &'a PreprocessResult,
     comments: VecDeque<Comment>,
     indent: usize,
     indent_unit: String,
     items: Vec<Items>,
 }
 
-impl std::fmt::Debug for Writer {
+impl std::fmt::Debug for Writer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writer")
             .field("unwritten_comments", &self.comments.len())
@@ -98,30 +109,34 @@ impl std::fmt::Debug for Writer {
     }
 }
 
-impl Writer {
-    pub fn new(source: &str, pairs: Pairs<'_, Rule>, config: &FormatConfig) -> Self {
+impl<'a> Writer<'a> {
+    pub fn new(
+        preprocessed: &'a PreprocessResult,
+        pairs: Pairs<'_, Rule>,
+        config: &FormatConfig,
+    ) -> Self {
         let mut spans = Vec::new();
         for pair in pairs {
             collect_comment_spans(pair, &mut spans);
         }
-        Self::from_comment_spans(source, spans, config)
+        Self::from_comment_spans(preprocessed, spans, config)
     }
 
     fn from_comment_spans(
-        source: &str,
+        preprocessed: &'a PreprocessResult,
         spans: impl IntoIterator<Item = Span>,
         config: &FormatConfig,
     ) -> Self {
         Self {
             output: String::new(),
             content_end: 0,
-            line_comment: false,
+            line_end: LineEnd::Open,
             line_comments: Vec::new(),
-            source: source.to_owned(),
+            preprocessed,
             comments: spans
                 .into_iter()
                 .map(|span| {
-                    let text = source[span.start..span.end].to_owned();
+                    let text = preprocessed.original_slice(span.start..span.end).to_owned();
                     let kind = if text.starts_with("/*") {
                         CommentKind::Block
                     } else {
@@ -147,6 +162,7 @@ impl Writer {
     /// All geometry is computed outside comment bodies. In particular a newline
     /// inside a block comment is not a pest `newline` trivia token.
     pub fn gap(&self, from: usize, to: usize) -> Gap {
+        let source = self.preprocessed.transformed_source();
         let mut gap = Gap::default();
         let mut cursor = from;
         let mut crossed_newline = false;
@@ -154,7 +170,7 @@ impl Writer {
         let start = self.comments.partition_point(|c| c.span.start < from);
         let end = self.comments.partition_point(|c| c.span.start < to);
         for comment in self.comments.range(start..end) {
-            let newlines = newline_count(&self.source[cursor..comment.span.start]);
+            let newlines = newline_count(&source[cursor..comment.span.start]);
             crossed_newline |= newlines > 0;
             gap.comments.push(CommentFacts {
                 start: comment.span.start,
@@ -167,7 +183,7 @@ impl Writer {
             after_line_comment |= comment.kind == CommentKind::Line;
             cursor = comment.span.end;
         }
-        let newlines = newline_count(&self.source[cursor..to]);
+        let newlines = newline_count(&source[cursor..to]);
         gap.blank_before_to = newlines > 1;
         gap.has_newline = crossed_newline || newlines > 0;
         let mut newline_after = newlines > 0;
@@ -175,7 +191,7 @@ impl Writer {
             gap.comments[i].same_line_as_to = !newline_after;
             if i > 0 {
                 newline_after |=
-                    newline_count(&self.source[gap.comments[i - 1].end..gap.comments[i].start]) > 0;
+                    newline_count(&source[gap.comments[i - 1].end..gap.comments[i].start]) > 0;
             }
         }
         gap
@@ -183,8 +199,67 @@ impl Writer {
 
     pub fn token(&mut self, token: &Token) {
         self.inline_before(token.span.start);
-        self.append(&normalize_string_quotes(&token.text), false);
+        let span = token.span.start..token.span.end;
+        // A string can contain a collapsed heredoc without being one itself.
+        // Only the authored slice can restore that case.
+        let text = self.preprocessed.original_slice(span.clone());
+        let heredoc = self.preprocessed.is_heredoc(span);
+        let keep_heredoc = heredoc
+            && self.current_line_prefix().is_some_and(|prefix| {
+                let (opener, _) = text.split_once('\n').expect("heredoc opener line");
+                heredoc_starts_at(&format!("{prefix}{opener}"), prefix.len())
+            });
+        if keep_heredoc {
+            self.append(text, LineEnd::Heredoc);
+        } else {
+            let text = if heredoc { &token.text } else { text };
+            self.append(&normalize_string_quotes(text), LineEnd::Open);
+        }
         self.content_end = self.output.len();
+    }
+
+    /// Reconstruct the current line across buffered list fragments in source
+    /// order. A sorted inline list's final prefix is not settled yet; multi-line
+    /// lists are settled because every item starts a line.
+    fn current_line_prefix(&self) -> Option<String> {
+        if self.line_end != LineEnd::Open {
+            return Some(String::new());
+        }
+        if let Some((_, tail)) = self.output.rsplit_once('\n') {
+            return Some(tail.to_owned());
+        }
+        let mut tails = vec![self.output.as_str()];
+        'line: for items in self.items.iter().rev() {
+            if items.sorted && !items.separator.is_empty() {
+                return None;
+            }
+            let pieces = items
+                .written
+                .iter()
+                .rev()
+                .flat_map(|(_, written)| {
+                    [
+                        (items.separator.as_str(), LineEnd::Open),
+                        (written.text.as_str(), written.line_end),
+                    ]
+                })
+                .chain(std::iter::once((
+                    items.prefix.text.as_str(),
+                    items.prefix.line_end,
+                )));
+            for (piece, line_end) in pieces {
+                if line_end != LineEnd::Open {
+                    break 'line;
+                }
+                if let Some((_, tail)) = piece.rsplit_once('\n') {
+                    tails.push(tail);
+                    break 'line;
+                }
+                tails.push(piece);
+            }
+        }
+        tails.reverse();
+        Some(tails.concat())
     }
 
     /// Emit comments before an operator before deciding whether the operator is
@@ -193,26 +268,26 @@ impl Writer {
         self.inline_before(token.span.start);
         if self.line_has_content() {
             self.trim_inline_space();
-            self.append(" ", false);
+            self.append(" ", LineEnd::Open);
         }
         self.token(token);
-        self.append(" ", false);
+        self.append(" ", LineEnd::Open);
     }
 
     pub fn space(&mut self) {
         if self.line_has_content() && !self.output.ends_with([' ', '\t']) {
-            self.append(" ", false);
+            self.append(" ", LineEnd::Open);
         }
     }
 
     pub fn padding(&mut self, count: usize) {
-        self.append(&" ".repeat(count), false);
+        self.append(&" ".repeat(count), LineEnd::Open);
     }
 
     pub fn indent(&mut self) {
         if !self.line_has_content() {
             self.trim_inline_space();
-            self.append(&self.indent_unit.repeat(self.indent), false);
+            self.append(&self.indent_unit.repeat(self.indent), LineEnd::Open);
         }
     }
 
@@ -221,7 +296,9 @@ impl Writer {
         if !self.output.ends_with('\n') {
             self.output.push('\n');
         }
-        self.line_comment = false;
+        if self.line_end != LineEnd::Heredoc {
+            self.line_end = LineEnd::Open;
+        }
     }
 
     pub fn blank_line(&mut self) {
@@ -237,30 +314,34 @@ impl Writer {
             .take_while(|c| *c == b'\n')
             .count();
         for _ in have..=blank_lines {
-            self.append("\n", false);
+            self.append("\n", LineEnd::Open);
         }
     }
 
-    /// The sole content append primitive. A line comment owns the rest of its
-    /// line, including when fragments are moved or joined after list sorting.
-    fn append(&mut self, text: &str, line_comment: bool) {
+    /// Line comments and heredoc markers own the rest of their line, including
+    /// when fragments are moved or joined after list sorting.
+    fn append(&mut self, text: &str, line_end: LineEnd) {
         if text.is_empty() {
             return;
         }
-        if self.line_comment && !text.starts_with(['\n', '\r']) {
+        if self.line_end == LineEnd::Heredoc && text.bytes().all(|c| matches!(c, b' ' | b'\t')) {
+            return;
+        }
+        if self.line_end != LineEnd::Open && !text.starts_with(['\n', '\r']) {
+            let continuation = usize::from(self.line_end == LineEnd::LineComment);
             self.newline();
             self.output
-                .push_str(&self.indent_unit.repeat(self.indent + 1));
+                .push_str(&self.indent_unit.repeat(self.indent + continuation));
         }
         self.output.push_str(text);
-        self.line_comment = line_comment;
+        self.line_end = line_end;
     }
 
     fn take_output(&mut self) -> Written {
         Written {
             text: std::mem::take(&mut self.output),
             content_end: std::mem::take(&mut self.content_end),
-            line_comment: std::mem::take(&mut self.line_comment),
+            line_end: std::mem::take(&mut self.line_end),
             line_comments: std::mem::take(&mut self.line_comments),
         }
     }
@@ -269,10 +350,10 @@ impl Writer {
         let Written {
             text,
             content_end,
-            line_comment,
+            line_end,
             line_comments,
         } = written;
-        self.append(&text, line_comment);
+        self.append(&text, line_end);
         let start = self.output.len() - text.len();
         self.line_comments
             .extend(line_comments.into_iter().map(|offset| start + offset));
@@ -282,6 +363,9 @@ impl Writer {
     }
 
     fn line_has_content(&self) -> bool {
+        if self.line_end == LineEnd::Heredoc {
+            return false;
+        }
         let start = self.output.rfind('\n').map_or(0, |i| i + 1);
         self.output[start..]
             .chars()
@@ -311,12 +395,19 @@ impl Writer {
                     && self.line_has_content()
                 {
                     self.trim_inline_space();
-                    self.append(&" ".repeat(spaces), false);
+                    self.append(&" ".repeat(spaces), LineEnd::Open);
                 }
             }
         }
         let line = comment.kind == CommentKind::Line;
-        self.append(&comment.text, line);
+        self.append(
+            &comment.text,
+            if line {
+                LineEnd::LineComment
+            } else {
+                LineEnd::Open
+            },
+        );
         if line {
             self.line_comments
                 .push(self.output.len() - comment.text.len());
@@ -330,7 +421,7 @@ impl Writer {
         if continuation {
             if line {
                 self.newline();
-                self.append(&self.indent_unit.repeat(self.indent + 1), false);
+                self.append(&self.indent_unit.repeat(self.indent + 1), LineEnd::Open);
             } else {
                 self.space();
             }
@@ -347,8 +438,14 @@ impl Writer {
     }
 
     pub fn inline_before(&mut self, to: usize) {
+        let after_heredoc = self.line_end == LineEnd::Heredoc;
         while self.has_comment_before(to) {
-            self.append_inline_comment(1, true);
+            if after_heredoc {
+                self.append_own_comment();
+                self.indent();
+            } else {
+                self.append_inline_comment(1, true);
+            }
         }
     }
 
@@ -464,7 +561,7 @@ impl Writer {
                 self.append_own_comment();
             } else {
                 self.append_comment(None);
-                self.append(" ", false);
+                self.append(" ", LineEnd::Open);
             }
         }
     }
@@ -494,7 +591,7 @@ impl Writer {
                 self.append_own_comment();
             } else {
                 if !first {
-                    self.append(" ", false);
+                    self.append(" ", LineEnd::Open);
                 }
                 self.append_comment(None);
             }
@@ -504,30 +601,30 @@ impl Writer {
 
     // List commas are layout, so synthesizing one never flushes the queue.
     pub fn comma(&mut self) {
-        self.append(",", false);
+        self.append(",", LineEnd::Open);
     }
 
-    pub fn begin_items(&mut self) {
+    pub fn begin_items(&mut self, separator: &str, sorted: bool) {
         let prefix = self.take_output();
         self.items.push(Items {
             prefix,
             written: Vec::new(),
+            separator: separator.to_owned(),
+            sorted,
         });
     }
 
     /// Each boundary encloses leading comments, the element, its optional
     /// layout comma, trailing comments, and its optional final newline.
-    pub fn end_item(&mut self, sort_key: Option<String>) {
+    pub fn end_item(&mut self, sort_key: &str) {
         let written = self.take_output();
-        self.items
-            .last_mut()
-            .expect("open items")
-            .written
-            .push((sort_key, written));
+        let items = self.items.last_mut().expect("open items");
+        let sort_key = items.sorted.then(|| sort_key.to_owned());
+        items.written.push((sort_key, written));
     }
 
     /// Stable sorting only permutes complete, contiguously written items.
-    pub fn finish_items(&mut self, separator: &str) {
+    pub fn finish_items(&mut self) {
         assert!(
             self.output.is_empty(),
             "every item must have an end boundary"
@@ -537,7 +634,7 @@ impl Writer {
         self.append_written(items.prefix);
         for (index, (_, written)) in items.written.into_iter().enumerate() {
             if index > 0 {
-                self.append(separator, false);
+                self.append(&items.separator, LineEnd::Open);
             }
             self.append_written(written);
         }
@@ -556,7 +653,7 @@ impl Writer {
         while self.output.ends_with('\n') {
             self.output.pop();
         }
-        self.append("\n", false);
+        self.append("\n", LineEnd::Open);
         align_line_comments(&self.output, self.line_comments)
     }
 }
@@ -680,14 +777,18 @@ mod tests {
     #[test]
     fn every_append_breaks_a_line_comment_before_writing_content() {
         let source = "1 # c\nx";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         for (action, expected) in [
             (0, "1  # c\n  x\n"),
             (1, "1  # c\n  ,x\n"),
             (2, "1  # c\n   x\n"),
             (3, "1  # c\n    x\n"),
         ] {
-            let mut writer =
-                Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
+            let mut writer = Writer::from_comment_spans(
+                &preprocessed,
+                [Span::new(2, 5)],
+                &FormatConfig::default(),
+            );
             writer.token(&token(source, Span::new(0, 1), Rule::number));
             writer.append_inline_comment(1, false);
             match action {
@@ -703,10 +804,121 @@ mod tests {
     }
 
     #[test]
+    fn heredoc_continuations_use_current_indent_without_extra_layout_space() {
+        let preprocessed =
+            crate::heredoc::preprocess_heredocs("<<EOT\nline # body  \nEOT\n+x").unwrap();
+        let source = preprocessed.transformed_source();
+        let end = source.len() - 3;
+        for (action, suffix) in [
+            (0, "x"),
+            (1, "x"),
+            (2, "x"),
+            (3, "x"),
+            (4, "x"),
+            (5, "x"),
+            (6, "+ x"),
+            (7, ",x"),
+            (8, "x"),
+        ] {
+            let mut writer =
+                Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+            writer.indent_more();
+            writer.indent_more();
+            writer.indent();
+            writer.token(&token(source, Span::new(0, end), Rule::string));
+            match action {
+                0 => {}
+                1 => writer.space(),
+                2 => writer.padding(3),
+                3 => writer.indent(),
+                4 => writer.newline(),
+                5 => {
+                    writer.space();
+                    writer.padding(3);
+                    writer.indent();
+                    writer.newline();
+                    writer.indent();
+                }
+                6 => writer.binary_operator(&token(
+                    source,
+                    Span::new(end + 1, end + 2),
+                    Rule::plus_op,
+                )),
+                7 => writer.comma(),
+                8 => writer.indent_less(),
+                _ => unreachable!(),
+            }
+            writer.token(&token(
+                source,
+                Span::new(end + 2, end + 3),
+                Rule::identifier,
+            ));
+            let indent = "  ".repeat(writer.indent);
+            assert_eq!(
+                writer.finish(),
+                format!("    <<EOT\nline # body  \nEOT\n{indent}{suffix}\n"),
+                "append action {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_multiline_items_keep_heredoc_state_when_sorted_and_joined() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("<<EOT\nbody\nEOT\nx").unwrap();
+        let source = preprocessed.transformed_source();
+        let end = source.len() - 2;
+        let mut writer = Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+        writer.indent_more();
+        writer.begin_items("", true);
+        writer.token(&token(
+            source,
+            Span::new(end + 1, end + 2),
+            Rule::identifier,
+        ));
+        writer.newline();
+        writer.end_item("b");
+        writer.token(&token(source, Span::new(0, end), Rule::string));
+        writer.end_item("a");
+        writer.finish_items();
+        assert_eq!(writer.finish(), "<<EOT\nbody\nEOT\n  x\n");
+    }
+
+    #[test]
+    fn current_line_prefix_stops_at_closed_fragments() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("").unwrap();
+        for line_end in [LineEnd::LineComment, LineEnd::Heredoc] {
+            let mut writer =
+                Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+            writer.append("it's", line_end);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some(""));
+            writer.begin_items(", ", false);
+            writer.append("upper(", LineEnd::Open);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some("upper("));
+            writer.append("it's", line_end);
+            writer.end_item("first");
+            writer.append("upper(", LineEnd::Open);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some(", upper("));
+        }
+    }
+
+    #[test]
+    fn current_line_prefix_requires_a_settled_sorted_item() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("").unwrap();
+        let mut writer = Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+        writer.append("let value = [", LineEnd::Open);
+        writer.begin_items(", ", true);
+        writer.append("upper(", LineEnd::Open);
+        assert_eq!(writer.current_line_prefix(), None);
+        writer.append("\n  ", LineEnd::Open);
+        assert_eq!(writer.current_line_prefix().as_deref(), Some("  "));
+    }
+
+    #[test]
     fn comment_offsets_follow_implicit_newlines() {
         let source = "1 # first\n# second";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let mut writer = Writer::from_comment_spans(
-            source,
+            &preprocessed,
             [Span::new(2, 9), Span::new(10, 18)],
             &FormatConfig::default(),
         );
@@ -719,39 +931,42 @@ mod tests {
     #[test]
     fn whole_items_keep_line_comment_state_when_joined() {
         let source = "b # c\na";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let mut writer =
-            Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
-        writer.begin_items();
+            Writer::from_comment_spans(&preprocessed, [Span::new(2, 5)], &FormatConfig::default());
+        writer.begin_items(", ", false);
         writer.token(&token(source, Span::new(0, 1), Rule::identifier));
         writer.append_inline_comment(1, false);
-        writer.end_item(None);
+        writer.end_item("b");
         writer.token(&token(source, Span::new(6, 7), Rule::identifier));
-        writer.end_item(None);
-        writer.finish_items(", ");
+        writer.end_item("a");
+        writer.finish_items();
         assert_eq!(writer.finish(), "b  # c\n  , a\n");
     }
 
     #[test]
     fn whole_items_sort_stably_and_keep_leading_comments() {
         let source = "/* b */ b, a, c";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let mut writer =
-            Writer::from_comment_spans(source, [Span::new(0, 7)], &FormatConfig::default());
-        writer.begin_items();
+            Writer::from_comment_spans(&preprocessed, [Span::new(0, 7)], &FormatConfig::default());
+        writer.begin_items(", ", true);
         writer.inline_before(8);
         writer.token(&token(source, Span::new(8, 9), Rule::identifier));
-        writer.end_item(Some("second".into()));
+        writer.end_item("second");
         writer.token(&token(source, Span::new(11, 12), Rule::identifier));
-        writer.end_item(Some("first".into()));
+        writer.end_item("first");
         writer.token(&token(source, Span::new(14, 15), Rule::identifier));
-        writer.end_item(Some("second".into()));
-        writer.finish_items(", ");
+        writer.end_item("second");
+        writer.finish_items();
         assert_eq!(writer.finish(), "a, /* b */ b, c\n");
     }
 
     #[test]
     fn finish_writes_comments_never_requested_by_a_rule() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("# first\n/* last */").unwrap();
         let writer = Writer::from_comment_spans(
-            "# first\n/* last */",
+            &preprocessed,
             [Span::new(0, 7), Span::new(8, 18)],
             &FormatConfig::default(),
         );
@@ -761,11 +976,12 @@ mod tests {
     #[test]
     fn gap_facts_count_pest_newlines_outside_comment_bodies() {
         let source = "{ /* a\r\nb */ # c\r\n\r\n/* d */\r\n}";
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let spans = ["/* a\r\nb */", "# c", "/* d */"].map(|text| {
             let start = source.find(text).unwrap();
             Span::new(start, start + text.len())
         });
-        let writer = Writer::from_comment_spans(source, spans, &FormatConfig::default());
+        let writer = Writer::from_comment_spans(&preprocessed, spans, &FormatConfig::default());
         let facts = writer.gap(1, source.len() - 1);
         assert_eq!(facts.comments.len(), 3);
         assert!(facts.comments[0].same_line);
