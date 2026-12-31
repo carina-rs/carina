@@ -139,6 +139,7 @@ impl StateRowConfiguration {
     pub fn resolve<E>(
         graph: &ResolvedExpandedGraph<E, ResolvedDeferredForPhase>,
         moves: &ResolvedMovePairs,
+        other_instance_matches: &crate::identifier::OtherInstanceMatches,
         persisted_rows: &BTreeSet<StateRowAddress>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, ExpandedGraphResolutionError> {
@@ -164,6 +165,7 @@ impl StateRowConfiguration {
             &sorted_resources,
             graph.configuration().deferred_for_expressions(),
             moves,
+            other_instance_matches,
             schemas,
         );
         let mut ordering = HashMap::new();
@@ -253,6 +255,7 @@ impl StateRowConfiguration {
         self.protections.claims(address)
     }
 
+    #[cfg(test)]
     pub fn declared_protections(&self) -> &DeclaredProtections {
         &self.protections
     }
@@ -537,6 +540,7 @@ mod tests {
                         let configuration = StateRowConfiguration::resolve(
                             &graph,
                             &moves,
+                            &crate::identifier::OtherInstanceMatches::empty(),
                             &names
                                 .map(|name| StateRowAddress(id(name)))
                                 .into_iter()
@@ -602,6 +606,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[("old", "o2"), ("o2", "new")]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &["old", "o2"]
                 .map(|name| StateRowAddress(id(name)))
                 .into_iter()
@@ -720,6 +725,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves,
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress(id("x"))].into_iter().collect(),
             &SchemaRegistry::new(),
         )
@@ -826,6 +832,7 @@ mod tests {
             let configuration = StateRowConfiguration::resolve(
                 &graph,
                 &moves,
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &["x", row, "orphan"]
                     .map(|name| StateRowAddress(id(name)))
                     .into_iter()
@@ -908,6 +915,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &schemas,
         )
@@ -976,6 +984,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &SchemaRegistry::new(),
         )
@@ -1045,6 +1054,7 @@ mod tests {
         let result = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &SchemaRegistry::new(),
         );

@@ -192,6 +192,7 @@ fn plan_from_resolved_fixture(
         &HashMap::new(),
         &[],
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .expect("test provider hints should succeed")
@@ -1340,6 +1341,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
         &HashMap::new(),
         &[],
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .expect("test provider hints should succeed")
@@ -1489,6 +1491,7 @@ fn deferred_for_loop_locals_do_not_promote_colliding_top_level_producer() {
             &HashMap::new(),
             &[],
             &HashSet::new(),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &crate::references::prepare_empty_for_tests(),
         )
         .unwrap()
@@ -1568,6 +1571,7 @@ fn deferred_create_cbd_plan(
         &HashMap::new(),
         &[],
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()
@@ -2015,6 +2019,7 @@ fn issue_4283_known_conflicting_child_cbd_rejected_before_parent_applies() {
         &HashMap::new(),
         &[],
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .expect("test provider hints should succeed")

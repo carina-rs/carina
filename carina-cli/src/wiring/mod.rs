@@ -4237,6 +4237,7 @@ struct AnonymousReconciliationStateView {
     existence_only_by_type: HashMap<(String, String), HashSet<String>>,
     origins_by_projected_name: HashMap<(String, String), HashMap<String, Vec<ResourceId>>>,
     by_binding: HashMap<AbsoluteBindingAddress, Vec<AnonymousIdBindingViewEntry>>,
+    excluded_candidate_origins: HashSet<ResolvedResourceId>,
 }
 
 struct AnonymousIdBindingViewEntry {
@@ -4371,6 +4372,7 @@ impl AnonymousReconciliationStateView {
             existence_only_by_type,
             origins_by_projected_name,
             by_binding,
+            excluded_candidate_origins: HashSet::new(),
         })
     }
 
@@ -4411,6 +4413,7 @@ impl AnonymousReconciliationStateView {
             .exclude_candidates(|entry| {
                 existence_only.is_some_and(|names| names.contains(entry.name()))
                     || claimed_origin_names.contains(entry.name())
+                    || self.excluded_candidate_origins.contains(entry.origin_id())
             })
     }
 
@@ -4438,13 +4441,15 @@ fn reconcile_anonymous_identifiers_with_ctx(
     data_sources: &[DataSource],
     state_view: &AnonymousReconciliationStateView,
     claims: &StateBlockClaims,
-) -> Result<Vec<ResolvedMove>, AppError> {
+    instance_matching: identifier::InstanceMatching,
+) -> Result<identifier::AnonymousIdentifierMatches, AppError> {
     Ok(identifier::reconcile_anonymous_identifiers(
         resources,
         data_sources,
         identifier::IdentityEvaluationContext {
             schemas: ctx.schemas(),
             provider_context: ctx.provider_context().as_provider_context(),
+            instance_matching,
         },
         comparison_provider,
         &|provider, resource_type| state_view.entries_by_type(claims, provider, resource_type),
@@ -4467,6 +4472,7 @@ fn detect_legacy_loop_moves_with_ctx(
         identifier::IdentityEvaluationContext {
             schemas: ctx.schemas(),
             provider_context: ctx.provider_context().as_provider_context(),
+            instance_matching: identifier::InstanceMatching::Same,
         },
         comparison_provider,
         &|provider, resource_type| state_view.entries_by_type(claims, provider, resource_type),
@@ -4484,6 +4490,7 @@ fn detect_anonymous_to_named_moves_with_ctx(
     providers: &[ExpandedProviderConfig],
     state_view: &AnonymousReconciliationStateView,
     claims: &StateBlockClaims,
+    instance_matching: identifier::InstanceMatching,
 ) -> Result<identifier::AnonymousToNamedRenameDetection, AppError> {
     let canonical_providers = carina_core::value::canonicalize_provider_configs_with_schemas(
         providers,
@@ -4497,6 +4504,7 @@ fn detect_anonymous_to_named_moves_with_ctx(
         identifier::IdentityEvaluationContext {
             schemas: ctx.schemas(),
             provider_context: ctx.provider_context().as_provider_context(),
+            instance_matching,
         },
         comparison_provider,
         identifier::AnonymousToNamedStateLookup::new(
@@ -4518,6 +4526,92 @@ fn detect_anonymous_to_named_moves_with_ctx(
         claims,
     )
     .map_err(Box::new)?)
+}
+
+/// Repeat the automatic matching without instance screening, solely for the
+/// deletion judgement. No result is projected into state or move ownership.
+pub(crate) fn detect_other_instance_matches(
+    inputs: AnonymousMoveDetectionInputs<'_>,
+) -> Result<identifier::OtherInstanceMatches, AppError> {
+    let AnonymousMoveDetectionInputs {
+        ctx,
+        comparison: comparison_provider,
+        resources,
+        data_sources,
+        providers,
+        state_file,
+        moved_pairs,
+        state_block_claims: claims,
+    } = inputs;
+    let Some(state_file) = state_file else {
+        return Ok(identifier::OtherInstanceMatches::empty());
+    };
+    let mut state_view = AnonymousReconciliationStateView::new(
+        ctx,
+        state_file,
+        moved_pairs,
+        AnonymousIdentityDeclarations {
+            managed: resources,
+            data_sources,
+        },
+    )?;
+    // Per-resource detection isolates undecidable identities. Keep the full
+    // declaration set reserved, exactly as the batch matchers do, and keep
+    // rows already carried by real moves out of this evidence pass.
+    state_view.excluded_candidate_origins = state_view
+        .by_type
+        .values()
+        .flatten()
+        .filter(|entry| {
+            moved_pairs
+                .iter()
+                .any(|edge| edge.from() == entry.origin_id())
+                || resources.iter().any(|resource| {
+                    resource.id.provider == entry.projected_id().provider()
+                        && resource.id.resource_type == entry.projected_id().resource_type()
+                        && resource.id.identity_str() == Some(entry.name())
+                })
+        })
+        .map(|entry| entry.origin_id().clone())
+        .collect();
+    identifier::OtherInstanceMatches::detect(resources, |resource| {
+        let detected = if resource.binding.is_none() {
+            reconcile_anonymous_identifiers_with_ctx(
+                ctx,
+                comparison_provider,
+                std::slice::from_ref(resource),
+                data_sources,
+                &state_view,
+                claims,
+                identifier::InstanceMatching::Any,
+            )
+        } else {
+            let eligible = HashSet::from([resource.id.clone()]);
+            // Evidence never supplies projected bindings or earlier-pass
+            // ownership. Independent matches on one origin are discarded
+            // together by OtherInstanceMatches rather than creating moves.
+            let claimed = identifier::AnonymousToNamedClaimedOrigins::default();
+            detect_anonymous_to_named_moves_with_ctx(
+                ctx,
+                comparison_provider,
+                identifier::AnonymousToNamedCandidates::new(resources, &eligible, &claimed),
+                providers,
+                &state_view,
+                claims,
+                identifier::InstanceMatching::Any,
+            )
+            .map(identifier::AnonymousToNamedRenameDetection::into_protection_candidates)
+        };
+        match detected {
+            Err(AppError::AnonymousIdentifierReconciliation(error)) => match *error {
+                identifier::AnonymousIdentifierReconciliationError::AmbiguousDeclaredIdentity(_)
+                | identifier::AnonymousIdentifierReconciliationError::UnresolvedDeclaredIdentity(_)
+                | identifier::AnonymousIdentifierReconciliationError::UnknownIdentityOverrideOrigin(_) => Ok(identifier::AnonymousIdentifierMatches::empty()),
+                error => Err(AppError::AnonymousIdentifierReconciliation(Box::new(error))),
+            },
+            result => result,
+        }
+    })
 }
 
 fn detect_anonymous_to_named_moves_to_fixed_point(
@@ -4561,6 +4655,7 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
                 providers,
                 &state_view,
                 claims,
+                carina_core::identifier::InstanceMatching::Same,
             )?;
             let (pass, cross_pass_contests) = detection.into_parts();
             if !cross_pass_contests.is_empty() {
@@ -4618,57 +4713,16 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
         identifier::AnonymousIdentityConflictPolicy::RejectAttributeDerived,
     )?;
 
-    let mut moves = Vec::new();
-    if let Some(state_file) = inputs.state_file {
-        let state_view = AnonymousReconciliationStateView::new(
-            ctx,
-            state_file,
-            &inputs.addressed.moved_pairs,
-            AnonymousIdentityDeclarations {
-                managed: inputs.resources.resources(),
-                data_sources: inputs.data_sources,
-            },
-        )?;
-        moves = detect_legacy_loop_moves_with_ctx(
-            ctx,
-            inputs.comparison_provider,
-            inputs.resources.resources(),
-            &state_view,
-            inputs.state_block_claims,
-            &[],
-        )?;
-        let projected_pairs = with_detected_moves(&inputs.addressed.moved_pairs, &moves)?;
-        let state_view = AnonymousReconciliationStateView::new(
-            ctx,
-            state_file,
-            &projected_pairs,
-            AnonymousIdentityDeclarations {
-                managed: inputs.resources.resources(),
-                data_sources: inputs.data_sources,
-            },
-        )?;
-        moves.extend(reconcile_anonymous_identifiers_with_ctx(
-            ctx,
-            inputs.comparison_provider,
-            inputs.resources.resources(),
-            inputs.data_sources,
-            &state_view,
-            inputs.state_block_claims,
-        )?);
-        let projected_pairs = with_detected_moves(&inputs.addressed.moved_pairs, &moves)?;
-        moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
-            ctx,
-            inputs.comparison_provider,
-            AnonymousIdentityDeclarations {
-                managed: inputs.resources.resources(),
-                data_sources: inputs.data_sources,
-            },
-            inputs.providers,
-            state_file,
-            &projected_pairs,
-            inputs.state_block_claims,
-        )?);
-    }
+    let moves = detect_anonymous_moves(AnonymousMoveDetectionInputs {
+        ctx,
+        comparison: inputs.comparison_provider,
+        resources: inputs.resources.resources(),
+        data_sources: inputs.data_sources,
+        state_file: inputs.state_file,
+        state_block_claims: inputs.state_block_claims,
+        providers: inputs.providers,
+        moved_pairs: &inputs.addressed.moved_pairs,
+    })?;
 
     let unavailable_schema_errors = validation::validate_anonymous_resource_schemas(
         inputs.resources.resources(),
@@ -6358,6 +6412,30 @@ pub struct DeferredForExpansionPrelude<'state> {
     wait_aliases: Vec<WaitAliasSpec>,
 }
 
+pub(crate) fn read_only_identity_provider_configs(
+    configs: &ReadOnlyProviderConfigs,
+    authored: &[ExpandedProviderConfig],
+) -> Vec<ExpandedProviderConfig> {
+    let mut identity = authored.to_vec();
+    for provider in &mut identity {
+        if let Some(config) = configs.configurations().iter().find(|config| {
+            config.name() == provider.name && config.binding() == provider.binding.as_deref()
+        }) {
+            provider.attributes = config
+                .attributes()
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        carina_core::parser::ProviderConfigValue::Resolved(value.clone()),
+                    )
+                })
+                .collect();
+        }
+    }
+    identity
+}
+
 /// Deferred-expansion prelude after automatic moves have been detected from
 /// its owned resource order. Every projected phase-1 read and the eventual
 /// address transition use this same value.
@@ -6579,23 +6657,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         authored: &[ExpandedProviderConfig],
         claims: &StateBlockClaims,
     ) -> Result<DetectedDeferredForExpansionPrelude<'state>, AppError> {
-        let mut identity = authored.to_vec();
-        for provider in &mut identity {
-            if let Some(config) = configs.configurations().iter().find(|config| {
-                config.name() == provider.name && config.binding() == provider.binding.as_deref()
-            }) {
-                provider.attributes = config
-                    .attributes()
-                    .iter()
-                    .map(|(key, value)| {
-                        (
-                            key.clone(),
-                            carina_core::parser::ProviderConfigValue::Resolved(value.clone()),
-                        )
-                    })
-                    .collect();
-            }
-        }
+        let identity = read_only_identity_provider_configs(configs, authored);
         self.detect_moves(ctx, comparison_provider, data_sources, &identity, claims)
     }
 
@@ -6607,61 +6669,18 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         providers: &[ExpandedProviderConfig],
         claims: &StateBlockClaims,
     ) -> Result<DetectedDeferredForExpansionPrelude<'state>, AppError> {
-        let moves = if let Some(state_file) = self.state_file.as_ref() {
-            let initial_pairs =
-                ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[]));
-            let state_view = AnonymousReconciliationStateView::new(
-                ctx,
-                state_file,
-                &initial_pairs,
-                AnonymousIdentityDeclarations {
-                    managed: &self.sorted_resources,
-                    data_sources,
-                },
-            )?;
-            let mut moves = detect_legacy_loop_moves_with_ctx(
-                ctx,
-                comparison_provider,
-                &self.sorted_resources,
-                &state_view,
-                claims,
-                &[],
-            )?;
-            let projected_pairs = with_detected_moves(&initial_pairs, &moves)?;
-            let state_view = AnonymousReconciliationStateView::new(
-                ctx,
-                state_file,
-                &projected_pairs,
-                AnonymousIdentityDeclarations {
-                    managed: &self.sorted_resources,
-                    data_sources,
-                },
-            )?;
-            moves.extend(reconcile_anonymous_identifiers_with_ctx(
-                ctx,
-                comparison_provider,
-                &self.sorted_resources,
-                data_sources,
-                &state_view,
-                claims,
-            )?);
-            let projected_pairs = with_detected_moves(&initial_pairs, &moves)?;
-            moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
-                ctx,
-                comparison_provider,
-                AnonymousIdentityDeclarations {
-                    managed: &self.sorted_resources,
-                    data_sources,
-                },
-                providers,
-                state_file,
-                &projected_pairs,
-                claims,
-            )?);
-            moves
-        } else {
-            Vec::new()
-        };
+        let initial_pairs =
+            ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[]));
+        let moves = detect_anonymous_moves(AnonymousMoveDetectionInputs {
+            ctx,
+            comparison: comparison_provider,
+            resources: &self.sorted_resources,
+            data_sources,
+            providers,
+            state_file: self.state_file.as_ref(),
+            state_block_claims: claims,
+            moved_pairs: &initial_pairs,
+        })?;
         Ok(DetectedDeferredForExpansionPrelude {
             prelude: self,
             automatic_moves: DetectedAutomaticMoves::from_moves(moves),
@@ -9388,7 +9407,7 @@ pub(crate) fn resolve_moved_pairs<E>(
         parsed.deferred_for_expressions(),
     );
     let comparison = MetadataComparisonResolver::new(resources.iter().map(|resource| &resource.id));
-    let automatic = detect_late_anonymous_moves(LateAnonymousMoveDetectionInputs {
+    let automatic = detect_anonymous_moves(AnonymousMoveDetectionInputs {
         ctx,
         comparison: &comparison,
         resources,
@@ -9396,7 +9415,7 @@ pub(crate) fn resolve_moved_pairs<E>(
         state_file: state_file.as_ref(),
         state_block_claims: &state_block_claims,
         providers: &parsed.providers,
-        initial_moved_pairs: &moved_pairs,
+        moved_pairs: &moved_pairs,
     })?;
     for resolved_move in automatic {
         moved_pairs = updated_move_pairs(
@@ -11409,19 +11428,19 @@ fn build_schema_only_factories_from_providers(
     Ok((factories, load_errors))
 }
 
-struct LateAnonymousMoveDetectionInputs<'a> {
-    ctx: &'a WiringContext,
-    comparison: &'a dyn ResourceComparisonResolver,
-    resources: &'a [Resource],
-    data_sources: &'a [DataSource],
-    state_file: Option<&'a StateFile>,
-    state_block_claims: &'a StateBlockClaims,
-    providers: &'a [ExpandedProviderConfig],
-    initial_moved_pairs: &'a ResolvedMovePairs,
+pub(crate) struct AnonymousMoveDetectionInputs<'a> {
+    pub(crate) ctx: &'a WiringContext,
+    pub(crate) comparison: &'a dyn ResourceComparisonResolver,
+    pub(crate) resources: &'a [Resource],
+    pub(crate) data_sources: &'a [DataSource],
+    pub(crate) state_file: Option<&'a StateFile>,
+    pub(crate) state_block_claims: &'a StateBlockClaims,
+    pub(crate) providers: &'a [ExpandedProviderConfig],
+    pub(crate) moved_pairs: &'a ResolvedMovePairs,
 }
 
-fn detect_late_anonymous_moves(
-    inputs: LateAnonymousMoveDetectionInputs<'_>,
+fn detect_anonymous_moves(
+    inputs: AnonymousMoveDetectionInputs<'_>,
 ) -> Result<Vec<ResolvedMove>, AppError> {
     let Some(state_file) = inputs.state_file else {
         return Ok(Vec::new());
@@ -11429,7 +11448,7 @@ fn detect_late_anonymous_moves(
     let state_view = AnonymousReconciliationStateView::new(
         inputs.ctx,
         state_file,
-        inputs.initial_moved_pairs,
+        inputs.moved_pairs,
         AnonymousIdentityDeclarations {
             managed: inputs.resources,
             data_sources: inputs.data_sources,
@@ -11443,7 +11462,7 @@ fn detect_late_anonymous_moves(
         inputs.state_block_claims,
         &[],
     )?;
-    let projected_pairs = with_detected_moves(inputs.initial_moved_pairs, &moves)?;
+    let projected_pairs = with_detected_moves(inputs.moved_pairs, &moves)?;
     let state_view = AnonymousReconciliationStateView::new(
         inputs.ctx,
         state_file,
@@ -11453,15 +11472,19 @@ fn detect_late_anonymous_moves(
             data_sources: inputs.data_sources,
         },
     )?;
-    moves.extend(reconcile_anonymous_identifiers_with_ctx(
-        inputs.ctx,
-        inputs.comparison,
-        inputs.resources,
-        inputs.data_sources,
-        &state_view,
-        inputs.state_block_claims,
-    )?);
-    let projected_pairs = with_detected_moves(inputs.initial_moved_pairs, &moves)?;
+    moves.extend(
+        reconcile_anonymous_identifiers_with_ctx(
+            inputs.ctx,
+            inputs.comparison,
+            inputs.resources,
+            inputs.data_sources,
+            &state_view,
+            inputs.state_block_claims,
+            carina_core::identifier::InstanceMatching::Same,
+        )?
+        .into_moves(),
+    );
+    let projected_pairs = with_detected_moves(inputs.moved_pairs, &moves)?;
     moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
         inputs.ctx,
         inputs.comparison,

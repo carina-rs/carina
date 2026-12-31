@@ -543,6 +543,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -580,6 +581,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -620,6 +622,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -680,6 +683,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &BTreeSet::new(),
                 &SchemaRegistry::new(),
             )

@@ -146,6 +146,14 @@ names another provider instance. `carina plan`, `carina apply` and
 If `prevent_destroy` was already applied, first change the provider instance
 back, remove `prevent_destroy` and apply. Then follow the two steps above.
 
+This also holds when the same change adds or removes `let`. Carina looks for the
+existing resource in the same way as when only `let` changes, and stops if it
+finds exactly one. To keep the resource, change the provider instance back and
+apply: Carina then moves the resource to its new name. If two resources match
+equally well, or the change also edits an attribute the match depends on, Carina
+finds none and deletes the old resource. Change `let` and the provider instance
+in separate applies to avoid this.
+
 ### Inside a `for` whose list is not known
 
 When the list of a `for` is known only at apply, `carina destroy` cannot expand
@@ -179,9 +187,12 @@ they got before you added the `let`. Run `carina apply` to move them to the new
 name.
 
 `carina plan` and `carina apply` stop under the same conditions when the change
-itself makes the list unknown, for example by replacing the resource the list
-comes from. To keep the resource, undo that change. To allow the deletion,
-remove `prevent_destroy`.
+leaves the list unknown: it replaces the resource the list comes from, or adds
+that resource and the `for` together. To keep the resource, undo that change. To
+allow the deletion, remove `prevent_destroy`.
+
+If the `for` also names another provider instance than the resource, change the
+instance back before you follow any of these steps.
 
 If the value of `prevent_destroy` also comes from the list, for example
 `prevent_destroy = x.protect`, Carina does not know whether the child is

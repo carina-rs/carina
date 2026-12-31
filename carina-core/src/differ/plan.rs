@@ -4,6 +4,7 @@ use crate::resource::{PersistedDirectives, ResolvedDependencies};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::effect::deps::ApplyGraphInputs;
+use crate::identifier::OtherInstanceMatches;
 
 use crate::effect::{
     ChangedCreateOnly, DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload,
@@ -1136,6 +1137,7 @@ pub(crate) fn create_plan_with_provider(
         prev_explicit,
         prior_states.orphans(),
         &HashSet::new(),
+        &OtherInstanceMatches::empty(),
         references,
     )?;
     let plan = build.lower_replacements(
@@ -1171,6 +1173,7 @@ pub fn create_plan_with_cascades(
     prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
+    other_instance_matches: &OtherInstanceMatches,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PendingCascadePlan> {
     let managed_current = prior_states.materialize_current_states(managed.authored(), registry);
@@ -1185,6 +1188,7 @@ pub fn create_plan_with_cascades(
         prev_explicit,
         prior_states.orphans(),
         outcome_unknown_import_replacements,
+        other_instance_matches,
         references,
     )?;
     cascade_dependent_updates(
@@ -1420,6 +1424,7 @@ fn create_plan_parts(
     prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &super::Orphans,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
+    other_instance_matches: &OtherInstanceMatches,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PlanBuild> {
     let rows = classify_plan_rows(managed, current_states, orphans);
@@ -1434,6 +1439,7 @@ fn create_plan_parts(
         &crate::effect::ResolvedMovePairs::from_addressed_moves(
             crate::effect::AddressedMoves::preserve_addresses(&[]),
         ),
+        other_instance_matches,
         registry,
     );
     plan.retain_observation_desired(
@@ -2711,6 +2717,7 @@ mod review_fix_tests {
             &HashMap::new(),
             &super::super::Orphans::new(),
             &HashSet::new(),
+            &OtherInstanceMatches::empty(),
             &references,
         )
         .unwrap();

@@ -215,6 +215,7 @@ mod tests {
             &[declaration],
             std::iter::empty::<&DeferredForExpression>(),
             &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
+            &carina_core::identifier::OtherInstanceMatches::empty(),
             &SchemaRegistry::new(),
         );
         let Current::Present(present) = Current::from_state(

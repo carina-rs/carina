@@ -454,6 +454,13 @@ is on:
   deletion cannot be undone;
 - a `for` with `let` whose list is not known, if the row still has the name it
   got before the `let` was added, under the same three conditions;
+- a declaration that names another provider instance and also gained or lost its
+  `let`, if the row is the one an automatic move would have picked without the
+  instance change. The matching is the one automatic moves use, run once more
+  with the instance ignored; its result is evidence for this judgement only and
+  never becomes a move. When it finds no single row, because two rows match
+  equally well or the same edit changes an attribute the matching reads, the
+  row is not protected and is deleted as before;
 - any declaration above at an address of a group connected by moves, including a
   `for` child that a `moved` block names as `to`.
 
@@ -467,7 +474,7 @@ A `moved` block stands for a row only if something declares an address of its
 group. `destroy` accepts a block whose `to` nothing declares, so a mistyped `to`
 must not turn off the protection of the row at `from`.
 
-The provider instance is not compared in any of them. These rules only add
+The provider instance is not compared in any of these rules. These rules only add
 protection. They never replace the protection recorded in state.
 
 The value of `prevent_destroy` in such a `for` can itself depend on the list
@@ -480,10 +487,10 @@ one resolved from the list, so after changing `prevent_destroy = false` to
 `prevent_destroy = x.protect` the protection starts with the next apply.
 
 `destroy` never expands a `for` over a value that is known only at apply, so the
-last three apply to it even right after an apply. `plan` and `apply` usually
+rules for an unknown list apply to it even right after an apply. `plan` and `apply` usually
 know the list from the refreshed state; the rules apply to them only when the
-same change makes the list unknown, for example by replacing the resource it is
-read from. A child that a known list no longer contains is deleted as before.
+same change leaves the list unknown: it replaces the resource the list is read
+from, or adds that resource and the `for` together. A child that a known list no longer contains is deleted as before.
 
 A changed `let` name without a `moved` block is outside these rules: the row
 under the old name is not protected by the declaration under the new one,

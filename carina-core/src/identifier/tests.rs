@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod move_authority;
+mod other_instance;
 
 type LoopValue = crate::resource::Value<LoopSlot>;
 type LoopConcreteValue = crate::resource::ConcreteValue<LoopSlot>;
@@ -248,6 +249,7 @@ fn detect_legacy_loop_moves_for_test(
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_state_by_type,
@@ -415,12 +417,14 @@ fn try_reconcile_anonymous_identifiers(
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_screened_state_by_type,
         find_state_by_binding,
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
 }
 
 fn resolved_move_identity_pairs(moves: &[ResolvedMove]) -> Vec<(String, String)> {
@@ -4637,12 +4641,14 @@ fn reconcile_complete_declared_identity_rejects_multiple_legacy_state_matches() 
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_state_by_type,
         &|_binding| Vec::new(),
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect_err("multiple complete declared-identity matches must be rejected");
 
     let AnonymousIdentifierReconciliationError::AmbiguousDeclaredIdentity(ambiguous) = &error
@@ -5383,6 +5389,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &simhash_comparison_provider,
         &|provider, resource_type| {
@@ -5396,6 +5403,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
         &|_| Vec::new(),
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect("SimHash comparison fixture must resolve");
     assert!(
         simhash_renames.is_empty(),
@@ -5446,6 +5454,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &create_only_comparison_provider,
         &|provider, resource_type| {
@@ -5465,6 +5474,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
         },
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
     assert!(create_only_renames.is_empty());
     assert_eq!(
@@ -5517,6 +5527,7 @@ fn test_reconcile_skips_desired_name_claimed_by_moved_to() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {
@@ -5536,6 +5547,7 @@ fn test_reconcile_skips_desired_name_claimed_by_moved_to() {
         },
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert_eq!(
@@ -8306,6 +8318,7 @@ fn test_reconcile_skips_state_entry_claimed_by_removed_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {
@@ -8325,6 +8338,7 @@ fn test_reconcile_skips_state_entry_claimed_by_removed_from() {
         },
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert_eq!(
@@ -8387,6 +8401,7 @@ fn test_reconcile_existing_removed_from_identity_does_not_repoint_to_orphan() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {
@@ -8397,6 +8412,7 @@ fn test_reconcile_existing_removed_from_identity_does_not_repoint_to_orphan() {
         &|_| Vec::new(),
         &claims,
     )
+    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert!(renames.is_empty());

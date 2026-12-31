@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::differ::{Orphan, binding_matches_deferred_template};
 use crate::effect::{DeferredReplaceDelete, EffectGeneration, ResolvedMovePairs};
 use crate::hint::ProjectCommand;
+use crate::identifier::OtherInstanceMatches;
 use crate::parser::{DeferredForExpression, DeferredForTarget};
 use crate::provider::AppliedIdentifier;
 use crate::resource::{
@@ -150,6 +151,9 @@ pub enum DeclaredProtectionReason {
     OtherInstance {
         declared: ResolvedResourceId,
     },
+    OtherNameAndInstance {
+        declared: ResolvedResourceId,
+    },
     MoveConnected {
         declared: ResolvedResourceId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +201,8 @@ impl DeclaredProtection {
             DeclaredProtectionReason::MoveConnected { declaration, .. } => declaration
                 .as_ref()
                 .is_some_and(|declaration| declaration.unknown_setting),
-            DeclaredProtectionReason::OtherInstance { .. } => false,
+            DeclaredProtectionReason::OtherInstance { .. }
+            | DeclaredProtectionReason::OtherNameAndInstance { .. } => false,
         }
     }
 
@@ -224,29 +229,38 @@ impl DeclaredProtection {
             instance(self.row.provider_instance.as_deref()),
         );
         let apply_instance_note = |declaration: &ForDeclaration| {
-            if declaration.provider_instance != self.row.provider_instance {
+            (declaration.provider_instance != self.row.provider_instance).then(|| {
                 format!(
-                    " (if the `for` itself changed its provider instance, change it back to `{}` before that apply)",
+                    "if the `for` itself changed its provider instance, change it back to `{}`",
                     instance(self.row.provider_instance.as_deref()),
                 )
-            } else {
-                String::new()
-            }
+            })
+        };
+        let apply_remedy = |declaration: &ForDeclaration| match apply_instance_note(declaration) {
+            Some(note) => format!("{note}; then run `{apply}`"),
+            None => format!("run `{apply}` first"),
         };
         let unknown_explanation = "the list and the value of prevent_destroy in its body are not known until apply, so carina cannot tell whether this resource may be deleted";
-        let unknown_remedy = |declaration: &ForDeclaration| {
-            let note = apply_instance_note(declaration);
-            match context {
-                ProtectionContext::Destroy => format!(
-                    "run `{apply}` first{note}; write `prevent_destroy = false` directly in the for body; or use --force"
-                ),
-                ProtectionContext::Plan => format!(
-                    "undo the change that makes the list unknown and apply first{note}, or write `prevent_destroy = false` directly in the for body"
-                ),
+        let unknown_remedy = |declaration: &ForDeclaration| match context {
+            ProtectionContext::Destroy => format!(
+                "{}; write `prevent_destroy = false` directly in the for body; or use --force",
+                apply_remedy(declaration),
+            ),
+            ProtectionContext::Plan => {
+                let keep = match apply_instance_note(declaration) {
+                    Some(note) => format!(
+                        "undo the change that makes the list unknown and, {note}; then apply"
+                    ),
+                    None => {
+                        "undo the change that makes the list unknown and apply first".to_owned()
+                    }
+                };
+                format!("{keep}, or write `prevent_destroy = false` directly in the for body")
             }
         };
         let (declaration, explanation, apply_first, suggest_let) = match &self.reason {
-            DeclaredProtectionReason::OtherInstance { declared } => {
+            DeclaredProtectionReason::OtherInstance { declared }
+            | DeclaredProtectionReason::OtherNameAndInstance { declared } => {
                 let old = instance(self.row.provider_instance.as_deref());
                 let new = instance(declared.provider_instance.as_deref());
                 let remedy = if self.recorded_protection {
@@ -258,6 +272,15 @@ impl DeclaredProtection {
                         "{opt_out} and apply (this deletes the existing resource and creates a new one), then {restore}"
                     )
                 };
+                if matches!(
+                    &self.reason,
+                    DeclaredProtectionReason::OtherNameAndInstance { .. }
+                ) {
+                    return format!(
+                        "Cannot delete {row}: {} and matches this existing resource, but both its name and its provider instance (`{new}`, was `{old}`) changed, so continuing would delete the existing resource. To keep it: change the provider instance back to `{old}` and apply; carina then moves it to the new name. To move it on purpose: {remedy}.",
+                        declared_policy(declared),
+                    );
+                }
                 return format!(
                     "Cannot delete {row}: {}, but its provider instance (`{new}`) differs from the one the existing resource was created with (`{old}`), so continuing would delete the existing resource. To move it on purpose: {remedy}.",
                     declared_policy(declared),
@@ -354,20 +377,28 @@ impl DeclaredProtection {
             unknown_remedy(declaration)
         } else {
             match context {
-                ProtectionContext::Plan => format!(
-                    "to keep the resource, undo the change that makes the list unknown; to allow the deletion, {opt_out} in the for body"
-                ),
+                ProtectionContext::Plan => {
+                    let note = apply_instance_note(declaration)
+                        .map(|note| format!(" and, {note}"))
+                        .unwrap_or_default();
+                    format!(
+                        "to keep the resource, undo the change that makes the list unknown{note}; to allow the deletion, {opt_out} in the for body"
+                    )
+                }
                 ProtectionContext::Destroy if apply_first => {
-                    let note = apply_instance_note(declaration);
+                    let apply = apply_remedy(declaration);
                     let outcome = "a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply";
                     if suggest_let {
+                        let or = if declaration.provider_instance != self.row.provider_instance {
+                            "or "
+                        } else {
+                            ""
+                        };
                         format!(
-                            "run `{apply}` first: {outcome}; put `let` on the `for` and apply{note}, with the same effect; or {opt_out} in the for body"
+                            "{apply}: {outcome}; {or}put `let` on the `for` and apply, with the same effect; or {opt_out} in the for body"
                         )
                     } else {
-                        format!(
-                            "run `{apply}` first{note}: {outcome}; or {opt_out} in the for body"
-                        )
+                        format!("{apply}: {outcome}; or {opt_out} in the for body")
                     }
                 }
                 ProtectionContext::Destroy => format!("{opt_out} in the for body"),
@@ -479,6 +510,7 @@ impl DeletableRow {
 pub struct DeclaredProtections {
     claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
     declarations: Vec<Declaration>,
+    other_instance_matches: OtherInstanceMatches,
     represented_moves: BTreeSet<ResolvedResourceId>,
     // Keep alternatives: a recorded false only opts out of unknown settings.
     connected: BTreeMap<ResolvedResourceId, Vec<Declaration>>,
@@ -500,6 +532,7 @@ impl DeclaredProtections {
             >,
         >,
         moves: &ResolvedMovePairs,
+        other_instance_matches: &OtherInstanceMatches,
         schemas: &SchemaRegistry,
     ) -> Self {
         let mut claims: IndexMap<StateRowAddress, Vec<StateRowClaim>> = IndexMap::new();
@@ -646,6 +679,7 @@ impl DeclaredProtections {
         Self {
             claims,
             declarations,
+            other_instance_matches: other_instance_matches.clone(),
             represented_moves,
             connected,
             loops,
@@ -723,6 +757,20 @@ impl DeclaredProtections {
             return Some(protect(
                 declaration.source.unwrap(),
                 DeclaredProtectionReason::OtherInstance {
+                    declared: declaration.id.clone(),
+                },
+            ));
+        }
+        if !exact
+            && let Some(matched) = self.other_instance_matches.get(row)
+            && let Some(declaration) = self
+                .declarations
+                .iter()
+                .find(|declaration| &declaration.id == matched && declaration.source.is_some())
+        {
+            return Some(protect(
+                declaration.source.unwrap(),
+                DeclaredProtectionReason::OtherNameAndInstance {
                     declared: declaration.id.clone(),
                 },
             ));
@@ -825,6 +873,7 @@ impl DeclaredProtections {
                 && !matches!(
                     &protection.reason,
                     DeclaredProtectionReason::OtherInstance { .. }
+                        | DeclaredProtectionReason::OtherNameAndInstance { .. }
                 )
             {
                 return Err(RowDeletionProtection::Existing(source));

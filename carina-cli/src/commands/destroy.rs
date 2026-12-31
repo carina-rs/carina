@@ -531,8 +531,24 @@ validated_config.provider_plan())
     )?;
     let validated_config = validated_config.resolve_graph(state_file.as_ref())?;
     let (ctx, destroy_graph) = validated_config.context_and_resources();
+    let identity_providers = crate::wiring::read_only_identity_provider_configs(
+        provider_inputs.configs(), &destroy_graph.configuration().providers,
+    );
+    let other_instance_matches = crate::wiring::detect_other_instance_matches(
+        crate::wiring::AnonymousMoveDetectionInputs {
+            ctx,
+            comparison: &provider,
+            resources: &destroy_graph.configuration().resources,
+            data_sources: &destroy_graph.configuration().data_sources,
+            providers: &identity_providers,
+            state_file: state_file.as_ref(),
+            moved_pairs: &moved_pairs,
+            state_block_claims,
+        },
+    )?;
     let row_configuration = StateRowConfiguration::resolve(
-        destroy_graph, &moved_pairs, &detected_resources.destroy_row_addresses(), ctx.schemas(),
+        destroy_graph, &moved_pairs, &other_instance_matches,
+        &detected_resources.destroy_row_addresses(), ctx.schemas(),
     )?;
     let (destroy_rows, removed_rows) = detected_resources.into_destroy_rows(&row_configuration);
 
@@ -1799,6 +1815,7 @@ fn build_destroy_delete_effects(
         &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
             carina_core::effect::AddressedMoves::preserve_addresses(&[]),
         ),
+        &carina_core::identifier::OtherInstanceMatches::empty(),
         &rows.iter().map(StateRowAddress::from_row).collect(),
         &schemas,
     )

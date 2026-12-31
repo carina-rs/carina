@@ -488,7 +488,7 @@ fn nested_unknown_loops_protect_anonymous_rows_before_and_after_adding_let() {
         "let o = outer {}",
         "outer {}",
         "let m = for (_, x) in ['a'] { outer {} }",
-        "let m = for k, x in { 'a.b' = 'a' } { outer {} }",
+        "let m = for k, x in ({ 'a.b' = 'a' }) { outer {} }",
     ] {
         for bound in [false, true] {
             for args in [DESTROY, CACHED_DESTROY, PLAN, APPLY] {
@@ -822,7 +822,7 @@ fn binding_the_other_unprotected_unknown_loop_removes_only_its_child_from_destro
 }
 
 #[test]
-fn protected_deferred_move_destinations_stop_destroy_but_still_plan_and_apply_moves() {
+fn protected_deferred_move_destinations_stop_destroy_and_allow_noncolliding_moves() {
     for chain in [false, true] {
         for setting in ["true", TRUE_ELEMENT_SETTING, FALSE_ELEMENT_SETTING] {
             let fixture = Fixture::new(
@@ -861,11 +861,13 @@ fn protected_deferred_move_destinations_stop_destroy_but_still_plan_and_apply_mo
                 }
             }
             let (code, plan) = fixture.run(PLAN);
+            if chain {
+                assert_eq!(code, Some(1), "{plan}");
+                assert!(plan.contains("collides with a desired resource"), "{plan}");
+                continue;
+            }
             assert_eq!(code, Some(0), "{plan}");
-            assert!(
-                plan.contains(if chain { "2 to move" } else { "1 to move" }),
-                "{plan}"
-            );
+            assert!(plan.contains("1 to move"), "{plan}");
             assert!(plan.contains("0 to destroy"), "{plan}");
             // g is new: the move destination must remain deferred at plan.
             assert!(plan.contains("(N records after g applies)"), "{plan}");
@@ -878,7 +880,7 @@ fn protected_deferred_move_destinations_stop_destroy_but_still_plan_and_apply_mo
                 fixture.label,
                 fixture.deletes()
             );
-            fixture.assert_managed_rows(if chain { 3 } else { 2 });
+            fixture.assert_managed_rows(2);
             let state = fixture.state();
             let child = state
                 .resources()
@@ -1193,8 +1195,13 @@ fn assert_unknown_list_plan_refused(args: &[&str]) {
             assert!(module.is_none());
             fixture.write("main.crn", main.replace("name = 'g'", "name = 'g2'"));
             let text = fixture.assert_stopped_for_type(args, "test.resource");
+            let note = if other_instance {
+                " and, if the `for` itself changed its provider instance, change it back to `default`"
+            } else {
+                ""
+            };
             assert!(
-                text.contains("to keep the resource, undo the change that makes the list unknown; to allow the deletion, remove prevent_destroy in the for body"),
+                text.contains(&format!("to keep the resource, undo the change that makes the list unknown{note}; to allow the deletion, remove prevent_destroy in the for body")),
                 "{text}"
             );
         }
@@ -1273,7 +1280,7 @@ fn unknown_for_can_restore_its_provider_instance_and_apply_without_removing_prot
             let text = fixture.assert_stopped_for_type(destroy, "test.resource");
             if !before_bound {
                 assert!(
-                    text.contains("if the `for` itself changed its provider instance, change it back to `default` before that apply"),
+                    text.contains("To continue: if the `for` itself changed its provider instance, change it back to `default`; then run `carina apply`: "),
                     "{text}",
                 );
             }
@@ -1300,6 +1307,72 @@ fn unknown_for_can_restore_its_provider_instance_and_apply_without_removing_prot
             }
         }
     }
+}
+
+#[test]
+fn unknown_for_without_let_restores_east_before_apply_records_protection() {
+    let case = UNKNOWN_CASES[1];
+    let fixture = Fixture::new(
+        "restore east on a let-less unknown for before applying protection".to_owned(),
+        SOURCE,
+        None,
+        1,
+    );
+    case.configure(&fixture, true, None);
+    fixture.assert_success(APPLY);
+    fixture.assert_managed_rows(2);
+    assert_child_setting(&fixture, false, PreventDestroy::Unspecified);
+    let before = fixture.state();
+    let child = before
+        .resources()
+        .iter()
+        .find(|row| row.resource_type() == "test.resource")
+        .expect(&fixture.label);
+    assert_eq!(child.provider_instance(), Some("east"), "{}", fixture.label);
+    let objects = fixture.mock_objects();
+
+    case.configure(&fixture, false, Some(true));
+    let text = fixture.assert_stopped_for_type(DESTROY, "test.resource");
+    assert!(
+        text.contains("To continue: if the `for` itself changed its provider instance, change it back to `east`; then run `carina apply`: "),
+        "{text}",
+    );
+    assert!(
+        text.contains("; or put `let` on the `for` and apply, with the same effect; or remove prevent_destroy in the for body"),
+        "{text}",
+    );
+
+    case.configure(&fixture, true, Some(true));
+    fixture.clear_operations();
+    fixture.assert_success(APPLY);
+    assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+    assert_eq!(fixture.mock_objects(), objects, "{}", fixture.label);
+    fixture.assert_managed_rows(2);
+    assert_child_setting(&fixture, false, PreventDestroy::Explicit(true));
+    let after = fixture.state();
+    let protected_child = after
+        .resources()
+        .iter()
+        .find(|row| row.id() == child.id())
+        .expect(&fixture.label);
+    assert_eq!(
+        protected_child.provider_instance(),
+        Some("east"),
+        "{}",
+        fixture.label,
+    );
+    assert_eq!(
+        protected_child.identifier(),
+        child.identifier(),
+        "{}",
+        fixture.label
+    );
+    let text = fixture.assert_stopped_for_address(DESTROY, child.id().to_string());
+    assert!(
+        text.contains("At least one resource has `prevent_destroy = true`."),
+        "{text}",
+    );
+    assert!(!text.contains("Cannot delete"), "{text}");
 }
 
 #[test]
@@ -1592,7 +1665,7 @@ fn an_unchanged_east_loop_allows_plain_apply_to_delete_only_an_unrelated_default
         );
         assert!(text.contains("a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply"), "{text}");
         assert!(
-            text.contains("if the `for` itself changed its provider instance, change it back to `default` before that apply"),
+            text.contains("To continue: if the `for` itself changed its provider instance, change it back to `default`; then run `carina apply`: "),
             "{text}",
         );
         // No instance changed: removing old from the configuration only needs apply.
@@ -1646,6 +1719,232 @@ fn shrinking_a_known_list_still_deletes_the_removed_unprotected_element() {
     );
     fixture.assert_managed_rows(1);
     fixture.assert_stopped(DESTROY);
+}
+
+fn rename_case(bound: bool, loop_kind: Option<bool>) -> Case {
+    Case {
+        label: "name and provider instance change together",
+        declaration: match loop_kind {
+            None => Declaration::Resource { bound },
+            Some(false) => Declaration::KnownFor { bound },
+            Some(true) => Declaration::UnknownFor { bound },
+        },
+        scope: Scope::Root,
+    }
+}
+
+fn assert_name_and_instance_message(text: &str) {
+    assert!(!text.contains("1 to move"), "{text}");
+    assert!(text.contains("has prevent_destroy and matches this existing resource, but both its name and its provider instance (`east`, was `default`) changed"), "{text}");
+    assert!(text.contains("To keep it: change the provider instance back to `default` and apply; carina then moves it to the new name."), "{text}");
+    assert!(text.contains("To move it on purpose: remove prevent_destroy and apply (this deletes the existing resource and creates a new one), then add prevent_destroy again."), "{text}");
+}
+
+#[test]
+fn adding_or_removing_let_with_an_instance_change_and_protection_stops_every_command() {
+    for add_let in [false, true] {
+        let fixture = rename_case(!add_let, None).seed(&format!("add let={add_let}"));
+        rename_case(add_let, None).configure(&fixture, true, Some(true));
+        for args in [PLAN, APPLY, SAVED_PLAN]
+            .into_iter()
+            .chain(DESTROY_COMMANDS.iter().copied())
+        {
+            assert_name_and_instance_message(
+                &fixture.assert_stopped_for_type(args, "test.resource"),
+            );
+        }
+    }
+}
+
+#[test]
+fn known_for_lists_are_matched_after_expansion_for_name_and_instance_protection() {
+    for loop_kind in [Some(false), Some(true)] {
+        let fixture = rename_case(false, loop_kind).seed(&format!("known list {loop_kind:?}"));
+        rename_case(true, loop_kind).configure(&fixture, true, Some(true));
+        for args in [PLAN, APPLY] {
+            assert_name_and_instance_message(
+                &fixture.assert_stopped_for_type(args, "test.resource"),
+            );
+        }
+    }
+}
+
+#[test]
+fn name_and_instance_changes_without_protection_still_delete_the_orphan() {
+    for add_let in [false, true] {
+        for loop_kind in [None, Some(false), Some(true)] {
+            for setting in [None, Some(false)] {
+                let fixture = rename_case(!add_let, loop_kind)
+                    .seed(&format!("add let={add_let}, setting={setting:?}"));
+                rename_case(add_let, loop_kind).configure(&fixture, true, setting);
+                let (code, text) = fixture.run(PLAN);
+                assert_eq!(code, Some(0), "{}: {text}", fixture.label);
+                assert!(
+                    text.contains("1 to add") && text.contains("1 to destroy"),
+                    "{text}"
+                );
+                assert!(!text.contains("1 to move"), "{text}");
+                fixture.assert_success(APPLY);
+                assert_eq!(fixture.deletes().len(), 1, "{}", fixture.label);
+                fixture
+                    .assert_managed_rows(rename_case(add_let, loop_kind).declaration.row_count());
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_only_let_with_protection_remains_an_automatic_move() {
+    for add_let in [false, true] {
+        for loop_kind in [None, Some(false), Some(true)] {
+            let fixture =
+                rename_case(!add_let, loop_kind).seed(&format!("same instance, add let={add_let}"));
+            let objects = fixture.mock_objects();
+            rename_case(add_let, loop_kind).configure(&fixture, false, Some(true));
+            let (code, text) = fixture.run(PLAN);
+            assert_eq!(code, Some(0), "{}: {text}", fixture.label);
+            assert!(
+                text.contains("1 to move") && text.contains("0 to destroy"),
+                "{text}"
+            );
+            fixture.assert_success(APPLY);
+            assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+            assert_eq!(fixture.mock_objects(), objects, "{}", fixture.label);
+        }
+    }
+}
+
+#[test]
+fn a_protected_other_instance_declaration_does_not_keep_an_unrelated_orphan() {
+    let fixture = Fixture::new(
+        "unrelated content on another instance".to_owned(),
+        "mock.test.resource { name = 'other' }\n",
+        None,
+        1,
+    );
+    rename_case(true, None).configure(&fixture, true, Some(true));
+    let (code, text) = fixture.run(PLAN);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("1 to destroy"), "{text}");
+    fixture.assert_success(APPLY);
+    assert_eq!(fixture.deletes().len(), 1, "{}", fixture.label);
+    fixture.assert_managed_rows(1);
+}
+
+#[test]
+fn restoring_the_instance_allows_the_protected_rename_without_deletes() {
+    for add_let in [false, true] {
+        let fixture =
+            rename_case(!add_let, None).seed(&format!("restore instance, add let={add_let}"));
+        let objects = fixture.mock_objects();
+        let after = rename_case(add_let, None);
+        after.configure(&fixture, true, Some(true));
+        fixture.assert_stopped(APPLY);
+        after.configure(&fixture, false, Some(true));
+        let (code, text) = fixture.run(PLAN);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.contains("1 to move") && text.contains("0 to destroy"),
+            "{text}"
+        );
+        fixture.assert_success(APPLY);
+        assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+        assert_eq!(fixture.mock_objects(), objects, "{}", fixture.label);
+        let state = fixture.state();
+        assert_eq!(
+            state.resources()[0].binding.is_some(),
+            add_let,
+            "{}",
+            fixture.label
+        );
+        assert!(
+            state.resources()[0]
+                .directives()
+                .explicitly_prevents_destroy()
+        );
+    }
+}
+
+#[test]
+fn removing_protection_allows_the_destructive_instance_change_then_protection_can_return() {
+    for add_let in [false, true] {
+        let fixture = rename_case(!add_let, None).seed(&format!("opt out, add let={add_let}"));
+        let after = rename_case(add_let, None);
+        after.configure(&fixture, true, Some(true));
+        fixture.assert_stopped(APPLY);
+        after.configure(&fixture, true, None);
+        fixture.assert_success(APPLY);
+        assert_eq!(fixture.deletes().len(), 1, "{}", fixture.label);
+        fixture.assert_managed_rows(1);
+        assert_eq!(
+            fixture.state().resources()[0].provider_instance(),
+            Some("east")
+        );
+        fixture.clear_operations();
+        after.configure(&fixture, true, Some(true));
+        fixture.assert_success(APPLY);
+        assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+        assert!(
+            fixture.state().resources()[0]
+                .directives()
+                .explicitly_prevents_destroy()
+        );
+    }
+}
+
+#[test]
+fn recorded_protection_requires_the_original_instance_before_opting_out_of_a_rename() {
+    for add_let in [false, true] {
+        let before = rename_case(!add_let, None);
+        let fixture = before.seed(&format!("recorded protection, add let={add_let}"));
+        before.configure(&fixture, false, Some(true));
+        fixture.assert_success(APPLY);
+        let after = rename_case(add_let, None);
+        after.configure(&fixture, true, Some(true));
+        let text = fixture.assert_stopped_for_type(APPLY, "test.resource");
+        assert!(text.contains("To move it on purpose: change the provider instance back to `default`, remove prevent_destroy and apply; then change the provider instance and apply; then add prevent_destroy again."), "{text}");
+        after.configure(&fixture, true, None);
+        fixture.assert_stopped(APPLY);
+
+        after.configure(&fixture, false, None);
+        fixture.assert_success(APPLY);
+        assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+        after.configure(&fixture, true, None);
+        fixture.assert_success(APPLY);
+        assert_eq!(fixture.deletes().len(), 1, "{}", fixture.label);
+        fixture.clear_operations();
+        after.configure(&fixture, true, Some(true));
+        fixture.assert_success(APPLY);
+        assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+        fixture.assert_managed_rows(1);
+    }
+}
+
+#[test]
+fn two_equal_other_instance_candidates_still_allow_deletion_as_before() {
+    for add_let in [false, true] {
+        let before = if add_let {
+            "let sub = use { source = './sub' }\nlet left = sub { p = 'left' }\nlet right = sub { p = 'right' }\n"
+        } else {
+            "let old = mock.test.resource { name = 'a' tags = { side = 'left' } }\nlet other = mock.test.resource { name = 'a' tags = { side = 'right' } }\n"
+        };
+        let module = add_let.then_some(
+            "arguments { p: String }\nmock.test.resource { name = 'a' tags = { side = p } }\n",
+        );
+        let fixture = Fixture::new(
+            format!("two equal candidates, add let={add_let}"),
+            before,
+            module,
+            2,
+        );
+        rename_case(add_let, None).configure(&fixture, true, Some(true));
+        let (code, text) = fixture.run(PLAN);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("2 to destroy"), "{text}");
+        fixture.assert_success(APPLY);
+        assert_eq!(fixture.deletes().len(), 2, "{}", fixture.label);
+        fixture.assert_managed_rows(1);
+    }
 }
 
 // The mock has no Bool in generated_rules. A Bool-valued lookup depends on

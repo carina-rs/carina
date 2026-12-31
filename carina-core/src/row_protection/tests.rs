@@ -138,7 +138,13 @@ fn protections(
     moves: &ResolvedMovePairs,
     schemas: &SchemaRegistry,
 ) -> DeclaredProtections {
-    DeclaredProtections::new(resources, templates, moves, schemas)
+    DeclaredProtections::new(
+        resources,
+        templates,
+        moves,
+        &crate::identifier::OtherInstanceMatches::empty(),
+        schemas,
+    )
 }
 
 fn judge_configuration(
@@ -189,6 +195,218 @@ fn other_instance_adds_protection_without_claiming_the_row() {
         permit(&judgement, &row, None, PersistedDirectives::default()),
         Err(RowDeletionProtection::Declared(_))
     ));
+}
+
+fn renamed_instance_judgement(
+    setting: Option<bool>,
+    schema_default: bool,
+    exact: Option<bool>,
+) -> (DeclaredProtections, SchemaRegistry, ResolvedResourceId) {
+    use crate::identifier::{
+        self, IdentityEvaluationContext, InstanceMatching, OtherInstanceMatches, StateBlockClaims,
+    };
+    use std::collections::HashMap;
+    let mut schema = crate::schema::ResourceSchema::new("test.resource").attribute(
+        crate::schema::AttributeSchema::optional("name", crate::schema::AttributeType::string())
+            .create_only()
+            .build(),
+    );
+    if schema_default {
+        schema = schema.default_prevent_destroy();
+    }
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert("mock", schema.validate().unwrap());
+    let row = id("old", None);
+    let mut declaration = resource("test_resource_1111111111111111", Some("east"), setting);
+    declaration.set_attr(
+        "name",
+        Value::Concrete(crate::resource::ConcreteValue::String("a".into())),
+    );
+    let mut resources = vec![declaration];
+    if let Some(setting) = exact {
+        resources.push(resource("old", None, Some(setting)));
+    }
+    let moves = moves(&[]);
+    let state_row = crate::state_document::StateRowId::for_test(row.clone());
+    let attributes: BTreeMap<String, Value> = BTreeMap::from([(
+        "name".to_owned(),
+        Value::Concrete(crate::resource::ConcreteValue::String("a".into())),
+    )]);
+    let entry = identifier::AnonymousIdStateInfo::try_from_state_row(
+        &state_row,
+        &moves,
+        schemas
+            .get("mock", "test.resource", SchemaKind::Resource)
+            .unwrap()
+            .schema(),
+        &attributes,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let claims = StateBlockClaims::empty();
+    let (_, comparison) =
+        crate::provider::comparison_fixture_for_test(&schemas, resources.iter().map(|r| &r.id));
+    let evidence = OtherInstanceMatches::detect(&resources[..1], |resource| {
+        identifier::reconcile_anonymous_identifiers(
+            std::slice::from_ref(resource),
+            &[],
+            IdentityEvaluationContext {
+                schemas: &schemas,
+                provider_context: &crate::parser::ProviderContext::new(
+                    crate::EnvironmentSnapshot::empty(),
+                ),
+                instance_matching: InstanceMatching::Any,
+            },
+            &comparison,
+            &|provider, resource_type| {
+                claims.screen_entries(
+                    provider,
+                    resource_type,
+                    [entry.clone()],
+                    identifier::AnonymousIdStateInfo::name,
+                )
+            },
+            &|_| Vec::new(),
+            &claims,
+        )
+    })
+    .unwrap();
+    assert!(evidence.get(&row).is_some());
+    (
+        DeclaredProtections::new(
+            &resources,
+            std::iter::empty::<&DeferredForExpression>(),
+            &moves,
+            &evidence,
+            &schemas,
+        ),
+        schemas,
+        row,
+    )
+}
+
+#[test]
+fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations() {
+    for schema_default in [false, true] {
+        for setting in [None, Some(false), Some(true)] {
+            let (judgement, schemas, row) =
+                renamed_instance_judgement(setting, schema_default, None);
+            assert!(
+                judgement
+                    .claims(&StateRowAddress::from_resolved(row.clone()))
+                    .is_empty()
+            );
+            let result = judgement.deletion_permit(
+                &orphan(
+                    &row,
+                    Some(&binding("old")),
+                    &PersistedDirectives::default().with_prevent_destroy(false),
+                ),
+                &schemas,
+            );
+            assert_eq!(result.is_err(), setting.unwrap_or(schema_default));
+            if !setting.unwrap_or(schema_default) {
+                assert_eq!(
+                    judgement
+                        .deletion_permit(
+                            &orphan(
+                                &row,
+                                None,
+                                &PersistedDirectives::default().with_prevent_destroy(true)
+                            ),
+                            &schemas
+                        )
+                        .unwrap_err(),
+                    RowDeletionProtection::Existing(PreventDestroySource::ExplicitDirective),
+                );
+            }
+            if let Err(RowDeletionProtection::Declared(protection)) = result {
+                assert!(matches!(
+                    protection.reason,
+                    DeclaredProtectionReason::OtherNameAndInstance { .. }
+                ));
+                assert_eq!(
+                    protection.source,
+                    if setting == Some(true) {
+                        PreventDestroySource::ExplicitDirective
+                    } else {
+                        PreventDestroySource::SchemaDefault
+                    }
+                );
+            }
+        }
+    }
+    let (judgement, schemas, row) = renamed_instance_judgement(Some(true), false, Some(false));
+    assert!(judgement.for_row(&row, None).is_none());
+    assert!(
+        judgement
+            .deletion_permit(
+                &orphan(
+                    &row,
+                    None,
+                    &PersistedDirectives::default().with_prevent_destroy(true)
+                ),
+                &schemas
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn renamed_other_instance_messages_have_true_ways_out_for_recorded_and_default_protection() {
+    for schema_default in [false, true] {
+        let (judgement, schemas, row) = renamed_instance_judgement(
+            if schema_default { None } else { Some(true) },
+            schema_default,
+            None,
+        );
+        for recorded in [false, true] {
+            let directives = if schema_default && recorded {
+                PersistedDirectives::default()
+            } else {
+                PersistedDirectives::default().with_prevent_destroy(recorded)
+            };
+            let Err(RowDeletionProtection::Declared(protection)) =
+                judgement.deletion_permit(&orphan(&row, None, &directives), &schemas)
+            else {
+                panic!("expected the other-instance declaration diagnostic");
+            };
+            for context in [ProtectionContext::Plan, ProtectionContext::Destroy] {
+                let text = protection.message(context, Path::new("."));
+                assert!(text.contains("matches this existing resource, but both its name and its provider instance (`east`, was `default`) changed"), "{text}");
+                assert!(text.contains("To keep it: change the provider instance back to `default` and apply; carina then moves it to the new name."), "{text}");
+                let opt_out = if schema_default {
+                    "set prevent_destroy = false"
+                } else {
+                    "remove prevent_destroy"
+                };
+                let restore = if schema_default {
+                    "remove `prevent_destroy = false` again"
+                } else {
+                    "add prevent_destroy again"
+                };
+                let remedy = if recorded {
+                    format!(
+                        "change the provider instance back to `default`, {opt_out} and apply; then change the provider instance and apply; then {restore}."
+                    )
+                } else {
+                    format!(
+                        "{opt_out} and apply (this deletes the existing resource and creates a new one), then {restore}."
+                    )
+                };
+                assert!(
+                    text.ends_with(&format!("To move it on purpose: {remedy}")),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("has prevent_destroy"),
+                    !schema_default,
+                    "{text}"
+                );
+                assert!(!text.contains("--force"), "{text}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -547,7 +765,10 @@ fn protecting_deferred_destinations_protect_every_row_of_the_move_group() {
     for setting in ["true", UNKNOWN_SETTING] {
         let deferred = template_with_setting(true, setting);
         let judgement = protections(
-            &[resource("middle", None, Some(false))],
+            &[
+                resource("middle", None, Some(false)),
+                resource("other", None, Some(false)),
+            ],
             &[deferred],
             &moves(&[
                 ("old", "middle"),
@@ -604,7 +825,7 @@ fn protecting_deferred_destinations_protect_every_row_of_the_move_group() {
         }
         assert!(judgement.for_row(&id("unrelated", None), None).is_none());
         assert!(judgement.for_row(&id("other", None), None).is_none());
-        assert_eq!(judgement.claimed_addresses().count(), 1);
+        assert_eq!(judgement.claimed_addresses().count(), 2);
     }
 }
 
@@ -1431,25 +1652,25 @@ fn messages_name_the_row_declaration_and_context_specific_ways_out() {
 }
 
 #[test]
-fn loop_apply_remedies_only_restore_an_instance_if_the_for_itself_changed() {
-    for (bound, name, known_destroy_remedy, known_destroy_applies) in [
+fn loop_remedies_restore_changed_instances_before_advising_apply() {
+    for (bound, name, known_destroy_remedy, changed_destroy_remedy) in [
         (
             Some("cs"),
             "cs[0]",
             "remove prevent_destroy in the for body",
-            0,
+            "remove prevent_destroy in the for body",
         ),
         (
             None,
             "old",
             "run `carina apply` first: a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply; put `let` on the `for` and apply, with the same effect; or remove prevent_destroy in the for body",
-            1,
+            "if the `for` itself changed its provider instance, change it back to `{instance}`; then run `carina apply`: a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply; or put `let` on the `for` and apply, with the same effect; or remove prevent_destroy in the for body",
         ),
         (
             Some("cs"),
             "old",
             "run `carina apply` first: a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply; or remove prevent_destroy in the for body",
-            1,
+            "if the `for` itself changed its provider instance, change it back to `{instance}`; then run `carina apply`: a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply; or remove prevent_destroy in the for body",
         ),
     ] {
         for unknown_setting in [false, true] {
@@ -1472,40 +1693,41 @@ fn loop_apply_remedies_only_restore_an_instance_if_the_for_itself_changed() {
                     _ => panic!("expected loop protection"),
                 };
                 declaration.unknown_setting = unknown_setting;
-                let note = format!(
-                    " (if the `for` itself changed its provider instance, change it back to `{}` before that apply)",
-                    instance(row_instance),
-                );
                 for context in [ProtectionContext::Destroy, ProtectionContext::Plan] {
-                    let (expected_remedy, applies) = match context {
-                        ProtectionContext::Destroy if unknown_setting => (
-                            "run `carina apply` first; write `prevent_destroy = false` directly in the for body; or use --force",
-                            1,
-                        ),
-                        ProtectionContext::Plan if unknown_setting => (
-                            "undo the change that makes the list unknown and apply first, or write `prevent_destroy = false` directly in the for body",
-                            1,
-                        ),
-                        ProtectionContext::Destroy => (known_destroy_remedy, known_destroy_applies),
-                        ProtectionContext::Plan => (
-                            "to keep the resource, undo the change that makes the list unknown; to allow the deletion, remove prevent_destroy in the for body",
-                            0,
-                        ),
+                    let expected_remedy = match (
+                        context,
+                        unknown_setting,
+                        row_instance != loop_instance,
+                    ) {
+                        (ProtectionContext::Destroy, true, false) => {
+                            "run `carina apply` first; write `prevent_destroy = false` directly in the for body; or use --force"
+                        }
+                        (ProtectionContext::Destroy, true, true) => {
+                            "if the `for` itself changed its provider instance, change it back to `{instance}`; then run `carina apply`; write `prevent_destroy = false` directly in the for body; or use --force"
+                        }
+                        (ProtectionContext::Destroy, false, false) => known_destroy_remedy,
+                        (ProtectionContext::Destroy, false, true) => changed_destroy_remedy,
+                        (ProtectionContext::Plan, true, false) => {
+                            "undo the change that makes the list unknown and apply first, or write `prevent_destroy = false` directly in the for body"
+                        }
+                        (ProtectionContext::Plan, true, true) => {
+                            "undo the change that makes the list unknown and, if the `for` itself changed its provider instance, change it back to `{instance}`; then apply, or write `prevent_destroy = false` directly in the for body"
+                        }
+                        (ProtectionContext::Plan, false, false) => {
+                            "to keep the resource, undo the change that makes the list unknown; to allow the deletion, remove prevent_destroy in the for body"
+                        }
+                        (ProtectionContext::Plan, false, true) => {
+                            "to keep the resource, undo the change that makes the list unknown and, if the `for` itself changed its provider instance, change it back to `{instance}`; to allow the deletion, remove prevent_destroy in the for body"
+                        }
                     };
                     let text = protection.message(context, Path::new("."));
                     let (_, remedy) = text.split_once(". To continue: ").unwrap();
                     assert_eq!(
-                        remedy.matches(note.as_str()).count(),
-                        if row_instance != loop_instance {
-                            applies
-                        } else {
-                            0
-                        },
-                        "{text}",
-                    );
-                    assert_eq!(
-                        remedy.replace(&note, ""),
-                        format!("{expected_remedy}."),
+                        remedy,
+                        format!(
+                            "{}.",
+                            expected_remedy.replace("{instance}", instance(row_instance))
+                        ),
                         "{text}",
                     );
                     if matches!(context, ProtectionContext::Plan) {
