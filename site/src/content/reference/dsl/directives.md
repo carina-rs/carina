@@ -150,8 +150,8 @@ This also holds when the same change adds or removes `let`. Carina looks for the
 existing resource in the same way as when only `let` changes, by comparing
 attributes, and stops if it finds one. To keep the resource, change the provider
 instance back and apply: Carina then moves the resource to its new name. If the
-resource is a different one that you removed on purpose, remove
-`prevent_destroy`, apply, and add it again.
+resource is a different one that you removed on purpose, follow the steps above
+to allow the deletion.
 
 Carina cannot always find the existing resource. If two resources match equally
 well, or the change also edits the attributes that identify it, the old resource

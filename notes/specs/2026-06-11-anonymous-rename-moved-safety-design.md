@@ -455,17 +455,44 @@ is on:
 - a `for` with `let` whose list is not known, if the row still has the name it
   got before the `let` was added, under the same three conditions;
 - a declaration that names another provider instance and also gained or lost its
-  `let`, if the row is the one an automatic move would have picked without the
-  instance change. The matching is the one automatic moves use, run once more
-  with the instance ignored; its result is evidence for this judgement only and
-  never becomes a move. A match can be partial, so a row the user removed on
-  purpose can be stopped for when a new declaration shares an attribute with it.
-  When the matching picks no row for the declaration, the row is not protected
-  and is deleted as before: two rows match equally well, the edit changes the
-  attributes the matching reads, the type gives it nothing to compare when `let`
-  is removed, or a state block already names the new address;
+  `let`, if the matching that automatic moves use picks the row when the instance
+  is ignored. It runs once more for each protected declaration by itself, so
+  what the other declarations would take is not considered. Its result is
+  evidence for this judgement only and never becomes a move. A match can be
+  partial, so a row the user removed on purpose can be stopped for when a new
+  declaration shares an attribute with it. When the matching picks no row, the
+  row is not protected; see the example below;
 - any declaration above at an address of a group connected by moves, including a
   `for` child that a `moved` block names as `to`.
+
+The matching for a declaration that changed both its `let` and its instance picks
+no row, and the row is deleted as before, for example when two rows match equally
+well, when the edit changes the attributes the matching reads or makes them
+unknown, when the type gives it nothing to compare after `let` is removed, or
+when a state block already names the new address. One case that was run, with the
+same result before this change:
+
+```crn
+# applied
+let a = mock.test.resource { name = 'a'  replacement_key = 'v' }
+let b = mock.test.resource { name = 'b'  replacement_key = 'v' }
+
+# edit
+mock.test.resource {
+  name            = 'a'
+  replacement_key = 'v'
+  directives { provider = east }
+}
+mock.test.resource {
+  name            = 'b2'
+  replacement_key = 'v'
+  directives { provider = east  prevent_destroy = true }
+}
+```
+
+`plan` shows 2 to add and 2 to destroy, and `destroy` deletes both. `b2` shares
+`replacement_key` with both rows, so neither is picked. With `name = 'b'` kept,
+all commands stop.
 
 A resource without `let` in a nested module is recorded under the outermost
 module instance only (`o.mock_test_resource_<hash>` for a resource in `o.i`).
