@@ -174,13 +174,14 @@ impl DeferredCreateTargets {
     pub fn resolve_graph(
         self,
         index: &crate::resolved_graph::ExpandedBindingIndex,
+        schemas: &SchemaRegistry,
     ) -> Result<ResolvedDeferredCreateTargets, crate::resolved_graph::ExpandedGraphResolutionError>
     {
         self.0
             .into_iter()
             .map(|template| {
                 index
-                    .compile_deferred_for(template)
+                    .compile_deferred_for(template, schemas)
                     .map(|(template, dependencies)| CompiledDeferredCreate {
                         template,
                         dependencies,

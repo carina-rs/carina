@@ -1043,7 +1043,7 @@ mod tests {
         let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into())
             .expect("upstream fixture graph");
         let (template, descriptor) = graph
-            .compile_deferred_for(template)
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
             .expect("compiled fixture loop");
         let effects = vec![
             Effect::DeferredCreate(crate::effect::DeferredCreatePayload::new(
@@ -1118,7 +1118,7 @@ mod tests {
         let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into())
             .expect("upstream fixture graph");
         let (template, dependency_template) = graph
-            .compile_deferred_for(template)
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
             .expect("loop compilation");
         let scheduler_key = template.target().scheduler_key().to_string();
         assert!(scheduler_key.starts_with("_loop_"));

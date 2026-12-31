@@ -140,7 +140,8 @@ pub use ast::{
     ResolveExportBindingPhase, ResolvedDeferredForExpressions, ResolvedDeferredForPhase,
     ResourceAddress, ResourceContext, ResourceMut, ResourceRef, ResourceTypePath,
     RootBindingResolvedFile, RootBindingResolvedInferredFile, RootBindingResolvedParsedFile,
-    SavedDeferredForExpression, ShapeMismatch, SourceFileId, SourceSpan, StateBlock,
+    SavedDeferredForExpression, SchemaUnresolvedDeferredForExpression,
+    SchemaUnresolvedDependencies, ShapeMismatch, SourceFileId, SourceSpan, StateBlock,
     StateBlockAddress, TopLevelResourceRef, TypeExpr, UntilPredicateAst, UpstreamState,
     UseStatement, UserFunction, UserFunctionBody, ValidateExpr, ValidationBlock, WaitBinding,
 };
