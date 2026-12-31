@@ -364,7 +364,7 @@ fn deferred_replace_consumer_ordering_plan_file(project: &Path, state: &StateFil
     let graph = carina_core::resolved_graph::resolve_expanded_graph(configuration.into())
         .expect("deferred producer graph");
     let (template, dependency_template) = graph
-        .compile_deferred_for(template)
+        .compile_deferred_for(template, &carina_core::schema::SchemaRegistry::new())
         .expect("deferred dependencies");
     let validation_id =
         ResourceId::with_provider_identity("mock", "test.resource", "validation_records[0]", None);

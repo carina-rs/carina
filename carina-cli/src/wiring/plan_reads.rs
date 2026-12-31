@@ -1408,7 +1408,9 @@ mod tests {
         configuration.resources = vec![r];
         let graph =
             carina_core::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
-        let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+        let (template, dependencies) = graph
+            .compile_deferred_for(template, &carina_core::schema::SchemaRegistry::new())
+            .unwrap();
         let create = DeferredCreatePayload::new(Box::new(template.clone()), dependencies.clone());
         assert!(
             ReplacedByPlan::from_plan(&plan([Effect::DeferredCreate(create)]))

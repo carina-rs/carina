@@ -208,7 +208,7 @@ pub(crate) mod test_support {
         let graph = resolve_expanded_graph(configuration.into())
             .expect("deferred fixture rows form a valid graph");
         let (template, dependencies) = graph
-            .compile_deferred_for(*template)
+            .compile_deferred_for(*template, &crate::schema::SchemaRegistry::new())
             .expect("deferred fixture dependencies resolve against its declared producer rows");
         DeferredCreatePayload::new(Box::new(template), dependencies)
     }
@@ -223,7 +223,7 @@ pub(crate) mod test_support {
         let graph =
             resolve_expanded_graph(configuration.into()).expect("fixture producers form a graph");
         let (template, dependencies) = graph
-            .compile_deferred_for(*template)
+            .compile_deferred_for(*template, &crate::schema::SchemaRegistry::new())
             .expect("fixture loop dependencies");
         DeferredCreatePayload::new(Box::new(template), dependencies)
     }
@@ -261,7 +261,7 @@ pub(crate) mod test_support {
             resolve_expanded_graph(configuration.into()).expect("fixture producers resolve");
         let (_, index) = graph.into_parts();
         targets
-            .resolve_graph(&index)
+            .resolve_graph(&index, &crate::schema::SchemaRegistry::new())
             .expect("fixture deferred targets resolve")
     }
     pub fn checked_replacement(

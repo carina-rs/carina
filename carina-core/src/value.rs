@@ -2994,11 +2994,11 @@ pub(crate) fn unresolved_effect_contains_redacted_secret(
         // Closed wait scalars cannot contain a secret placeholder.
         UnresolvedSavedEffect::Wait { .. } => false,
         UnresolvedSavedEffect::DeferredCreate(payload) => {
-            deferred_template_contains_redacted_secret(&payload.template)
+            deferred_template_contains_redacted_secret(payload.template())
         }
         UnresolvedSavedEffect::DeferredReplace(payload) => {
-            deferred_template_contains_redacted_secret(&payload.template)
-                || payload.deletes.iter().any(|old| {
+            deferred_template_contains_redacted_secret(payload.template())
+                || payload.deletes().iter().any(|old| {
                     old.previous_attributes
                         .values()
                         .any(contains_redacted_secret)
@@ -14847,7 +14847,13 @@ mod tests {
         let redacted_template = redacted_payload.template;
         assert_eq!(
             serde_json::to_value(redacted_template.as_ref()).unwrap(),
-            serde_json::to_value(template.clone().into_compiled()).unwrap()
+            serde_json::to_value(
+                template
+                    .clone()
+                    .into_compiled(&crate::schema::SchemaRegistry::new())
+                    .unwrap()
+            )
+            .unwrap()
         );
 
         let mut plan = crate::plan::SnapshotPlan::<crate::resource::ModuleSource>::default();
@@ -14868,7 +14874,13 @@ mod tests {
             panic!("expected deferred create")
         };
         let output = &payload.template;
-        crate::assert_differ_eq!(output.as_ref(), &template.clone().into_compiled());
+        crate::assert_differ_eq!(
+            output.as_ref(),
+            &template
+                .clone()
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap()
+        );
         crate::assert_differ_eq!(output.attributes().get("identifier"), Some(&display_only),);
     }
 

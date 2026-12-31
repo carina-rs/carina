@@ -65,6 +65,8 @@ pub enum ResolutionError {
         reason: ManagedAttributeAbsenceReason,
         mode: ManagedAttributeInputMode,
     },
+    #[error("Circular dependency detected: {}", .path.join(" -> "))]
+    ReferenceCycle { path: Vec<String> },
     #[error("{0}")]
     Message(String),
     #[error(transparent)]
@@ -208,6 +210,7 @@ impl ResolutionError {
             | Self::UnavailableSecret(_)
             | Self::MissingUpstreamExport { .. }
             | Self::MissingManagedAttribute { .. }
+            | Self::ReferenceCycle { .. }
             | Self::Message(_)
             | Self::Knowledge(_)
             | Self::AdmissionConstraints(_) => None,
@@ -225,6 +228,35 @@ impl ResolutionError {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    fn is_reference_cycle(&self) -> bool {
+        match self {
+            Self::ReferenceCycle { .. } => true,
+            Self::Context { error, .. } => error.is_reference_cycle(),
+            Self::DeferredForExpansion(error) => match error.as_ref() {
+                crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
+                    error.is_reference_cycle()
+                }
+                crate::parser::DeferredForExpansionError::ForKey(_)
+                | crate::parser::DeferredForExpansionError::UnavailableSecret(_)
+                | crate::parser::DeferredForExpansionError::ShapeMismatch(_)
+                | crate::parser::DeferredForExpansionError::Directives(_)
+                | crate::parser::DeferredForExpansionError::ValueAccess { .. }
+                | crate::parser::DeferredForExpansionError::Resolution { .. }
+                | crate::parser::DeferredForExpansionError::Knowledge { .. } => false,
+            },
+            Self::ProviderFunction(_)
+            | Self::SecretInPublicPosition(_)
+            | Self::CollectionPayload(_)
+            | Self::InsideSecret {}
+            | Self::UnavailableSecret(_)
+            | Self::MissingUpstreamExport { .. }
+            | Self::MissingManagedAttribute { .. }
+            | Self::Message(_)
+            | Self::Knowledge(_)
+            | Self::AdmissionConstraints(_) => false,
         }
     }
 
@@ -250,6 +282,7 @@ impl ResolutionError {
             | Self::InsideSecret {}
             | Self::UnavailableSecret(_)
             | Self::MissingUpstreamExport { .. }
+            | Self::ReferenceCycle { .. }
             | Self::Message(_)
             | Self::Knowledge(_)
             | Self::AdmissionConstraints(_) => false,
@@ -360,6 +393,7 @@ impl crate::resource::InsideSecret for ResolutionError {
             Self::InsideSecret {}
             | Self::MissingUpstreamExport { .. }
             | Self::MissingManagedAttribute { .. }
+            | Self::ReferenceCycle { .. }
             | Self::Message(_)
             | Self::Knowledge(_)
             | Self::DeferredForExpansion(_)
@@ -437,6 +471,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::MissingManagedAttribute { .. }
+                    | Self::ReferenceCycle { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
@@ -456,6 +491,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::MissingManagedAttribute { .. }
+                    | Self::ReferenceCycle { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
@@ -947,6 +983,7 @@ pub fn resolve_deferred_value_for_plan(
                 if error.is_public_boundary_error()
                     || error.is_missing_upstream_export()
                     || error.is_missing_managed_attribute()
+                    || error.is_reference_cycle()
                     || error.provider_function_error().is_some() =>
             {
                 return Err(error);
@@ -957,6 +994,7 @@ pub fn resolve_deferred_value_for_plan(
                 | ResolutionError::SecretInPublicPosition(_)
                 | ResolutionError::CollectionPayload(_)
                 | ResolutionError::MissingUpstreamExport { .. }
+                | ResolutionError::ReferenceCycle { .. }
                 | ResolutionError::MissingManagedAttribute { .. }),
             ) => return Err(error),
             Err(
@@ -1090,11 +1128,13 @@ pub(crate) enum ReferenceError<E> {
     Historical(crate::resource::UnavailableSecretError),
 }
 
+// The evaluator receives the number of access segments already selected, or
+// None for a definitive whole binding that needs no recursive resolution.
 pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
     binding: &B,
     selection: Option<&crate::resource::AccessPath<B>>,
     bindings: &ResolvedBindings<P, B>,
-    mut evaluate: impl FnMut(Value<P, B>, bool) -> Result<ReferenceEvaluation<P, B>, E>,
+    mut evaluate: impl FnMut(Value<P, B>, Option<usize>) -> Result<ReferenceEvaluation<P, B>, E>,
 ) -> Result<PlanReferenceResolution<P, B>, ReferenceError<E>> {
     use crate::resource::knowledge::Phase;
     let pending = || PlanReferenceResolution::Pending(Phase::Apply);
@@ -1116,7 +1156,7 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
             })
             .collect::<Result<_, _>>()
             .map_err(ReferenceError::Historical)?;
-        return evaluate(Value::Concrete(ConcreteValue::Map(values)), false)
+        return evaluate(Value::Concrete(ConcreteValue::Map(values)), None)
             .map(|read| match read {
                 ReferenceEvaluation::Known(value) => PlanReferenceResolution::Present(value),
                 ReferenceEvaluation::Pending(phase) => PlanReferenceResolution::Pending(phase),
@@ -1160,7 +1200,9 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
             Err(crate::resource::SnapshotSelectionError::DeferredMiss(_)) => return Ok(pending()),
         }
     };
-    let mut selected = match evaluate(selected, true).map_err(ReferenceError::Evaluation)? {
+    let mut selected = match evaluate(selected, Some(selected_segments))
+        .map_err(ReferenceError::Evaluation)?
+    {
         ReferenceEvaluation::Known(value) => value,
         ReferenceEvaluation::Pending(phase) => return Ok(PlanReferenceResolution::Pending(phase)),
     };
@@ -1218,11 +1260,93 @@ fn binding_access_miss_policy<P: PlaceholderKind, B: BindingAddress>(
     }
 }
 
-// All recursive resolution uses this context, so nested function evaluations
-// cannot silently start a fresh definition memo for each call occurrence.
+#[derive(Clone, PartialEq, Eq)]
+struct BindingReadKey {
+    binding: String,
+    selection: Option<(String, Vec<crate::resource::PathSegment>)>,
+}
+
+impl BindingReadKey {
+    fn new<B: BindingAddress>(
+        binding: &str,
+        selection: Option<&crate::resource::AccessPath<B>>,
+        selected_segments: usize,
+    ) -> Self {
+        Self {
+            binding: binding.to_owned(),
+            selection: selection.map(|path| {
+                (
+                    path.attribute().to_owned(),
+                    path.segments()[..selected_segments].to_vec(),
+                )
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for BindingReadKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.binding)?;
+        if let Some((attribute, segments)) = &self.selection {
+            write!(f, ".{attribute}")?;
+            for segment in segments {
+                match segment {
+                    crate::resource::PathSegment::Subscript {
+                        index: crate::resource::Subscript::Str { key },
+                    } if key.is_diagnostic_sensitive() => write!(f, "[<sensitive>]")?,
+                    segment => write!(f, "{segment}")?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Keep both shared structures together so every nested scope inherits the
+// active reads along with the function definition memo.
+struct ResolutionState<B: BindingAddress> {
+    definitions: crate::value_walk::DefinitionMemo<B>,
+    reads: RefCell<Vec<BindingReadKey>>,
+}
+
+impl<B: BindingAddress> Default for ResolutionState<B> {
+    fn default() -> Self {
+        Self {
+            definitions: Default::default(),
+            reads: Default::default(),
+        }
+    }
+}
+
+impl<B: BindingAddress> ResolutionState<B> {
+    fn begin_read(&self, key: BindingReadKey) -> Result<BindingReadGuard<'_>, ResolutionError> {
+        let mut reads = self.reads.borrow_mut();
+        if let Some(start) = reads.iter().position(|read| read == &key) {
+            let mut path = reads[start..]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            path.push(key.to_string());
+            return Err(ResolutionError::ReferenceCycle { path });
+        }
+        reads.push(key);
+        Ok(BindingReadGuard(&self.reads))
+    }
+}
+
+struct BindingReadGuard<'a>(&'a RefCell<Vec<BindingReadKey>>);
+
+impl Drop for BindingReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().pop();
+    }
+}
+
+// All recursive resolution shares state, including across module outputs and
+// runtime function evaluations. Managed absence remains local to each scope.
 struct ResolutionContext<'a, B: BindingAddress> {
     runtime: RuntimeContext<'a>,
-    definitions: &'a crate::value_walk::DefinitionMemo<B>,
+    state: &'a ResolutionState<B>,
     managed_absence: &'a RefCell<Option<ManagedAttributeRead>>,
 }
 impl<B: BindingAddress> Copy for ResolutionContext<'_, B> {}
@@ -1260,13 +1384,13 @@ fn resolve_ref_value_status_inner<P: PlaceholderKind, B: BindingAddress>(
 
 fn resolve_in_scope<B: BindingAddress, T>(
     runtime: RuntimeContext<'_>,
-    definitions: &crate::value_walk::DefinitionMemo<B>,
+    state: &ResolutionState<B>,
     evaluate: impl FnOnce(ResolutionContext<'_, B>) -> Result<T, ResolutionError>,
 ) -> Result<ResolvedExpression<T>, ResolutionError> {
     let managed_absence = RefCell::new(None);
     let value = evaluate(ResolutionContext {
         runtime,
-        definitions,
+        state,
         managed_absence: &managed_absence,
     })?;
     Ok(match managed_absence.into_inner() {
@@ -1287,18 +1411,19 @@ enum HistoricalSelectionError {
 /// reads remain values instead of becoming failures of the outer consumer.
 fn resolve_binding_value<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
-    binding: &str,
+    read: BindingReadKey,
     bindings: &ResolvedBindings<P, B>,
     config: ResolutionContext<'_, B>,
 ) -> Result<Value<P, B>, ResolutionError> {
     use crate::binding_index::BindingExpressionPosition;
-    let Some(source) = bindings.source(binding) else {
+    let Some(source) = bindings.source(&read.binding) else {
         return Ok(value.clone());
     };
+    let _read = config.state.begin_read(read)?;
     match source.expression_position() {
         BindingExpressionPosition::Enclosing => resolve_ref_value_in(value, bindings, config),
         BindingExpressionPosition::ModuleOutput => {
-            resolve_in_scope(config.runtime, config.definitions, |scope| {
+            resolve_in_scope(config.runtime, config.state, |scope| {
                 resolve_ref_value_in(value, bindings, scope)
             })
             .map(ResolvedExpression::deferred)
@@ -1407,15 +1532,24 @@ fn resolve_public_binding_selection<P: PlaceholderKind, B: BindingAddress>(
             Err(crate::resource::SnapshotSelectionError::DeferredMiss(_)) => return Ok(None),
         }
     };
-    let mut resolved = resolve_binding_value(&selected, path.binding(), bindings, config)
-        .map_err(HistoricalSelectionError::Resolution)?;
+    let mut resolved = resolve_binding_value(
+        &selected,
+        BindingReadKey::new(path.binding(), Some(path), selected_segments),
+        bindings,
+        config,
+    )
+    .map_err(HistoricalSelectionError::Resolution)?;
     for segment in &path.segments()[selected_segments..] {
+        selected_segments += 1;
         resolved =
             match crate::resource::apply_value_path_segment(resolved, segment.clone(), 0, policy) {
-                Ok(ValuePathSegmentResult::Resolved(next)) => {
-                    resolve_binding_value(&next, path.binding(), bindings, config)
-                        .map_err(HistoricalSelectionError::Resolution)?
-                }
+                Ok(ValuePathSegmentResult::Resolved(next)) => resolve_binding_value(
+                    &next,
+                    BindingReadKey::new(path.binding(), Some(path), selected_segments),
+                    bindings,
+                    config,
+                )
+                .map_err(HistoricalSelectionError::Resolution)?,
                 Ok(
                     ValuePathSegmentResult::Deferred(_) | ValuePathSegmentResult::DeferredMiss(_),
                 ) => {
@@ -1451,9 +1585,14 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
     allow_absent_default: bool,
 ) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     use crate::resource::knowledge::{Classification, KnowledgeContext, Phase};
-    let status = plan_reference_status(binding, selection, bindings, |value, resolve| {
-        let value = if resolve {
-            resolve_binding_value(&value, binding.as_str(), bindings, config)?
+    let status = plan_reference_status(binding, selection, bindings, |value, selected_segments| {
+        let value = if let Some(selected_segments) = selected_segments {
+            resolve_binding_value(
+                &value,
+                BindingReadKey::new(binding.as_str(), selection, selected_segments),
+                bindings,
+                config,
+            )?
         } else {
             value
         };
@@ -1841,14 +1980,14 @@ fn evaluate_runtime_user_function_in<B: BindingAddress>(
     bindings: &ResolvedBindings<crate::resource::ParserPlaceholder, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     call_line: usize,
-    definitions: &crate::value_walk::DefinitionMemo<B>,
+    state: &ResolutionState<B>,
 ) -> Result<Value<crate::resource::ParserPlaceholder, B>, crate::parser::ParseError> {
     #[cfg(test)]
     RUNTIME_FUNCTION_DEFINITION_WALK_COUNT.with(|count| count.set(count.get() + 1));
     let managed_absence = RefCell::new(None);
     let runtime = ResolutionContext {
         runtime: RuntimeContext::Session(config),
-        definitions,
+        state,
         managed_absence: &managed_absence,
     };
     let required = function
@@ -1957,7 +2096,7 @@ fn evaluate_runtime_user_function_in<B: BindingAddress>(
             &substitutions,
             *source_line,
             crate::value_walk::RewritePosition::Value,
-            definitions,
+            &state.definitions,
         )
         .map_err(|error| locate_user_function_error(function, error))?;
         let resolved = resolve_ref_value_in(&substituted, bindings, runtime)
@@ -1978,7 +2117,7 @@ fn evaluate_runtime_user_function_in<B: BindingAddress>(
         &substitutions,
         function.body.source_line,
         crate::value_walk::RewritePosition::Value,
-        definitions,
+        &state.definitions,
     )
     .map_err(|error| locate_user_function_error(function, error))?;
     let result = resolve_ref_value_in(&substituted, bindings, runtime)
@@ -2266,7 +2405,7 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
                 &ResolvedBindings::default(),
                 session,
                 source_line.get().unwrap_or(function.body.source_line),
-                config.definitions,
+                config.state,
             )
             .map_err(ResolutionError::from)?;
             let evaluated = evaluated
@@ -3787,6 +3926,107 @@ mod tests {
         crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("vpc-123".into()))
+        );
+    }
+
+    #[test]
+    fn test_resolve_ref_value_rejects_cyclic_bindings() {
+        let bindings = bindings_from(vec![
+            (
+                "a",
+                vec![("comment", Value::root_resource_ref("b", "comment", vec![]))],
+            ),
+            (
+                "b",
+                vec![("comment", Value::root_resource_ref("a", "comment", vec![]))],
+            ),
+            (
+                "reader",
+                vec![("comment", Value::root_resource_ref("a", "comment", vec![]))],
+            ),
+        ]);
+        let expected = ResolutionError::ReferenceCycle {
+            path: vec!["a.comment".into(), "b.comment".into(), "a.comment".into()],
+        };
+        assert_eq!(
+            expected.to_string(),
+            "Circular dependency detected: a.comment -> b.comment -> a.comment",
+        );
+        for binding in ["a", "reader"] {
+            let reference = Value::root_resource_ref(binding, "comment", vec![]);
+            crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| {
+                    assert_eq!(
+                        super::resolve_ref_value(&reference, &bindings, session).unwrap_err(),
+                        expected,
+                    );
+                    assert_eq!(
+                        super::resolve_ref_value_status(&reference, &bindings, session)
+                            .unwrap_err(),
+                        expected,
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_ref_value_cycle_error_clears_active_reads() {
+        let reference = Value::root_resource_ref("a", "comment", vec![]);
+        let cyclic = bindings_from(vec![
+            (
+                "a",
+                vec![("comment", Value::root_resource_ref("b", "comment", vec![]))],
+            ),
+            ("b", vec![("comment", reference.clone())]),
+        ]);
+        let recovered = Value::Concrete(ConcreteValue::String("recovered".into()));
+        let repaired = bindings_from(vec![("a", vec![("comment", recovered.clone())])]);
+        crate::validation::deferred_types::with_session_for_test(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                resolve_in_scope(
+                    RuntimeContext::Session(session),
+                    &Default::default(),
+                    |context| {
+                        assert!(matches!(
+                            resolve_ref_value_in(&reference, &cyclic, context),
+                            Err(ResolutionError::ReferenceCycle { .. }),
+                        ));
+                        crate::assert_differ_eq!(
+                            resolve_ref_value_in(&reference, &repaired, context)?,
+                            recovered,
+                        );
+                        crate::assert_differ_eq!(
+                            resolve_ref_value_in(&reference, &repaired, context)?,
+                            recovered,
+                        );
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn test_resolve_ref_value_same_binding_different_attributes_is_acyclic() {
+        let expected = Value::Concrete(ConcreteValue::String("resolved".into()));
+        let bindings = bindings_from(vec![(
+            "a",
+            vec![
+                ("comment", Value::root_resource_ref("a", "name", vec![])),
+                ("name", expected.clone()),
+            ],
+        )]);
+        let reference = Value::root_resource_ref("a", "comment", vec![]);
+        crate::assert_differ_eq!(
+            crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| resolve_ref_value(&reference, &bindings, session),
+            ),
+            Ok(expected),
         );
     }
 

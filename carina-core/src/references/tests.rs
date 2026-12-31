@@ -580,7 +580,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )
         .1
-        .resolve_graph(&graph)
+        .resolve_graph(&graph, &crate::schema::SchemaRegistry::new())
         .unwrap(),
         &crate::data_source_value::DataSourceValues::empty(),
     );

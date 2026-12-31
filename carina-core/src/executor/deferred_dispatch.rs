@@ -1081,7 +1081,7 @@ mod tests {
         let graph = crate::resolved_graph::resolve_expanded_graph(configuration.into())
             .expect("fixture upstream declarations");
         let (template, descriptor) = graph
-            .compile_deferred_for(template.clone())
+            .compile_deferred_for(template.clone(), identity.schemas)
             .expect("fixture loop dependencies");
         materialize_deferred_create(&template, &descriptor, bindings, identity)
             .map(|resources| resources.into_iter().map(Effect::Create).collect())
@@ -1157,7 +1157,9 @@ mod tests {
             .into(),
         )
         .unwrap();
-        let (template, dependencies) = graph.compile_deferred_for(coalesced_template()).unwrap();
+        let (template, dependencies) = graph
+            .compile_deferred_for(coalesced_template(), &crate::schema::SchemaRegistry::new())
+            .unwrap();
         let child = ResolvedResource::new(
             Resource::new("test.Child", "children[0]").with_dependency_phase(()),
         );

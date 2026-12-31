@@ -1319,6 +1319,62 @@ fn cached_module_findings_keep_upstream_type_authority() {
 }
 
 #[test]
+fn mutual_same_attribute_cycle_reports_each_member_file() {
+    let directory = Directory::new(&[
+        ("providers.crn", "provider aws {}\n"),
+        ("backend.crn", "backend local { path = 'state.json' }\n"),
+        (
+            "main.crn",
+            "let a = aws.acm.Certificate { domain_name = b.domain_name }\n",
+        ),
+        (
+            "sibling.crn",
+            "let b = aws.acm.Certificate { domain_name = a.domain_name }\n",
+        ),
+    ]);
+    let engine = test_engine_with_wait_target();
+    let message = "Circular dependency detected: a -> b -> a";
+    directory.assert_ranges(&engine, "main.crn", message, &[("b.domain_name", 0)]);
+    directory.assert_ranges(&engine, "sibling.crn", message, &[("a.domain_name", 0)]);
+}
+
+#[test]
+fn mutual_same_attribute_cycle_with_export_reports_diagnostics() {
+    let directory = Directory::new(&[
+        ("providers.crn", "provider mock {}\n"),
+        ("backend.crn", "backend local { path = 'state.json' }\n"),
+        (
+            "main.crn",
+            "let a = mock.test.resource { name = 'a' comment = b.comment }\nlet b = mock.test.resource { name = 'b' comment = a.comment }\n",
+        ),
+        ("exports.crn", "exports { o: String = a.comment }\n"),
+    ]);
+    let engine = DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        vec!["mock".into()],
+    );
+    let diagnostics = ["main.crn", "exports.crn"].map(|name| {
+        let path = directory.root.path().join(name);
+        let source = std::fs::read_to_string(&path).unwrap();
+        engine.analyze(&create_document_at(&source, path.clone()), Some(&path))
+    });
+    assert!(
+        diagnostics.iter().flatten().any(|diagnostic| {
+            diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+                && diagnostic
+                    .message
+                    .contains("Circular dependency detected: a -> b -> a")
+        }),
+        "{diagnostics:#?}",
+    );
+}
+
+#[test]
 fn cycle_reports_once_per_member_file_in_ring_order() {
     let directory = Directory::new(&[
         ("main.crn", MAIN),
