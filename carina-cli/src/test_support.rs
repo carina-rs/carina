@@ -578,7 +578,7 @@ mod graph_fixtures {
         let graph = carina_core::resolved_graph::resolve_expanded_graph(configuration.into())
             .expect("fixture graph");
         let (template, dependency_template) = graph
-            .compile_deferred_for(*template)
+            .compile_deferred_for(*template, &carina_core::schema::SchemaRegistry::new())
             .expect("fixture loop dependencies");
         DeferredCreatePayload::new(Box::new(template), dependency_template)
     }

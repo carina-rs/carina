@@ -276,11 +276,12 @@ fn creation_admission_deferred_template_retains_exact_slot_obligation() {
 
 #[test]
 fn creation_admission_deferred_template_literal_name_leaves_no_obligation() {
-    let mut payload = deferred_payload();
-    payload.template.template_attributes_mut().insert(
+    let mut template = deferred_template();
+    template.template_attributes_mut().insert(
         "name".into(),
         Value::Concrete(ConcreteValue::String("valid-template".into())),
     );
+    let payload = crate::test_support::compiled_loop(Box::new(template));
     let mut plan = Plan::new();
     plan.add(Effect::DeferredCreate(payload));
     let checked = checked(plan, &HashMap::new()).unwrap();
@@ -288,7 +289,11 @@ fn creation_admission_deferred_template_literal_name_leaves_no_obligation() {
 }
 
 fn deferred_payload() -> DeferredCreatePayload {
-    let template: crate::parser::DeferredForExpression = crate::parser::DeferredForExpression::new(
+    crate::test_support::compiled_loop(Box::new(deferred_template()))
+}
+
+fn deferred_template() -> crate::parser::DeferredForExpression {
+    crate::parser::DeferredForExpression::new(
         None,
         1,
         "for (_, item) in parent.items".into(),
@@ -303,8 +308,7 @@ fn deferred_payload() -> DeferredCreatePayload {
             // The loop's item has no known element type.
             Value::Deferred(DeferredValue::Placeholder(LoopSlot::Value)),
         ),
-    );
-    crate::test_support::compiled_loop(Box::new(template))
+    )
 }
 
 #[test]

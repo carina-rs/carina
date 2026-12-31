@@ -1044,7 +1044,9 @@ mod tests {
                     ForBinding::Simple("item".into()),
                     child,
                 );
-                let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+                let (template, dependencies) = graph
+                    .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+                    .unwrap();
                 let deferred = if replace {
                     Effect::DeferredReplace(Box::new(crate::effect::DeferredReplacePayload::new(
                         NonEmptyDeletes::try_new(vec![DeferredReplaceDelete {
