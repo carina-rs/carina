@@ -4,7 +4,7 @@ use super::super::cst::{CstChild, CstNode};
 use super::super::format::Formatter;
 use super::super::parser::Rule;
 
-impl Formatter {
+impl Formatter<'_> {
     pub(in crate::formatter) fn format_operators(&mut self, node: &CstNode) {
         for child in &node.children {
             match child {

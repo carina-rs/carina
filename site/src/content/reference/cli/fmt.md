@@ -8,6 +8,8 @@ The result depends only on the file contents. Formatting does not need providers
 
 A file that does not follow the Carina syntax is reported and left unchanged, and the command exits with a non-zero status. Other files in the directory are still formatted.
 
+Heredocs are kept as written, and a `,` or `)` after one goes on the line below the closing marker. If text earlier on the output line would keep Carina from recognizing the `<<`, such as a comment with an apostrophe, the heredoc becomes an ordinary string with the same value.
+
 Comments are never removed. A comment on the same line as an entry, an opening `{` or a closing `}` stays on that line. A `/* */` comment between a comma and the next entry on the same line belongs to that next entry. A comment on its own line between entries keeps its own line. Consecutive blank lines inside a block are reduced to one.
 
 Trailing `#` and `//` comments on consecutive lines are aligned to one column, two spaces after the longest line of the group. Lines with an opening `{` or a closing `}`, `]` or `)` take part, so a group can span nesting levels:

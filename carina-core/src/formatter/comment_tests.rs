@@ -256,7 +256,7 @@ fn trailing_comments_follow_physical_output_lines() {
         (
             "8a",
             "mock.test.Resource {\n  a = 'x' # 1\n  h = <<EOT\nbody # not a comment\nEOT\n  b = 'yyyy' # 2\n}\n",
-            "mock.test.Resource {\n  a = 'x'  # 1\n  h = 'body # not a comment'\n  b = 'yyyy'  # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  h = <<EOT\nbody # not a comment\nEOT\n  b = 'yyyy'  # 2\n}\n",
         ),
         (
             "8a2",
