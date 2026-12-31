@@ -4391,6 +4391,101 @@ thing { name = 'after-edit' }
 }
 
 #[test]
+fn test_reconcile_anonymous_module_instances_remaps_deferred_for() {
+    for (binding, pattern) in [("", "x"), ("let children = ", "(_, x)")] {
+        let fixture = ModuleResolutionFixture::new();
+        fixture.write(
+            "m/main.crn",
+            &format!(
+                "arguments {{\n  c: String\n  l: list(String)\n}}\n\
+                 {binding}for {pattern} in l {{\n  mock.test.resource {{ name = x comment = stay.identifier }}\n}}\n\
+                 let stay = mock.test.resource {{ name = 's' comment = c }}\n"
+            ),
+        );
+        fixture.write(
+            "main.crn",
+            "let m = use { source = './m' }\nm { c = 'y' l = ['g1', 'g2'] }\n",
+        );
+        let mut parsed = fixture
+            .resolve_caller("main.crn")
+            .expect("resolve module loop");
+        let [sibling] = ({
+            parsed.resources.as_slice() // allow: direct — fixture test inspection
+        }) else {
+            panic!(
+                "only the ordinary sibling must be expanded: {:?}",
+                parsed.resources
+            );
+        };
+        let new_prefix = sibling
+            .id
+            .identity_str()
+            .expect("resolved sibling identity")
+            .strip_suffix(".stay")
+            .expect("module-prefixed sibling")
+            .to_owned();
+        let (module, new_hash) = parse_synthetic_instance_prefix(&new_prefix).unwrap();
+        let state_hash = new_hash.with_flipped_mask_for_test(1);
+        let state_prefix = format!("{module}_{state_hash:016x}");
+        let state_name = format!("{state_prefix}.stay");
+        let state_lookup = |_: &str, _: &str| vec![state_name.clone()];
+
+        crate::module_resolver::reconcile_anonymous_module_instances(
+            &mut parsed,
+            &state_lookup,
+            &crate::identifier::StateBlockClaims::empty(),
+        );
+
+        assert_eq!(
+            parsed.resources[0].id.identity_str(),
+            Some(state_name.as_str())
+        );
+        let deferred_expressions = parsed.deferred_for_expressions();
+        let [deferred] = deferred_expressions.as_slice() else {
+            panic!("module loop must retain one deferred template");
+        };
+        let Some(ModuleSource::Module(source)) = deferred.template_resource().module_source()
+        else {
+            panic!("deferred template must retain its module source");
+        };
+        assert_eq!(source.instance(), state_prefix, "binding={binding:?}");
+        assert_eq!(source.identity_scope().key(), state_prefix);
+        assert_eq!(
+            source.configured_unbound_outer_instance(),
+            Some(new_prefix.as_str())
+        );
+        assert_eq!(
+            deferred.target().bound_binding().is_none(),
+            binding.is_empty()
+        );
+        match deferred.target() {
+            crate::parser::DeferredForTarget::Unbound { template } => {
+                let origin = template.element_origin(crate::resource::ForLoopElement::Index(0));
+                assert!(
+                    origin
+                        .legacy_address()
+                        .exact_state_name()
+                        .starts_with(&format!("{state_prefix}.")),
+                    "legacy loop origin must use the state prefix: {origin:?}",
+                );
+            }
+            crate::parser::DeferredForTarget::Bound(target) => {
+                assert_eq!(target.binding(), format!("{state_prefix}.children"));
+            }
+        }
+        let expanded = format!("{deferred:?}");
+        let configured_prefix = format!("configured_unbound_outer_instance: Some({new_prefix:?})");
+        assert!(expanded.contains(&configured_prefix), "{expanded}");
+        let expanded = expanded.replace(&configured_prefix, "");
+        assert!(
+            !expanded.contains(&new_prefix),
+            "the superseded prefix must not leak from the deferred template: {expanded}",
+        );
+        assert!(expanded.contains(&state_prefix));
+    }
+}
+
+#[test]
 fn test_module_instance_reconcile_skips_claimed_prefix() {
     let claimed_from = resolve_thing_fixture(
         r#"
