@@ -93,16 +93,13 @@ impl PreprocessResult {
         &self.source
     }
 
-    pub(crate) fn heredoc_at(&self, range: std::ops::Range<usize>) -> Option<&str> {
+    pub(crate) fn is_heredoc(&self, range: std::ops::Range<usize>) -> bool {
         let index = self
             .position_segments
             .partition_point(|segment| segment.preprocessed_start < range.start);
-        self.position_segments
-            .get(index)
-            .filter(|segment| {
-                segment.preprocessed_start == range.start && segment.preprocessed_end == range.end
-            })
-            .map(|_| self.original_slice(range))
+        self.position_segments.get(index).is_some_and(|segment| {
+            segment.preprocessed_start == range.start && segment.preprocessed_end == range.end
+        })
     }
 
     pub fn heredoc_count(&self) -> usize {
@@ -843,15 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn test_heredoc_at() {
-        let input = "x = <<EOT\nhello\nworld\nEOT\n";
-        let result = preprocess_heredocs(input).unwrap();
-        let text = result.heredoc_at(4..result.source.len() - 1).unwrap();
-        let restored = format!("x = {text}\n");
-        assert_eq!(restored, input);
-    }
-
-    #[test]
     fn heredoc_lookup_requires_an_exact_span_and_ends_at_the_marker() {
         for (input, expected) in [
             ("<<EOT\nEOT  \t\n", "<<EOT\nEOT"),
@@ -861,14 +849,16 @@ mod tests {
         ] {
             let result = preprocess_heredocs(input).unwrap();
             let end = result.source.len() - 1;
-            assert_eq!(result.heredoc_at(0..end), Some(expected));
+            assert!(result.is_heredoc(0..end));
+            assert_eq!(result.original_slice(0..end), expected);
             for range in [0..end - 1, 1..end, 0..end + 1, end..end + 1] {
-                assert_eq!(result.heredoc_at(range), None);
+                assert!(!result.is_heredoc(range));
             }
         }
         let result = preprocess_heredocs("\"body\"\n<<EOT\nbody\nEOT\n").unwrap();
-        assert_eq!(result.heredoc_at(0..6), None);
-        assert_eq!(result.heredoc_at(7..13), Some("<<EOT\nbody\nEOT"));
+        assert!(!result.is_heredoc(0..6));
+        assert!(result.is_heredoc(7..13));
+        assert_eq!(result.original_slice(7..13), "<<EOT\nbody\nEOT");
     }
 
     #[test]

@@ -85,6 +85,7 @@ struct Items {
     prefix: Written,
     written: Vec<(Option<String>, Written)>,
     separator: String,
+    sorted: bool,
 }
 
 pub(super) struct Writer<'a> {
@@ -200,45 +201,65 @@ impl<'a> Writer<'a> {
         self.inline_before(token.span.start);
         let span = token.span.start..token.span.end;
         // A string can contain a collapsed heredoc without being one itself.
-        // Never emit token.text: only the authored slice can restore that case.
+        // Only the authored slice can restore that case.
         let text = self.preprocessed.original_slice(span.clone());
-        if self.preprocessed.heredoc_at(span).is_some() {
-            let (opener, _) = text.split_once('\n').expect("heredoc opener line");
-            let prefix = self.current_line_prefix();
-            let line = format!("{prefix}{opener}");
-            if !heredoc_starts_at(&line, prefix.len()) {
-                self.newline();
-                self.append(&self.indent_unit.repeat(self.indent + 1), LineEnd::Open);
-            }
+        let heredoc = self.preprocessed.is_heredoc(span);
+        let keep_heredoc = heredoc
+            && self.current_line_prefix().is_some_and(|prefix| {
+                let (opener, _) = text.split_once('\n').expect("heredoc opener line");
+                heredoc_starts_at(&format!("{prefix}{opener}"), prefix.len())
+            });
+        if keep_heredoc {
             self.append(text, LineEnd::Heredoc);
         } else {
+            let text = if heredoc { &token.text } else { text };
             self.append(&normalize_string_quotes(text), LineEnd::Open);
         }
         self.content_end = self.output.len();
     }
 
-    /// Reconstruct the current line across buffered list fragments.
-    fn current_line_prefix(&self) -> String {
-        let pieces = std::iter::once(self.output.as_str()).chain(self.items.iter().rev().flat_map(
-            |items| {
-                items
-                    .written
-                    .iter()
-                    .rev()
-                    .flat_map(move |(_, written)| [items.separator.as_str(), written.text.as_str()])
-                    .chain(std::iter::once(items.prefix.text.as_str()))
-            },
-        ));
-        let mut tails = Vec::new();
-        for piece in pieces {
-            if let Some((_, tail)) = piece.rsplit_once('\n') {
-                tails.push(tail);
-                break;
+    /// Reconstruct the current line across buffered list fragments in source
+    /// order. A sorted inline list's final prefix is not settled yet; multi-line
+    /// lists are settled because every item starts a line.
+    fn current_line_prefix(&self) -> Option<String> {
+        if self.line_end != LineEnd::Open {
+            return Some(String::new());
+        }
+        if let Some((_, tail)) = self.output.rsplit_once('\n') {
+            return Some(tail.to_owned());
+        }
+        let mut tails = vec![self.output.as_str()];
+        'line: for items in self.items.iter().rev() {
+            if items.sorted && !items.separator.is_empty() {
+                return None;
             }
-            tails.push(piece);
+            let pieces = items
+                .written
+                .iter()
+                .rev()
+                .flat_map(|(_, written)| {
+                    [
+                        (items.separator.as_str(), LineEnd::Open),
+                        (written.text.as_str(), written.line_end),
+                    ]
+                })
+                .chain(std::iter::once((
+                    items.prefix.text.as_str(),
+                    items.prefix.line_end,
+                )));
+            for (piece, line_end) in pieces {
+                if line_end != LineEnd::Open {
+                    break 'line;
+                }
+                if let Some((_, tail)) = piece.rsplit_once('\n') {
+                    tails.push(tail);
+                    break 'line;
+                }
+                tails.push(piece);
+            }
         }
         tails.reverse();
-        tails.concat()
+        Some(tails.concat())
     }
 
     /// Emit comments before an operator before deciding whether the operator is
@@ -583,24 +604,23 @@ impl<'a> Writer<'a> {
         self.append(",", LineEnd::Open);
     }
 
-    pub fn begin_items(&mut self, separator: &str) {
+    pub fn begin_items(&mut self, separator: &str, sorted: bool) {
         let prefix = self.take_output();
         self.items.push(Items {
             prefix,
             written: Vec::new(),
             separator: separator.to_owned(),
+            sorted,
         });
     }
 
     /// Each boundary encloses leading comments, the element, its optional
     /// layout comma, trailing comments, and its optional final newline.
-    pub fn end_item(&mut self, sort_key: Option<String>) {
+    pub fn end_item(&mut self, sort_key: &str) {
         let written = self.take_output();
-        self.items
-            .last_mut()
-            .expect("open items")
-            .written
-            .push((sort_key, written));
+        let items = self.items.last_mut().expect("open items");
+        let sort_key = items.sorted.then(|| sort_key.to_owned());
+        items.written.push((sort_key, written));
     }
 
     /// Stable sorting only permutes complete, contiguously written items.
@@ -843,23 +863,54 @@ mod tests {
     }
 
     #[test]
-    fn whole_items_keep_heredoc_state_when_sorted_and_joined() {
+    fn whole_multiline_items_keep_heredoc_state_when_sorted_and_joined() {
         let preprocessed = crate::heredoc::preprocess_heredocs("<<EOT\nbody\nEOT\nx").unwrap();
         let source = preprocessed.transformed_source();
         let end = source.len() - 2;
         let mut writer = Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
         writer.indent_more();
-        writer.begin_items(", ");
+        writer.begin_items("", true);
         writer.token(&token(
             source,
             Span::new(end + 1, end + 2),
             Rule::identifier,
         ));
-        writer.end_item(Some("b".into()));
+        writer.newline();
+        writer.end_item("b");
         writer.token(&token(source, Span::new(0, end), Rule::string));
-        writer.end_item(Some("a".into()));
+        writer.end_item("a");
         writer.finish_items();
-        assert_eq!(writer.finish(), "<<EOT\nbody\nEOT\n  , x\n");
+        assert_eq!(writer.finish(), "<<EOT\nbody\nEOT\n  x\n");
+    }
+
+    #[test]
+    fn current_line_prefix_stops_at_closed_fragments() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("").unwrap();
+        for line_end in [LineEnd::LineComment, LineEnd::Heredoc] {
+            let mut writer =
+                Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+            writer.append("it's", line_end);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some(""));
+            writer.begin_items(", ", false);
+            writer.append("upper(", LineEnd::Open);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some("upper("));
+            writer.append("it's", line_end);
+            writer.end_item("first");
+            writer.append("upper(", LineEnd::Open);
+            assert_eq!(writer.current_line_prefix().as_deref(), Some(", upper("));
+        }
+    }
+
+    #[test]
+    fn current_line_prefix_requires_a_settled_sorted_item() {
+        let preprocessed = crate::heredoc::preprocess_heredocs("").unwrap();
+        let mut writer = Writer::from_comment_spans(&preprocessed, [], &FormatConfig::default());
+        writer.append("let value = [", LineEnd::Open);
+        writer.begin_items(", ", true);
+        writer.append("upper(", LineEnd::Open);
+        assert_eq!(writer.current_line_prefix(), None);
+        writer.append("\n  ", LineEnd::Open);
+        assert_eq!(writer.current_line_prefix().as_deref(), Some("  "));
     }
 
     #[test]
@@ -883,12 +934,12 @@ mod tests {
         let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let mut writer =
             Writer::from_comment_spans(&preprocessed, [Span::new(2, 5)], &FormatConfig::default());
-        writer.begin_items(", ");
+        writer.begin_items(", ", false);
         writer.token(&token(source, Span::new(0, 1), Rule::identifier));
         writer.append_inline_comment(1, false);
-        writer.end_item(None);
+        writer.end_item("b");
         writer.token(&token(source, Span::new(6, 7), Rule::identifier));
-        writer.end_item(None);
+        writer.end_item("a");
         writer.finish_items();
         assert_eq!(writer.finish(), "b  # c\n  , a\n");
     }
@@ -899,14 +950,14 @@ mod tests {
         let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
         let mut writer =
             Writer::from_comment_spans(&preprocessed, [Span::new(0, 7)], &FormatConfig::default());
-        writer.begin_items(", ");
+        writer.begin_items(", ", true);
         writer.inline_before(8);
         writer.token(&token(source, Span::new(8, 9), Rule::identifier));
-        writer.end_item(Some("second".into()));
+        writer.end_item("second");
         writer.token(&token(source, Span::new(11, 12), Rule::identifier));
-        writer.end_item(Some("first".into()));
+        writer.end_item("first");
         writer.token(&token(source, Span::new(14, 15), Rule::identifier));
-        writer.end_item(Some("second".into()));
+        writer.end_item("second");
         writer.finish_items();
         assert_eq!(writer.finish(), "a, /* b */ b, c\n");
     }

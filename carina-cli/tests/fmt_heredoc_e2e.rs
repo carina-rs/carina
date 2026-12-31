@@ -60,7 +60,7 @@ fn fmt_preserves_heredocs_in_a_multifile_directory() {
         ),
         (
             "comment.crn",
-            "let comment_body = /* see http://a.b */\n  <<E\none\ntwo\nE\n",
+            "let comment_body = /* see http://a.b */ \"one\\ntwo\"\n",
         ),
     ] {
         assert_eq!(

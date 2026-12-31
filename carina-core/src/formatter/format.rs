@@ -1729,6 +1729,24 @@ require limit/2%3==1,"invalid" }
             .collect())
     }
 
+    fn canonical_string_interpolations(
+        source: &str,
+    ) -> Result<Vec<bool>, crate::parser::ParseError> {
+        use crate::parser::{Rule, preprocess_file};
+
+        let file = preprocess_file(source)?;
+        Ok(file
+            .parse()?
+            .flatten()
+            .filter(|pair| pair.as_rule() == Rule::string)
+            .map(|pair| {
+                pair.into_inner()
+                    .flatten()
+                    .any(|part| part.as_rule() == Rule::interpolation)
+            })
+            .collect())
+    }
+
     #[test]
     fn format_heredoc_issue_regressions() {
         for (case, source, expected) in [
@@ -1775,37 +1793,37 @@ require limit/2%3==1,"invalid" }
             (
                 "heredoc after a block comment with an apostrophe",
                 "let x = /* it's */\n<<E\none\ntwo\nE\n",
-                "let x = /* it's */\n  <<E\none\ntwo\nE\n",
+                "let x = /* it's */ \"one\\ntwo\"\n",
             ),
             (
                 "heredoc after a block comment with a double quote",
                 "let x = /* say \" */\n<<E\none\ntwo\nE\n",
-                "let x = /* say \" */\n  <<E\none\ntwo\nE\n",
+                "let x = /* say \" */ \"one\\ntwo\"\n",
             ),
             (
                 "heredoc after a block comment with a URL",
                 "let x = /* see http://a.b */\n<<E\none\ntwo\nE\n",
-                "let x = /* see http://a.b */\n  <<E\none\ntwo\nE\n",
+                "let x = /* see http://a.b */ \"one\\ntwo\"\n",
             ),
             (
                 "heredoc after a block comment in the entry head",
                 "let r = mock.test.resource {\n  name /* #1 */ =\n<<E\none\ntwo\nE\n}\n",
-                "let r = mock.test.resource {\n  name /* #1 */ =\n    <<E\none\ntwo\nE\n}\n",
+                "let r = mock.test.resource {\n  name /* #1 */ = \"one\\ntwo\"\n}\n",
             ),
             (
                 "heredoc after a multi-line string argument",
                 "let x = replace('a\nb',\n<<E\none\ntwo\nE\n, 'c')\n",
-                "let x = replace('a\nb',\n  <<E\none\ntwo\nE\n, 'c')\n",
+                "let x = replace('a\nb', \"one\\ntwo\", 'c')\n",
             ),
             (
                 "heredoc after a multi-line string map key",
                 "let x = { 'k\nk' =\n<<E\none\ntwo\nE\n}\n",
-                "let x = {\n  'k\nk' =\n    <<E\none\ntwo\nE\n}\n",
+                "let x = {\n  'k\nk' = \"one\\ntwo\"\n}\n",
             ),
             (
                 "second heredoc after a block comment in a call",
                 "let x = replace(<<E\none\ntwo\nE\n, /* it's */ 'c',\n<<E\nthree\nfour\nE\n)\n",
-                "let x = replace(<<E\none\ntwo\nE\n, /* it's */ 'c',\n  <<E\nthree\nfour\nE\n)\n",
+                "let x = replace(<<E\none\ntwo\nE\n, /* it's */ 'c', \"three\\nfour\")\n",
             ),
             // In this multi-line list, the marker's following newline is a
             // direct gap, so the buffered element starts its own line.
@@ -1817,72 +1835,72 @@ require limit/2%3==1,"invalid" }
             (
                 "list heredoc after an earlier item's apostrophe comment, one-line body",
                 "let x = join(',', [/* it's */ 'p', upper(\n<<E\nbody\nE\n)])\n",
-                "let x = join(',', [/* it's */ 'p', upper(\n  <<E\nbody\nE\n)])\n",
+                "let x = join(',', [/* it's */ 'p', upper('body')])\n",
             ),
             (
                 "list heredoc after an earlier item's apostrophe comment, two-line body",
                 "let x = join(',', [/* it's */ 'p', upper(\n<<E\none\ntwo\nE\n)])\n",
-                "let x = join(',', [/* it's */ 'p', upper(\n  <<E\none\ntwo\nE\n)])\n",
+                "let x = join(',', [/* it's */ 'p', upper(\"one\\ntwo\")])\n",
             ),
             (
                 "list heredoc after an earlier multi-line string item, one-line body",
                 "let x = join('-', ['a\nb', upper(\n<<E\none\nE\n)])\n",
-                "let x = join('-', ['a\nb', upper(\n  <<E\none\nE\n)])\n",
+                "let x = join('-', ['a\nb', upper('one')])\n",
             ),
             (
                 "list heredoc after an earlier multi-line string item, two-line body",
                 "let x = join('-', ['a\nb', upper(\n<<E\none\ntwo\nE\n)])\n",
-                "let x = join('-', ['a\nb', upper(\n  <<E\none\ntwo\nE\n)])\n",
+                "let x = join('-', ['a\nb', upper(\"one\\ntwo\")])\n",
             ),
             (
                 "list heredoc after a multi-line string before the list, one-line body",
                 "let x = join('a\nb', [upper(\n<<E\none\nE\n)])\n",
-                "let x = join('a\nb', [upper(\n  <<E\none\nE\n)])\n",
+                "let x = join('a\nb', [upper('one')])\n",
             ),
             (
                 "list heredoc after a multi-line string before the list, two-line body",
                 "let x = join('a\nb', [upper(\n<<E\none\ntwo\nE\n)])\n",
-                "let x = join('a\nb', [upper(\n  <<E\none\ntwo\nE\n)])\n",
+                "let x = join('a\nb', [upper(\"one\\ntwo\")])\n",
             ),
             (
                 "list heredoc after a URL comment before the list, one-line body",
                 "let x = /* see http://a.b */ [upper(\n<<E\none\nE\n)]\n",
-                "let x = /* see http://a.b */ [upper(\n  <<E\none\nE\n)]\n",
+                "let x = /* see http://a.b */ [upper('one')]\n",
             ),
             (
                 "list heredoc after a URL comment before the list, two-line body",
                 "let x = /* see http://a.b */ [upper(\n<<E\none\ntwo\nE\n)]\n",
-                "let x = /* see http://a.b */ [upper(\n  <<E\none\ntwo\nE\n)]\n",
+                "let x = /* see http://a.b */ [upper(\"one\\ntwo\")]\n",
             ),
             (
                 "list heredoc after an apostrophe comment before the list, one-line body",
                 "let x = /* it's */\n[upper(\n<<E\none\nE\n)]\n",
-                "let x = /* it's */ [upper(\n  <<E\none\nE\n)]\n",
+                "let x = /* it's */ [upper('one')]\n",
             ),
             (
                 "list heredoc after an apostrophe comment before the list, two-line body",
                 "let x = /* it's */\n[upper(\n<<E\none\ntwo\nE\n)]\n",
-                "let x = /* it's */ [upper(\n  <<E\none\ntwo\nE\n)]\n",
+                "let x = /* it's */ [upper(\"one\\ntwo\")]\n",
             ),
             (
                 "nested list heredoc after an inner item's apostrophe comment, one-line body",
                 "let x = [[/* it's */ 'p', upper(\n<<E\none\nE\n)]]\n",
-                "let x = [[/* it's */ 'p', upper(\n  <<E\none\nE\n)]]\n",
+                "let x = [[/* it's */ 'p', upper('one')]]\n",
             ),
             (
                 "nested list heredoc after an inner item's apostrophe comment, two-line body",
                 "let x = [[/* it's */ 'p', upper(\n<<E\none\ntwo\nE\n)]]\n",
-                "let x = [[/* it's */ 'p', upper(\n  <<E\none\ntwo\nE\n)]]\n",
+                "let x = [[/* it's */ 'p', upper(\"one\\ntwo\")]]\n",
             ),
             (
                 "nested list heredoc after an outer item's apostrophe comment, one-line body",
                 "let x = [/* it's */ ['p', upper(\n<<E\none\nE\n)]]\n",
-                "let x = [/* it's */ ['p', upper(\n  <<E\none\nE\n)]]\n",
+                "let x = [/* it's */ ['p', upper('one')]]\n",
             ),
             (
                 "nested list heredoc after an outer item's apostrophe comment, two-line body",
                 "let x = [/* it's */ ['p', upper(\n<<E\none\ntwo\nE\n)]]\n",
-                "let x = [/* it's */ ['p', upper(\n  <<E\none\ntwo\nE\n)]]\n",
+                "let x = [/* it's */ ['p', upper(\"one\\ntwo\")]]\n",
             ),
             (
                 "direct heredoc operand after a multi-line string item, one-line body",
@@ -1904,6 +1922,26 @@ require limit/2%3==1,"invalid" }
                 "let x = /* 'paired' */\n<<E\none\ntwo\nE\n",
                 "let x = /* 'paired' */ <<E\none\ntwo\nE\n",
             ),
+            (
+                "list heredoc operand after an apostrophe comment before the list",
+                "let x = /* it's */\n[<<E\none\nE\n ?? 'b']\n",
+                "let x = /* it's */ ['one' ?? 'b']\n",
+            ),
+            (
+                "list heredoc operand after an earlier item's apostrophe comment in a call",
+                "let x = [f(1, /* it's */\n2), <<E\none\nE\n ?? 'b']\n",
+                "let x = [f(1, /* it's */ 2), 'one' ?? 'b']\n",
+            ),
+            (
+                "sorted inline list with the comment item last",
+                "mock.test.resource {\n directives {\n depends_on = [upper(\n<<E\none\nE\n), /* it's */ a]\n }\n}\n",
+                "mock.test.resource {\n  directives {\n    depends_on = [/* it's */ a, upper('one')]\n  }\n}\n",
+            ),
+            (
+                "sorted inline list with the comment item first",
+                "mock.test.resource {\n directives {\n depends_on = [/* it's */ a, upper(\n<<E\none\nE\n)]\n }\n}\n",
+                "mock.test.resource {\n  directives {\n    depends_on = [/* it's */ a, upper('one')]\n  }\n}\n",
+            ),
         ] {
             let config = FormatConfig::default();
             let actual = format(source, &config).unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -1914,118 +1952,239 @@ require limit/2%3==1,"invalid" }
                 canonical_string_texts(source).unwrap(),
                 "{case}"
             );
+            assert_eq!(
+                canonical_string_interpolations(&actual).unwrap(),
+                canonical_string_interpolations(source).unwrap(),
+                "{case}: string interpolation changed"
+            );
         }
     }
 
     #[test]
     fn format_heredoc_positions_and_kinds() {
+        // The last column says whether the authored heredoc must be kept.
         let positions = [
-            ("attribute value", "let r=mock.test.resource{name=", "\n}\n"),
-            ("let value", "let value=", "\n"),
-            ("map value", "let value={key=", "\n}\n"),
-            ("only list element", "let value=[", "\n]\n"),
-            ("first list element", "let value=[", "\n,'b']\n"),
-            ("last list element", "let value=['a',", "\n]\n"),
-            ("nested list", "let value=[[", "\n]]\n"),
-            ("first call argument", "let value=concat(", "\n,'b')\n"),
-            ("last call argument", "let value=concat('a',", "\n)\n"),
-            ("only call argument", "let value=upper(", "\n)\n"),
-            ("call argument in list", "let value=[upper(", "\n)]\n"),
-            ("before ??", "let value=", "\n?? 'fallback'\n"),
-            ("before |>", "let value=", "\n|> upper()\n"),
-            ("before +", "let value=", "\n+ 1\n"),
-            ("before -", "let value=", "\n- 1\n"),
-            ("before *", "let value=", "\n* 2\n"),
-            ("before /", "let value=", "\n/ 2\n"),
-            ("before %", "let value=", "\n% 2\n"),
-            ("parenthesised", "let value=(", "\n)\n"),
-            ("postfix index", "let value=(", "\n)[0]\n"),
-            ("postfix field", "let value=(", "\n).field\n"),
-            ("function result", "fn message(){", "\n}\n"),
-            ("if result", "let value=if true{", "\n}else{'fallback'}\n"),
+            (
+                "attribute value",
+                "let r=mock.test.resource{name=",
+                "\n}\n",
+                true,
+            ),
+            ("let value", "let value=", "\n", true),
+            ("map value", "let value={key=", "\n}\n", true),
+            ("only list element", "let value=[", "\n]\n", true),
+            ("first list element", "let value=[", "\n,'b']\n", true),
+            ("last list element", "let value=['a',", "\n]\n", true),
+            ("nested list", "let value=[[", "\n]]\n", true),
+            (
+                "first call argument",
+                "let value=concat(",
+                "\n,'b')\n",
+                true,
+            ),
+            ("last call argument", "let value=concat('a',", "\n)\n", true),
+            ("only call argument", "let value=upper(", "\n)\n", true),
+            ("call argument in list", "let value=[upper(", "\n)]\n", true),
+            ("before ??", "let value=", "\n?? 'fallback'\n", true),
+            ("before |>", "let value=", "\n|> upper()\n", true),
+            ("before +", "let value=", "\n+ 1\n", true),
+            ("before -", "let value=", "\n- 1\n", true),
+            ("before *", "let value=", "\n* 2\n", true),
+            ("before /", "let value=", "\n/ 2\n", true),
+            ("before %", "let value=", "\n% 2\n", true),
+            ("parenthesised", "let value=(", "\n)\n", true),
+            ("postfix index", "let value=(", "\n)[0]\n", true),
+            ("postfix field", "let value=(", "\n).field\n", true),
+            ("function result", "fn message(){", "\n}\n", true),
+            (
+                "if result",
+                "let value=if true{",
+                "\n}else{'fallback'}\n",
+                true,
+            ),
             (
                 "fn parameter default",
                 "fn message(value: String=",
                 "\n){value}\n",
+                true,
             ),
-            ("arguments default", "arguments{value: String=", "\n}\n"),
+            (
+                "arguments default",
+                "arguments{value: String=",
+                "\n}\n",
+                true,
+            ),
             (
                 "arguments block default",
                 "arguments{value: String{default=",
                 "\n}}\n",
+                true,
             ),
-            ("exports value", "exports{value=", "\n}\n"),
-            ("require message", "arguments{require true,", "\n}\n"),
+            ("exports value", "exports{value=", "\n}\n", true),
+            ("require message", "arguments{require true,", "\n}\n", true),
             (
                 "own-line comment before comma",
                 "let value=[",
                 "\n# before comma\n,'b']\n",
+                true,
             ),
-            ("comma then comment", "let value=[", "\n, # c\n'b']\n"),
+            ("comma then comment", "let value=[", "\n, # c\n'b']\n", true),
+            ("after a line comment", "let value= # why\n", "\n", true),
+            (
+                "list item after a line-comment item",
+                "let value=['a', # why\n",
+                "\n]\n",
+                true,
+            ),
+            (
+                "call argument in a sorted multi-line list with the comment item last",
+                "mock.test.resource{directives{depends_on=[\nupper(\n",
+                "\n), /* it's */ a]\n}}\n",
+                true,
+            ),
+            (
+                "call argument in a sorted multi-line list with the comment item first",
+                "mock.test.resource{directives{depends_on=[\n/* it's */ a, upper(\n",
+                "\n)]\n}}\n",
+                true,
+            ),
+            (
+                "map value inside a sorted inline list",
+                "mock.test.resource{directives{depends_on=[{key=",
+                "\n}, /* it's */ a]\n}}\n",
+                true,
+            ),
             (
                 "inside an interpolation of a multi-line double-quoted string",
                 "let value=\"a ${upper(\n",
                 "\n)} z\"\n",
+                true,
             ),
             (
                 "inside a multi-line single-quoted string",
                 "let value='a\n",
                 "\n'\n",
+                true,
             ),
             (
                 "after a block comment with an apostrophe",
                 "let value=/* it's */\n",
                 "\n",
+                false,
             ),
             (
                 "after a block comment with a double quote",
                 "let value=/* say \" */\n",
                 "\n",
+                false,
             ),
             (
                 "after a block comment with a hash",
                 "let value=/* #1 */\n",
                 "\n",
+                false,
             ),
             (
                 "after a block comment with slashes",
                 "let value=/* see http://a.b */\n",
                 "\n",
+                false,
+            ),
+            (
+                "after a block comment in the entry head",
+                "let r=mock.test.resource{name /* #1 */=\n",
+                "\n}\n",
+                false,
             ),
             (
                 "after a multi-line string argument",
                 "let value=replace('a\nb',\n",
                 "\n,'c')\n",
+                false,
             ),
             (
                 "after a multi-line string map key",
                 "let value={'k\nk'=\n",
                 "\n}\n",
+                false,
             ),
             (
                 "buffered list after a multi-line string argument",
                 "let value=f('a\nb',[\n",
                 "\n])\n",
-            ),
-            (
-                "buffered list opener on the multi-line string's tail line",
-                "let value=f('a\nb',[",
-                "\n])\n",
+                true,
             ),
             (
                 "single-line list after an earlier item's apostrophe comment",
                 "let value=[/* it's */ 'p',upper(\n",
                 "\n)]\n",
+                false,
             ),
             (
                 "single-line list after an earlier multi-line string item",
                 "let value=['a\nb',upper(\n",
                 "\n)]\n",
+                false,
             ),
             (
                 "single-line list after a multi-line string before the list",
                 "let value=f('a\nb',[upper(\n",
                 "\n)])\n",
+                false,
+            ),
+            (
+                "single-line list after an apostrophe comment before the list",
+                "let value=/* it's */\n[upper(\n",
+                "\n)]\n",
+                false,
+            ),
+            (
+                "single-line list after a URL comment before the list",
+                "let value=/* see http://a.b */\n[upper(\n",
+                "\n)]\n",
+                false,
+            ),
+            (
+                "nested list after an inner item's apostrophe comment",
+                "let value=[[/* it's */ 'p', upper(\n",
+                "\n)]]\n",
+                false,
+            ),
+            (
+                "nested list after an outer item's apostrophe comment",
+                "let value=[/* it's */ ['p', upper(\n",
+                "\n)]]\n",
+                false,
+            ),
+            (
+                "list operand after an apostrophe comment before the list",
+                "let value=/* it's */\n[",
+                "\n ?? 'b']\n",
+                false,
+            ),
+            (
+                "list operand after an earlier item's apostrophe comment in a call",
+                "let value=[f(1, /* it's */\n2), ",
+                "\n ?? 'b']\n",
+                false,
+            ),
+            (
+                "call argument in a sorted inline list with the comment item last",
+                "mock.test.resource{directives{depends_on=[upper(\n",
+                "\n), /* it's */ a]\n}}\n",
+                false,
+            ),
+            (
+                "call argument in a sorted inline list with the comment item first",
+                "mock.test.resource{directives{depends_on=[/* it's */ a, upper(\n",
+                "\n)]\n}}\n",
+                false,
+            ),
+            (
+                "only call argument in a sorted inline list",
+                "mock.test.resource{directives{depends_on=[upper(\n",
+                "\n)]\n}}\n",
+                false,
             ),
         ];
         let kinds = [
@@ -2041,12 +2200,15 @@ require limit/2%3==1,"invalid" }
             ("hash", "# body\nline # literal\n"),
             ("trailing spaces", "line1  \nline2 \t\n"),
             ("quotes", "'single' and \"double\"\n"),
+            ("backslashes", "path\\to\\\\file\n"),
             ("interpolation", "${name}\n"),
+            ("backslash before interpolation", "\\${name}\n"),
             ("blank lines", "\nline\n \t\n"),
+            ("trailing blank lines", "line\n\n\n"),
         ];
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
-        for (position, prefix, suffix) in positions {
+        for (position, prefix, suffix, keep_heredoc) in positions {
             for (opener, indent) in kinds {
                 for (body_name, body) in bodies {
                     let body: String = body
@@ -2062,19 +2224,21 @@ require limit/2%3==1,"invalid" }
                     let expected_rejection = match (position, body_name) {
                         (
                             "inside a multi-line single-quoted string",
-                            "two lines" | "hash" | "trailing spaces" | "blank lines",
+                            "two lines"
+                            | "hash"
+                            | "trailing spaces"
+                            | "blank lines"
+                            | "trailing blank lines",
                         ) => Some("the placeholder introduces a disallowed \\n escape"),
                         ("inside a multi-line single-quoted string", "quotes") => {
                             Some("the placeholder's apostrophes terminate the enclosing string")
                         }
-                        ("inside a multi-line single-quoted string", "interpolation")
-                            if matches!(opener, "<<'EOT'" | "<<-'EOT'") =>
-                        {
+                        (
+                            "inside a multi-line single-quoted string",
+                            "interpolation" | "backslash before interpolation",
+                        ) if matches!(opener, "<<'EOT'" | "<<-'EOT'") => {
                             Some("the literal placeholder introduces a disallowed \\$ escape")
                         }
-                        ("buffered list opener on the multi-line string's tail line", _) => Some(
-                            "the tail line's closing quote hides the opener from line-scoped discovery",
-                        ),
                         _ => None,
                     };
                     match canonical_string_texts(&source) {
@@ -2083,7 +2247,7 @@ require limit/2%3==1,"invalid" }
                                 expected_rejection.is_none(),
                                 "{case}: canonical parser now accepts this case; remove its expected rejection"
                             );
-                            accepted.push((case, source, authored, values));
+                            accepted.push((case, source, authored, values, keep_heredoc));
                         }
                         Err(error) => {
                             let reason = expected_rejection.unwrap_or_else(|| {
@@ -2096,29 +2260,37 @@ require limit/2%3==1,"invalid" }
             }
         }
         assert_eq!(
-            accepted.len() + rejected.len(),
-            positions.len() * kinds.len() * bodies.len(),
-            "canonical parser rejected table cases:\n{}",
-            rejected.join("\n")
-        );
-        assert_eq!(
             rejected.len(),
-            54,
-            "expected only the documented single-quoted string and tail-line opener rejections:\n{}",
+            28,
+            "expected only the documented single-quoted string rejections:\n{}",
             rejected.join("\n")
         );
-        for (case, source, authored, before) in accepted {
+        for (case, source, authored, before, keep_heredoc) in accepted {
             let config = FormatConfig::default();
             let actual = format(&source, &config).unwrap_or_else(|e| panic!("{case}: {e}"));
             let after = canonical_string_texts(&actual)
                 .unwrap_or_else(|e| panic!("{case}: output must parse:\n{actual}\n{e}"));
+            // Compare the entire decoded values, including trailing newlines
+            // and spaces. The newline before the marker is not in the value.
             assert_eq!(after, before, "{case}: string values changed\n{actual}");
-            assert!(
-                actual.contains(&authored),
-                "{case}: heredoc changed\n{actual}"
+            assert_eq!(
+                canonical_string_interpolations(&actual).unwrap(),
+                canonical_string_interpolations(&source).unwrap(),
+                "{case}: string interpolation changed\n{actual}"
             );
             assert_eq!(format(&actual, &config).unwrap(), actual, "{case}");
             let preprocessed = crate::heredoc::preprocess_heredocs(&actual).unwrap();
+            assert_eq!(
+                preprocessed.heredoc_count(),
+                usize::from(keep_heredoc),
+                "{case}: unexpected heredoc/string form\n{actual}"
+            );
+            if keep_heredoc {
+                assert!(
+                    actual.contains(&authored),
+                    "{case}: authored heredoc changed\n{actual}"
+                );
+            }
             assert!(
                 preprocessed
                     .transformed_source()
