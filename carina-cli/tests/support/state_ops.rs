@@ -101,16 +101,42 @@ impl Scenario {
     }
 
     pub(super) fn carina_with_strings(&self, args: &[&str], strings: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
+        self.command(args)
+            .env("CARINA_MOCK_GENERATED_STRINGS", strings)
+            .output()
+            .expect("run carina")
+    }
+
+    pub(super) fn carina_with_modes(&self, args: &[&str], create: &str, resume: &str) -> Output {
+        self.carina_with_modes_and_env(args, create, resume, &[])
+    }
+
+    pub(super) fn carina_with_modes_and_env(
+        &self,
+        args: &[&str],
+        create: &str,
+        resume: &str,
+        env: &[(&str, &str)],
+    ) -> Output {
+        self.command(args)
+            .env("CARINA_MOCK_CREATE_MODE", create)
+            .env("CARINA_MOCK_RESUME_MODE", resume)
+            .envs(env.iter().copied())
+            .output()
+            .expect("run carina with create/resume modes")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        command
             .current_dir(&self.project)
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
             .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
             .env("CARINA_MOCK_OP_LOG", &self.operation_log)
-            .env("CARINA_MOCK_GENERATED_STRINGS", strings)
-            .args(args)
-            .output()
-            .expect("run carina")
+            .env("CARINA_MOCK_GENERATED_STRINGS", GENERATED_STRINGS)
+            .args(args);
+        command
     }
 
     pub(super) fn deferred_loop(&self, shape: LoopShape) {
@@ -166,7 +192,7 @@ impl Scenario {
         );
         assert_success(
             "create external object to import",
-            &seed.carina(&["apply", ".", "--auto-approve"]),
+            &seed.carina_with_modes(&["apply", ".", "--auto-approve"], "success", "unchanged"),
         );
         let identifier = identifier(row(&seed.state(), "external")).to_owned();
         fs::remove_file(seed.project.join("carina.state.json"))

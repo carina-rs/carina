@@ -49,7 +49,9 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
 
     for err in errors {
         match &err.kind {
-            PlanErrorKind::PreventDestroy { .. } => prevent_destroy_count += 1,
+            PlanErrorKind::PreventDestroy { .. } | PlanErrorKind::DeclaredPreventDestroy(_) => {
+                prevent_destroy_count += 1
+            }
             PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::AttributeRemoval(_)
             | PlanErrorKind::InputRule { .. }
@@ -191,6 +193,57 @@ mod tests {
 
         assert_eq!(
             summary,
+            "1 resource(s) are protected from destruction and cannot be deleted or replaced"
+        );
+    }
+
+    #[test]
+    fn declaration_protection_counts_as_a_prevent_destroy_error() {
+        use carina_core::differ::Orphan;
+        use carina_core::effect::{AddressedMoves, ResolvedMovePairs};
+        use carina_core::parser::DeferredForExpression;
+        use carina_core::resource::{
+            Current, NoPlaceholder, PersistedDirectives, ResolvedResourceId, Resource, State,
+        };
+        use carina_core::row_protection::{DeclaredProtections, RowDeletionProtection};
+        use carina_core::schema::SchemaRegistry;
+
+        let mut declaration =
+            Resource::with_provider("mock", "test.resource", "example", Some("east".to_owned()));
+        declaration.directives.set_prevent_destroy(true);
+        let protections = DeclaredProtections::new(
+            &[declaration],
+            std::iter::empty::<&DeferredForExpression>(),
+            &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
+            &carina_core::identifier::OtherInstanceMatches::empty(),
+            &SchemaRegistry::new(),
+        );
+        let Current::Present(present) = Current::from_state(
+            State::<NoPlaceholder>::existing(
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "example",
+                    None,
+                )
+                .into_inner(),
+                [],
+            )
+            .with_identifier("example-id"),
+        ) else {
+            panic!("the fixture must have a present persisted row");
+        };
+        let orphan = Orphan::present(present, None, PersistedDirectives::default());
+        let Err(RowDeletionProtection::Declared(protection)) =
+            protections.deletion_permit(&orphan, &SchemaRegistry::new())
+        else {
+            panic!("the declaration on east must protect the default-instance orphan");
+        };
+        let plan = plan_with_errors(vec![error(PlanErrorKind::DeclaredPreventDestroy(
+            protection,
+        ))]);
+        assert_eq!(
+            abort_summary(crate::output_style::ColorMode::Plain, &plan),
             "1 resource(s) are protected from destruction and cannot be deleted or replaced"
         );
     }

@@ -35,6 +35,7 @@ use carina_core::provider_call_time::{ProviderCallTime, measure};
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, ResolvedResourceId, State, Value};
 use carina_core::resource::{Current, PreventDestroySource, ResourceId};
+use carina_core::row_protection::{DeclaredProtections, ProtectionContext, RowDeletionProtection};
 #[cfg(test)]
 use carina_core::shutdown::testing::TestShutdownTrigger;
 use carina_core::shutdown::{
@@ -525,8 +526,24 @@ validated_config.provider_plan())
     )?;
     let validated_config = validated_config.resolve_graph(state_file.as_ref())?;
     let (ctx, destroy_graph) = validated_config.context_and_resources();
+    let identity_providers = crate::wiring::read_only_identity_provider_configs(
+        provider_inputs.configs(), &destroy_graph.configuration().providers,
+    );
+    let other_instance_matches = crate::wiring::detect_other_instance_matches(
+        crate::wiring::AnonymousMoveDetectionInputs {
+            ctx,
+            comparison: &provider,
+            resources: &destroy_graph.configuration().resources,
+            data_sources: &destroy_graph.configuration().data_sources,
+            providers: &identity_providers,
+            state_file: state_file.as_ref(),
+            moved_pairs: &moved_pairs,
+            state_block_claims,
+        },
+    )?;
     let row_configuration = StateRowConfiguration::resolve(
-        destroy_graph, &moved_pairs, &detected_resources.destroy_row_addresses(), ctx.schemas(),
+        destroy_graph, &moved_pairs, &other_instance_matches,
+        &detected_resources.destroy_row_addresses(), ctx.schemas(),
     )?;
     let (destroy_rows, removed_rows) = detected_resources.into_destroy_rows(&row_configuration);
 
@@ -655,26 +672,22 @@ validated_config.provider_plan())
         let current = managed_current
             .get(id.as_resolved().as_inner())
             .expect("every destroy row has a current observation");
-        match (current, row.protection(ctx.schemas()).filter(|_| !force)) {
-            (Current::Absent(_), _) => {}
-            (
-                Current::Present(_)
-                | Current::CreateInFlight(_)
-                | Current::CreateOutcomeUnknown(_)
-                | Current::MissingIdentifier(_),
-                Some(source),
-            ) => prevent_destroy_resources.push((id, source)),
-            (
-                Current::Present(_)
-                | Current::CreateInFlight(_)
-                | Current::CreateOutcomeUnknown(_)
-                | Current::MissingIdentifier(_),
-                None,
-            ) => rows_to_destroy.push((id, row)),
+        if matches!(current, Current::Absent(_)) {
+            continue;
+        }
+        let permit = if force {
+            Ok(DeclaredProtections::force_delete(id.as_resolved()))
+        } else {
+            let orphan = row.refreshable().as_orphan();
+            row_configuration.deletion_permit(orphan, ctx.schemas())
+        };
+        match permit {
+            Ok(permit) => rows_to_destroy.push((permit, row)),
+            Err(protection) => prevent_destroy_resources.push((id, protection)),
         }
     }
     rows_to_destroy.sort_by_cached_key(|(_, row)| row.sort_name());
-    let targets: DestroyTargets = rows_to_destroy.into_iter().map(|(id, _)| id.clone()).collect();
+    let targets: DestroyTargets = rows_to_destroy.into_iter().map(|(permit, _)| permit).collect();
 
     // A read keyed by the exact persisted row address may canonicalize its
     // identifier. The planning copy preserves the persisted routing instance;
@@ -819,13 +832,16 @@ validated_config.provider_plan())
                 .bold(color_mode)
         );
         let failure_progress = ProgressBackend::<()>::new(color_mode, ProgressSink::Human);
-        for (id, _source) in &prevent_destroy_resources {
+        for (id, protection) in &prevent_destroy_resources {
             failure_progress.failed_line(FailedOutcome::summary(id.to_string()));
+            if let RowDeletionProtection::Declared(protection) = protection {
+                println!("  {}", protection.message(ProtectionContext::Destroy, &base_dir.source_label()));
+            }
         }
         println!();
         if prevent_destroy_resources
             .iter()
-            .any(|(_resource, source)| *source == PreventDestroySource::ExplicitDirective)
+            .any(|(_resource, protection)| protection.resolved_source() == Some(PreventDestroySource::ExplicitDirective))
         {
             println!(
                 "{}",
@@ -834,7 +850,7 @@ validated_config.provider_plan())
         }
         if prevent_destroy_resources
             .iter()
-            .any(|(_resource, source)| *source == PreventDestroySource::SchemaDefault)
+            .any(|(_resource, protection)| protection.resolved_source() == Some(PreventDestroySource::SchemaDefault))
         {
             println!(
                 "{}",
@@ -1788,18 +1804,19 @@ fn build_destroy_delete_effects(
         &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
             carina_core::effect::AddressedMoves::preserve_addresses(&[]),
         ),
+        &carina_core::identifier::OtherInstanceMatches::empty(),
         &rows.iter().map(StateRowAddress::from_row).collect(),
         &schemas,
     )
     .unwrap();
     let targets = rows
         .iter()
-        .map(StateRowAddress::from_row)
-        .filter(|id| {
+        .filter(|row| {
             resources
                 .iter()
-                .any(|resource| &resource.id == id.as_resolved().as_inner())
+                .any(|resource| &resource.id == row.resolved_id().as_inner())
         })
+        .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
         .collect();
     carina_core::planning_state::build_destroy_delete_effects(
         &targets,
@@ -3864,7 +3881,14 @@ mod tests {
                 .display_with_project_dir(std::path::Path::new("."))
                 .to_string();
             assert!(message.contains(&expected_id.to_string()), "{message}");
-            assert!(message.contains("run apply first"), "{message}");
+            assert!(
+                message.contains("to try to resume it: run apply, then destroy again"),
+                "{message}"
+            );
+            assert!(
+                message.contains("add a `removed` block for it (the definition can stay)"),
+                "{message}"
+            );
         }
     }
 

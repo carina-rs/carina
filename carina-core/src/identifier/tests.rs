@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod move_authority;
+mod other_instance;
 
 type LoopValue = crate::resource::Value<LoopSlot>;
 type LoopConcreteValue = crate::resource::ConcreteValue<LoopSlot>;
@@ -248,6 +249,7 @@ fn detect_legacy_loop_moves_for_test(
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_state_by_type,
@@ -415,6 +417,7 @@ fn try_reconcile_anonymous_identifiers(
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_screened_state_by_type,
@@ -4637,6 +4640,7 @@ fn reconcile_complete_declared_identity_rejects_multiple_legacy_state_matches() 
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &find_state_by_type,
@@ -5383,6 +5387,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &simhash_comparison_provider,
         &|provider, resource_type| {
@@ -5446,6 +5451,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &create_only_comparison_provider,
         &|provider, resource_type| {
@@ -5517,6 +5523,7 @@ fn test_reconcile_skips_desired_name_claimed_by_moved_to() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {
@@ -8306,6 +8313,7 @@ fn test_reconcile_skips_state_entry_claimed_by_removed_from() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {
@@ -8387,6 +8395,7 @@ fn test_reconcile_existing_removed_from_identity_does_not_repoint_to_orphan() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {

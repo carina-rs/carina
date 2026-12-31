@@ -9,6 +9,7 @@ use crate::resource::{
     AbsoluteBindingAddress, Current, DeposedKey, ModuleSource, PersistedDirectives,
     ResolvedDependencies, ResolvedResourceId, ResourceId, SnapshotValue, StateDestroyDependencies,
 };
+use crate::row_protection::DeletableRow;
 use crate::schema::SchemaRegistry;
 use crate::state_row_configuration::{StateRowAddress, StateRowConfiguration};
 use indexmap::IndexSet;
@@ -77,7 +78,8 @@ impl PlanningStateRows {
 }
 
 impl PlanningStateRow {
-    pub(crate) fn resolved_id(&self) -> &ResolvedResourceId {
+    /// The exact persisted address, including its provider instance.
+    pub fn resolved_id(&self) -> &ResolvedResourceId {
         &self.id
     }
 
@@ -161,7 +163,7 @@ pub struct DestroyPlan<S = ModuleSource> {
     pub(crate) kept_targets: KeptDestroyTargets,
 }
 
-/// Unique state-row addresses in destroy selection order.
+/// Permitted persisted rows in destroy selection order.
 ///
 /// ```compile_fail,E0277
 /// use carina_core::{planning_state::DestroyTargets, resource::ResolvedResourceId};
@@ -169,10 +171,17 @@ pub struct DestroyPlan<S = ModuleSource> {
 ///     [declared].into_iter().collect()
 /// }
 /// ```
-pub struct DestroyTargets(IndexSet<StateRowAddress>);
+///
+/// ```compile_fail,E0277
+/// use carina_core::{planning_state::DestroyTargets, state_row_configuration::StateRowAddress};
+/// fn bypass_judgement(row: StateRowAddress) -> DestroyTargets {
+///     [row].into_iter().collect()
+/// }
+/// ```
+pub struct DestroyTargets(IndexSet<DeletableRow>);
 
-impl FromIterator<StateRowAddress> for DestroyTargets {
-    fn from_iter<T: IntoIterator<Item = StateRowAddress>>(targets: T) -> Self {
+impl FromIterator<DeletableRow> for DestroyTargets {
+    fn from_iter<T: IntoIterator<Item = DeletableRow>>(targets: T) -> Self {
         Self(targets.into_iter().collect())
     }
 }
@@ -211,7 +220,11 @@ impl DestroyPlan {
                 });
             }
         }
-        let destroyed_ids = targets.0.iter().cloned().collect::<HashSet<_>>();
+        let destroyed_ids = targets
+            .0
+            .iter()
+            .map(|permit| StateRowAddress::from_resolved(permit.as_resolved().clone()))
+            .collect::<HashSet<_>>();
         let kept_targets = configuration.kept_targets(&destroyed_ids, rows);
         let (effects, errors) = destroy_delete_effects(&targets, current, rows, configuration);
         if !errors.is_empty() {
@@ -307,7 +320,7 @@ fn destroy_delete_effects(
                 continue;
             }
         };
-        delete_effects.push(configuration.delete_effect(row, identifier));
+        delete_effects.push(configuration.delete_effect(target, row, identifier));
     }
     for row in rows.iter() {
         let (effects, row_errors) = deposed_delete_effects_for_row(row, &[]);
@@ -485,6 +498,7 @@ impl StatePlanEdits for Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::row_protection::DeclaredProtections;
     use std::collections::BTreeSet;
 
     fn applied_rows(resource: &Resource) -> PlanningStateRows {
@@ -517,8 +531,8 @@ mod tests {
             .with_identifier("persisted-id");
         let plan = DestroyPlan::from_state(
             [
-                StateRowAddress::from_row(&rows[0]),
-                StateRowAddress::from_row(&rows[0]),
+                DeclaredProtections::force_delete(rows[0].resolved_id()),
+                DeclaredProtections::force_delete(rows[0].resolved_id()),
             ]
             .into_iter()
             .collect(),
@@ -529,6 +543,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -556,7 +571,9 @@ mod tests {
         let state = crate::resource::SnapshotState::existing(resource.id.clone(), HashMap::new())
             .with_identifier("other-physical-id");
         let result = DestroyPlan::from_state(
-            rows.iter().map(StateRowAddress::from_row).collect(),
+            rows.iter()
+                .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
+                .collect(),
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
             &StateRowConfiguration::resolve(
@@ -564,6 +581,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -594,7 +612,9 @@ mod tests {
         let state = crate::resource::SnapshotState::existing(resource.id.clone(), HashMap::new())
             .with_identifier("persisted-id");
         let plan = DestroyPlan::from_state(
-            rows.iter().map(StateRowAddress::from_row).collect(),
+            rows.iter()
+                .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
+                .collect(),
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
             &StateRowConfiguration::resolve(
@@ -602,6 +622,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -653,7 +674,7 @@ mod tests {
         let result = DestroyPlan::from_state(
             applied_rows(&resource)
                 .iter()
-                .map(StateRowAddress::from_row)
+                .map(|row| DeclaredProtections::force_delete(row.resolved_id()))
                 .collect(),
             &current,
             &Default::default(),
@@ -662,6 +683,7 @@ mod tests {
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
                 ),
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &BTreeSet::new(),
                 &SchemaRegistry::new(),
             )

@@ -1399,6 +1399,12 @@ impl<T, B: BindingAddress> LoopDirective<T, B> {
 }
 
 impl<B: BindingAddress> Directives<B, LoopSlot> {
+    /// Unlike runtime settings, a retained template can have a per-element
+    /// expression. Destruction policy must explicitly handle that uncertainty.
+    pub(crate) fn template_prevent_destroy_setting(&self) -> &LoopDirective<PreventDestroy, B> {
+        &self.prevent_destroy
+    }
+
     fn validate_known_elements(
         &self,
         resource: &ResourceId,

@@ -489,6 +489,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             provider,
             provider_configs,
             state_file,
+            state_block_claims,
             resolved_state_block_targets,
             missing_retirements,
             ..
@@ -512,6 +513,16 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             deferred_create_targets,
             &data_source_values,
         );
+        let other_instance_matches = detect_other_instance_matches(AnonymousMoveDetectionInputs {
+            ctx: context,
+            comparison: provider,
+            resources: resolved_views.resources(),
+            data_sources: &data_sources_for_plan,
+            providers: provider_configs,
+            state_file: state_file.as_ref(),
+            moved_pairs: &addressed.moved_pairs,
+            state_block_claims,
+        })?;
         let prepared = reference_preparation
             .plan_with_cascades(
                 &final_inputs,
@@ -524,6 +535,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                 &addressed.prev_explicit,
                 &resolved_wait_bindings,
                 &outcome_unknown_import_replacements,
+                &other_instance_matches,
             )
             .await?;
         let final_desired = prepare_post_expansion_inputs(final_inputs.inputs(), &prepared);

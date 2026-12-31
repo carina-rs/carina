@@ -139,6 +139,7 @@ fn legacy_loop_candidates_require_same_provider_and_type() {
                     provider_context: &crate::parser::ProviderContext::new(
                         crate::EnvironmentSnapshot::empty(),
                     ),
+                    instance_matching: InstanceMatching::Same,
                 },
                 &comparison_provider,
                 &|provider, resource_type| {

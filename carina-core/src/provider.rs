@@ -4430,7 +4430,12 @@ impl<W> InFlightCreate<W> {
 
     pub(crate) fn post_error_note(&self) -> DiagnosticText {
         // Core cannot tell whether the provider can still resume, so this note makes no promise.
-        "unfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed, follow the steps in that error".into()
+        let address = crate::plan::state_block_address(self.id());
+        let resource_type = self.id().display_type();
+        let cleanup = crate::plan::REMOVED_OLD_GENERATION_CLEANUP;
+        DiagnosticText::new(format!(
+            "unfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed: 1) check whether the cloud resource that this create requested exists (in a replacement, the old one exists too; never import that one); 2) give the definition a new `let` name and update the references to it; 3) add removed {{ from = {address} }}, {cleanup}; 4) if the requested resource exists, add import {{ to = {resource_type} \"<new address>\" id = \"…\" }}; 5) run plan, and if it would delete anything you still need, such as other children of the same loop or other calls of the same module, add `moved` blocks for them; 6) apply, and if a resource that reads it fails, apply again. Do not take the definition out instead: the plan can then delete existing resources that read it. See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create"
+        ))
     }
 
     pub fn id(&self) -> &ResourceId {
@@ -13464,6 +13469,46 @@ mod tests {
         assert_eq!(
             identified.post_error_note(),
             "test reported identifier 'widget-id' but the resource could not be observed; recorded in state so the next plan re-checks it\n  reason: read failed\n  request id: req-123\n  retry later"
+        );
+    }
+
+    #[test]
+    fn in_flight_post_error_note_quotes_address_and_fits_diagnostic_budget() {
+        let id = ResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            r#"old "bucket"\name"#,
+            None,
+        );
+        let pending = CreateAttempt::new(id).0.pending(
+            PendingToken::new("pending"),
+            Sent::AllRequestAttributes,
+            1,
+        );
+        let note = InFlightCreate::from_pending(pending).post_error_note();
+        assert!(
+            note.contains(r#"removed { from = mock.test.resource "old \"bucket\"\\name" }"#),
+            "{note}"
+        );
+        assert!(
+            note.contains(r#"import { to = mock.test.resource "<new address>" id = "…" }"#),
+            "{note}"
+        );
+        assert!(note.len() <= crate::provider_text::MAX_PROVIDER_TEXT_BYTES);
+        assert!(note.ends_with("See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create"), "{note}");
+        let (url, fragment) = note.rsplit_once(' ').unwrap().1.split_once('#').unwrap();
+        let guide = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../site/src/content/guides/state-management.md");
+        let file_stem = guide.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(url, format!("https://carina-rs.dev/guides/{file_stem}/"));
+        let guide = std::fs::read_to_string(guide).unwrap();
+        assert_eq!(
+            guide
+                .lines()
+                .filter_map(|line| line.strip_prefix("## "))
+                .filter(|heading| heading.to_lowercase().replace(' ', "-") == fragment)
+                .count(),
+            1
         );
     }
 

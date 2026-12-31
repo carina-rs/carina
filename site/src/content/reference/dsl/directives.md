@@ -133,6 +133,85 @@ protection for a removed resource also requires that resource's provider
 schema to be available. If the schema is unavailable, an unspecified removed
 resource is not protected by the schema default.
 
+### Changing the provider instance
+
+`prevent_destroy` protects the existing resource even when the declaration now
+names another provider instance. `carina plan`, `carina apply` and
+`carina destroy` stop without deleting anything. To move the resource on purpose:
+
+1. Remove `prevent_destroy` and apply. This deletes the existing resource and
+   creates a new one on the other instance.
+2. Add `prevent_destroy` again and apply.
+
+If `prevent_destroy` was already applied, first change the provider instance
+back, remove `prevent_destroy` and apply. Then follow the two steps above.
+
+This also holds when the same change adds or removes `let`. Carina looks for the
+existing resource in the same way as when only `let` changes, by comparing
+attributes, and stops if it finds one. To keep the resource, change the provider
+instance back and apply: Carina then moves the resource to its new name. If the
+resource is a different one that you removed on purpose, follow the steps above
+to allow the deletion.
+
+Carina cannot always find the existing resource. If two resources match equally
+well, or the change also edits the attributes that identify it, the old resource
+is deleted. To avoid this, change `let` and the provider instance in separate
+applies.
+
+### Inside a `for` whose list is not known
+
+When the list of a `for` is known only at apply, `carina destroy` cannot expand
+the loop. With `let`, Carina recognizes the children by name (`cs[0]`):
+
+```crn
+let cs = for (_, x) in g.generated_strings {
+  mock.test.resource {
+    name = x
+    directives { prevent_destroy = true }
+  }
+}
+```
+
+Without `let`, `carina destroy` stops if state has a resource the loop may have
+created: one in the same module, of the same type, that no other declaration
+stands for. This can include a resource the loop did not create. In a nested
+module, every resource without `let` under the same outermost module call counts
+as the same module. You can:
+
+- run `carina apply` first. A resource the loop created is then recorded as
+  protected and stays. One that nothing declares any more is deleted by that
+  apply;
+- put `let` on the `for` and apply, with the same effect;
+- if another `for` without `let` created the resource, put `let` on that `for`
+  and apply;
+- remove `prevent_destroy` to allow the deletion.
+
+A `for` with `let` stops in the same way for resources that still have the name
+they got before you added the `let`. Run `carina apply` to move them to the new
+name.
+
+`carina plan` and `carina apply` stop under the same conditions when the change
+leaves the list unknown: it replaces the resource the list comes from, or adds
+that resource and the `for` together. To keep the resource, undo that change. To
+allow the deletion, remove `prevent_destroy`.
+
+If the `for` also names another provider instance than the resource, change the
+instance back before you follow any of these steps.
+
+If the value of `prevent_destroy` also comes from the list, for example
+`prevent_destroy = x.protect`, Carina does not know whether the child is
+protected and stops as well. Run `carina apply` first, so that the resolved
+value is recorded in state, or write `prevent_destroy = false` directly.
+`carina destroy --force` overrides all of these checks. If you replace a literal
+`false` that was already applied with such an expression, the new value takes
+effect with the next apply.
+
+Changing the `let` name without a `moved` block does not carry protection over:
+the resource under the old name is deleted unless its protection was applied
+before.
+
+### Values
+
 The three boolean directives (`prevent_destroy`, `create_before_destroy`, and
 `force_delete`) accept expressions that resolve to a boolean,
 including local `let` values, `Bool` module arguments, and loop variables.
@@ -190,7 +269,10 @@ binding, upstream, unknown, coalesce, and value-level `if` dependencies are vali
 Non-boolean values and expressions that remain deferred or unknown, such as
 resource output references, are validation errors. The error names the
 directive and its source location; Carina never substitutes a default for an
-unresolved expression.
+unresolved expression. A value computed from the current element of a `for`
+is the exception: when the list is known only at apply, the value is resolved
+when the loop expands. Until then `prevent_destroy` counts as protecting; see
+[Inside a `for` whose list is not known](#inside-a-for-whose-list-is-not-known).
 
 ## `ignore_changes`
 

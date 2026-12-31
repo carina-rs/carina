@@ -99,6 +99,7 @@ let rs = for x in producer.generated_strings {
         &HashMap::new(),
         &waits,
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()
