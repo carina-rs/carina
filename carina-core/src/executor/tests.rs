@@ -353,7 +353,7 @@ fn anonymous_deferred_collision_fixture_with_attribute(
             let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into())
                 .expect("fixture upstream graph");
             let (template, dependencies) = graph
-                .compile_deferred_for(raw_template.clone())
+                .compile_deferred_for(raw_template.clone(), &crate::schema::SchemaRegistry::new())
                 .expect("fixture loop dependency projection");
             let mut bindings = ResolvedBindings::default();
             bindings.set_with_completeness(
@@ -14881,7 +14881,9 @@ async fn review5_4283_unbound_loop_after_read_does_not_block_unrelated_replaceme
         .into(),
     )
     .unwrap();
-    let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+    let (template, dependencies) = graph
+        .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+        .unwrap();
     let mut plan = Plan::new();
     plan.add_delete(DeferredReplaceDelete {
         generation: EffectGeneration::Current,
@@ -15087,7 +15089,9 @@ async fn deposed_deferred_admission(coexisting: bool, absorbed: bool, bound: boo
             ..Default::default()
         };
         let graph = crate::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
-        let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+        let (template, dependencies) = graph
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+            .unwrap();
         crate::effect::DeferredCreatePayload::new(Box::new(template), dependencies)
     } else {
         crate::test_support::compiled_loop(Box::new(template))
@@ -15214,7 +15218,10 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
     };
     let graph = crate::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
     let (template, dependencies) = graph
-        .compile_deferred_for(validation_deferred_for_expression())
+        .compile_deferred_for(
+            validation_deferred_for_expression(),
+            &crate::schema::SchemaRegistry::new(),
+        )
         .unwrap();
     let deferred = Effect::DeferredReplace(Box::new(crate::effect::DeferredReplacePayload::new(
         NonEmptyDeletes::try_new(vec![old(0), old(1)]).unwrap(),

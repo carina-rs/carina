@@ -883,20 +883,14 @@ mod tests {
 
     #[test]
     fn live_templates_include_residual_creates_and_replacements() {
-        use carina_core::effect::{
-            DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes,
-        };
+        use carina_core::effect::{DeferredReplaceDelete, NonEmptyDeletes};
         use carina_core::parser::{DeferredForExpression, DeferredForTarget, ForBinding};
-        use carina_core::resource::{
-            AbsoluteBindingAddress, DeferredDependencyTemplate, LoopSlot, ModuleSource,
-            NoPlaceholder, absolute_binding_address_for_test,
-        };
+        use carina_core::resource::{LoopSlot, ModuleSource, absolute_binding_address_for_test};
 
-        fn template<D>(
+        fn template(
             binding: &str,
-            resource: Resource<ModuleSource, LoopSlot, AbsoluteBindingAddress, D>,
-        ) -> DeferredForExpression<ModuleSource, NoPlaceholder, LoopSlot, AbsoluteBindingAddress, D>
-        {
+            resource: Resource<ModuleSource, LoopSlot>,
+        ) -> DeferredForExpression {
             DeferredForExpression::new(
                 Some("main.crn".into()),
                 1,
@@ -913,16 +907,12 @@ mod tests {
         let residual = [template("residual", resource("residual"))];
         let mut plan = Plan::new();
         assert_eq!(super::live_deferred_for(&plan, &residual).len(), 1);
-        plan.add(Effect::DeferredCreate(DeferredCreatePayload::new(
-            Box::new(template(
-                "created",
-                resource("created").into_resolved_dependency_phase_for_test(),
-            )),
-            DeferredDependencyTemplate::empty_for_test(),
+        plan.add(Effect::DeferredCreate(crate::test_support::compiled_loop(
+            Box::new(template("created", resource("created"))),
         )));
         assert_eq!(super::live_deferred_for(&plan, &residual).len(), 2);
         plan.add(Effect::DeferredReplace(Box::new(
-            DeferredReplacePayload::new(
+            crate::test_support::compiled_replace(
                 NonEmptyDeletes::try_new(vec![DeferredReplaceDelete {
                     generation: EffectGeneration::Current,
                     previous_attributes: Default::default(),
@@ -935,11 +925,7 @@ mod tests {
                     blocked_by_updates: Default::default(),
                 }])
                 .unwrap(),
-                Box::new(template(
-                    "replaced",
-                    resource("replaced").into_resolved_dependency_phase_for_test(),
-                )),
-                DeferredDependencyTemplate::empty_for_test(),
+                Box::new(template("replaced", resource("replaced"))),
             ),
         )));
         assert_eq!(super::live_deferred_for(&plan, &residual).len(), 3);

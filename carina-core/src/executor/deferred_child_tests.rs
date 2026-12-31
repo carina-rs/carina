@@ -806,7 +806,10 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     )
     .unwrap();
     let (template, dependencies) = graph
-        .compile_deferred_for(takeover_template("validation_records"))
+        .compile_deferred_for(
+            takeover_template("validation_records"),
+            &crate::schema::SchemaRegistry::new(),
+        )
         .unwrap();
     let mut plan = Plan::new();
     plan.add(Effect::DeferredCreate(

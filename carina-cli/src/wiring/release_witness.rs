@@ -265,7 +265,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                 let (expanded_resources, expanded_graph) = graph.into_parts();
                 compositions = expanded_resources.parsed().compositions.clone();
                 let deferred_create_targets =
-                    deferred_create_targets.resolve_graph(&expanded_graph)?;
+                    deferred_create_targets.resolve_graph(&expanded_graph, context.schemas())?;
 
                 let reconciled_provider_states = provider_states_for(
                     &addressed.managed_current,

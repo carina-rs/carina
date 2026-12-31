@@ -1156,7 +1156,7 @@ fn deferred_validation_records_effect() -> Effect {
     let graph = carina_core::resolved_graph::resolve_expanded_graph(configuration.into())
         .expect("certificate fixture graph resolves");
     let (template, dependency_template) = graph
-        .compile_deferred_for(deferred)
+        .compile_deferred_for(deferred, &carina_core::schema::SchemaRegistry::new())
         .expect("deferred fixture references the certificate producer");
     Effect::DeferredCreate(carina_core::effect::DeferredCreatePayload::new(
         Box::new(template),

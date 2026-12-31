@@ -4240,6 +4240,7 @@ fn resolve_deferred_create_only_value(
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::MissingManagedAttribute { .. }
+            | crate::resolver::ResolutionError::ReferenceCycle { .. }
             | crate::resolver::ResolutionError::Knowledge(_)
             | crate::resolver::ResolutionError::AdmissionConstraints(_)
             | crate::resolver::ResolutionError::DeferredForExpansion(_)
