@@ -4091,6 +4091,37 @@ mod tests {
         )
     }
 
+    fn deferred_for_template_ignoring_comment() -> (
+        crate::parser::DeferredForExpression,
+        crate::schema::SchemaRegistry,
+    ) {
+        let mut template = deferred_for_template();
+        template.template_attributes_mut().insert(
+            "comment".into(),
+            Value::Concrete(ConcreteValue::String("managed comment".into()))
+                .into_placeholder_type(),
+        );
+        template.template_directives_mut().ignore_changes =
+            vec![crate::resource::ParsedIgnorePath::new(vec![
+                crate::resource::ParsedIgnorePathSegment::Attribute("comment".into()),
+            ])];
+        let mut schemas = crate::schema::SchemaRegistry::new();
+        schemas.insert(
+            "",
+            PatternResourceSchema::new("route53.Record")
+                .attribute(
+                    crate::schema::PatternAttributeSchema::optional(
+                        "comment",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        (template, schemas)
+    }
+
     fn deferred_for_producer() -> Resource {
         Resource::with_provider("mock", "test", "cert", None)
             .with_absolute_binding(absolute_binding("cert"))
@@ -4519,25 +4550,7 @@ mod tests {
 
     #[test]
     fn deferred_replace_preflight_preserves_compiled_ignore_changes() {
-        let mut template = deferred_for_template();
-        template.template_directives_mut().ignore_changes =
-            vec![crate::resource::ParsedIgnorePath::new(vec![
-                crate::resource::ParsedIgnorePathSegment::Attribute("comment".into()),
-            ])];
-        let mut schemas = crate::schema::SchemaRegistry::new();
-        schemas.insert(
-            "",
-            PatternResourceSchema::new("route53.Record")
-                .attribute(
-                    crate::schema::PatternAttributeSchema::optional(
-                        "comment",
-                        crate::schema::PatternAttributeType::string(),
-                    )
-                    .build(),
-                )
-                .validate()
-                .unwrap(),
-        );
+        let (template, schemas) = deferred_for_template_ignoring_comment();
         let graph = crate::resolved_graph::resolve_expanded_graph(
             crate::parser::ExpandedParsedFile {
                 resources: vec![deferred_for_producer()],
@@ -4559,25 +4572,7 @@ mod tests {
 
     #[test]
     fn deferred_ignore_changes_require_schemas_and_preserve_wire_bytes() {
-        let mut template = deferred_for_template();
-        template.template_directives_mut().ignore_changes =
-            vec![crate::resource::ParsedIgnorePath::new(vec![
-                crate::resource::ParsedIgnorePathSegment::Attribute("comment".into()),
-            ])];
-        let mut schemas = crate::schema::SchemaRegistry::new();
-        schemas.insert(
-            "",
-            PatternResourceSchema::new("route53.Record")
-                .attribute(
-                    crate::schema::PatternAttributeSchema::optional(
-                        "comment",
-                        crate::schema::PatternAttributeType::string(),
-                    )
-                    .build(),
-                )
-                .validate()
-                .unwrap(),
-        );
+        let (template, schemas) = deferred_for_template_ignoring_comment();
         let compiled = template.into_compiled(&schemas).unwrap();
         let template_json = serde_json::to_string(&compiled).unwrap();
         let error =
