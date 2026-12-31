@@ -104,7 +104,7 @@ impl Formatter<'_> {
             self.writer
                 .empty_list_comments_before(close.span.start, multiline);
         } else {
-            self.writer.begin_items();
+            self.writer.begin_items(if multiline { "" } else { ", " });
             for (index, item) in items.iter().enumerate() {
                 self.writer
                     .list_leading_before(item.child.start(), multiline);
@@ -135,7 +135,7 @@ impl Formatter<'_> {
                 });
                 self.writer.end_item(sort_key);
             }
-            self.writer.finish_items(if multiline { "" } else { ", " });
+            self.writer.finish_items();
             self.writer.list_leading_before(close.span.start, multiline);
         }
         if multiline {

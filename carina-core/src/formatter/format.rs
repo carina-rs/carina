@@ -1807,12 +1807,97 @@ require limit/2%3==1,"invalid" }
                 "let x = replace(<<E\none\ntwo\nE\n, /* it's */ 'c',\n<<E\nthree\nfour\nE\n)\n",
                 "let x = replace(<<E\none\ntwo\nE\n, /* it's */ 'c',\n  <<E\nthree\nfour\nE\n)\n",
             ),
-            // The marker's following newline is a direct gap in format_list,
-            // so the buffered element starts a line after joining its prefix.
+            // In this multi-line list, the marker's following newline is a
+            // direct gap, so the buffered element starts its own line.
             (
                 "buffered list heredoc after a multi-line string argument",
                 "let v = f('a\nb', [\n<<E\none\ntwo\nE\n])\n",
                 "let v = f('a\nb', [\n  <<E\none\ntwo\nE\n  ,\n])\n",
+            ),
+            (
+                "list heredoc after an earlier item's apostrophe comment, one-line body",
+                "let x = join(',', [/* it's */ 'p', upper(\n<<E\nbody\nE\n)])\n",
+                "let x = join(',', [/* it's */ 'p', upper(\n  <<E\nbody\nE\n)])\n",
+            ),
+            (
+                "list heredoc after an earlier item's apostrophe comment, two-line body",
+                "let x = join(',', [/* it's */ 'p', upper(\n<<E\none\ntwo\nE\n)])\n",
+                "let x = join(',', [/* it's */ 'p', upper(\n  <<E\none\ntwo\nE\n)])\n",
+            ),
+            (
+                "list heredoc after an earlier multi-line string item, one-line body",
+                "let x = join('-', ['a\nb', upper(\n<<E\none\nE\n)])\n",
+                "let x = join('-', ['a\nb', upper(\n  <<E\none\nE\n)])\n",
+            ),
+            (
+                "list heredoc after an earlier multi-line string item, two-line body",
+                "let x = join('-', ['a\nb', upper(\n<<E\none\ntwo\nE\n)])\n",
+                "let x = join('-', ['a\nb', upper(\n  <<E\none\ntwo\nE\n)])\n",
+            ),
+            (
+                "list heredoc after a multi-line string before the list, one-line body",
+                "let x = join('a\nb', [upper(\n<<E\none\nE\n)])\n",
+                "let x = join('a\nb', [upper(\n  <<E\none\nE\n)])\n",
+            ),
+            (
+                "list heredoc after a multi-line string before the list, two-line body",
+                "let x = join('a\nb', [upper(\n<<E\none\ntwo\nE\n)])\n",
+                "let x = join('a\nb', [upper(\n  <<E\none\ntwo\nE\n)])\n",
+            ),
+            (
+                "list heredoc after a URL comment before the list, one-line body",
+                "let x = /* see http://a.b */ [upper(\n<<E\none\nE\n)]\n",
+                "let x = /* see http://a.b */ [upper(\n  <<E\none\nE\n)]\n",
+            ),
+            (
+                "list heredoc after a URL comment before the list, two-line body",
+                "let x = /* see http://a.b */ [upper(\n<<E\none\ntwo\nE\n)]\n",
+                "let x = /* see http://a.b */ [upper(\n  <<E\none\ntwo\nE\n)]\n",
+            ),
+            (
+                "list heredoc after an apostrophe comment before the list, one-line body",
+                "let x = /* it's */\n[upper(\n<<E\none\nE\n)]\n",
+                "let x = /* it's */ [upper(\n  <<E\none\nE\n)]\n",
+            ),
+            (
+                "list heredoc after an apostrophe comment before the list, two-line body",
+                "let x = /* it's */\n[upper(\n<<E\none\ntwo\nE\n)]\n",
+                "let x = /* it's */ [upper(\n  <<E\none\ntwo\nE\n)]\n",
+            ),
+            (
+                "nested list heredoc after an inner item's apostrophe comment, one-line body",
+                "let x = [[/* it's */ 'p', upper(\n<<E\none\nE\n)]]\n",
+                "let x = [[/* it's */ 'p', upper(\n  <<E\none\nE\n)]]\n",
+            ),
+            (
+                "nested list heredoc after an inner item's apostrophe comment, two-line body",
+                "let x = [[/* it's */ 'p', upper(\n<<E\none\ntwo\nE\n)]]\n",
+                "let x = [[/* it's */ 'p', upper(\n  <<E\none\ntwo\nE\n)]]\n",
+            ),
+            (
+                "nested list heredoc after an outer item's apostrophe comment, one-line body",
+                "let x = [/* it's */ ['p', upper(\n<<E\none\nE\n)]]\n",
+                "let x = [/* it's */ ['p', upper(\n  <<E\none\nE\n)]]\n",
+            ),
+            (
+                "nested list heredoc after an outer item's apostrophe comment, two-line body",
+                "let x = [/* it's */ ['p', upper(\n<<E\none\ntwo\nE\n)]]\n",
+                "let x = [/* it's */ ['p', upper(\n  <<E\none\ntwo\nE\n)]]\n",
+            ),
+            (
+                "direct heredoc operand after a multi-line string item, one-line body",
+                "let x = [f('a\nb', 'one'),\n<<E\none\nE\n* 2]\n",
+                "let x = [\n  f('a\nb', 'one'),\n  <<E\none\nE\n  * 2,\n]\n",
+            ),
+            (
+                "direct heredoc operand after a multi-line string item, two-line body",
+                "let x = [f('a\nb', 'one'),\n<<E\none\ntwo\nE\n* 2]\n",
+                "let x = [\n  f('a\nb', 'one'),\n  <<E\none\ntwo\nE\n  * 2,\n]\n",
+            ),
+            (
+                "map heredoc preserves the enclosing list layout",
+                "let x = [{ key = <<E\none\ntwo\nE\n}]\n",
+                "let x = [{\n  key = <<E\none\ntwo\nE\n}]\n",
             ),
             (
                 "heredoc after a block comment with balanced quotes",
@@ -1926,6 +2011,21 @@ require limit/2%3==1,"invalid" }
                 "buffered list opener on the multi-line string's tail line",
                 "let value=f('a\nb',[",
                 "\n])\n",
+            ),
+            (
+                "single-line list after an earlier item's apostrophe comment",
+                "let value=[/* it's */ 'p',upper(\n",
+                "\n)]\n",
+            ),
+            (
+                "single-line list after an earlier multi-line string item",
+                "let value=['a\nb',upper(\n",
+                "\n)]\n",
+            ),
+            (
+                "single-line list after a multi-line string before the list",
+                "let value=f('a\nb',[upper(\n",
+                "\n)])\n",
             ),
         ];
         let kinds = [
