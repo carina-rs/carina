@@ -175,6 +175,11 @@ impl Formatter<'_> {
                 comma_end,
             });
             self.writer.indent();
+            if i > 0
+                && matches!(items[i - 1], CstChild::Node(previous) if previous.kind == NodeKind::LocalBinding)
+            {
+                self.after_let_start = Some(item.start());
+            }
             match item {
                 CstChild::Node(node) if Self::is_entry(node) => {
                     let unaligned = matches!(node.kind, NodeKind::LetBinding | NodeKind::LocalBinding)
