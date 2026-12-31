@@ -559,13 +559,20 @@ impl ResolvedStateRemovals {
 pub(super) struct AssembledState {
     state: StateFile,
     failures: Vec<StateRowFailure>,
+    mark: Option<carina_core::executor::MutationMark>,
+    skipped_retirements: Vec<super::managed_refresh::SkippedRetirement>,
 }
 
 impl AssembledState {
-    pub(super) fn without_failures(state: StateFile) -> Self {
+    pub(super) fn without_failures(
+        state: StateFile,
+        mark: Option<carina_core::executor::MutationMark>,
+    ) -> Self {
         Self {
             state,
             failures: Vec::new(),
+            mark,
+            skipped_retirements: Vec::new(),
         }
     }
 
@@ -579,6 +586,18 @@ impl AssembledState {
 
     pub(super) fn has_failures(&self) -> bool {
         !self.failures.is_empty()
+    }
+
+    pub(super) fn covered_mutations(&self) -> Option<&carina_core::executor::MutationMark> {
+        if self.has_failures() || !self.skipped_retirements.is_empty() {
+            None
+        } else {
+            self.mark.as_ref()
+        }
+    }
+
+    pub(super) fn skipped_retirements(&self) -> &[super::managed_refresh::SkippedRetirement] {
+        &self.skipped_retirements
     }
 
     pub(super) fn finish(
@@ -2861,11 +2880,12 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                         }
                         UpsertSource::CurrentPresent(state)
                         | UpsertSource::CurrentMissingIdentifier(state) => {
+                            let dependencies = cumulative.carried_dependencies(plan, id);
                             crate::wiring::write_resource_state(
                                 resource,
                                 carina_state::ResourceStateWrite::Provider {
                                     state,
-                                    basis: RowBasis::Carried,
+                                    basis: RowBasis::Carried(&dependencies),
                                 },
                                 existing,
                                 schema,
@@ -3087,7 +3107,12 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         plan,
         successfully_deleted,
     );
-    AssembledState { state, failures }
+    AssembledState {
+        state,
+        failures,
+        mark: None,
+        skipped_retirements: Vec::new(),
+    }
 }
 
 fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result<(), AppError> {

@@ -15,8 +15,8 @@ pub struct LockHeartbeat;
 ///
 /// Use [`HeartbeatGuard::writer`] for state checkpoints while renewals are
 /// active. Call [`HeartbeatGuard::stop`] before the final raw state save or
-/// lock release. Dropping the guard aborts the task, which is appropriate for
-/// unwind paths where the lock capability cannot be recovered.
+/// lock release, including after catching an execution panic. Dropping the
+/// guard aborts the task without returning the lock capability.
 pub struct HeartbeatGuard {
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<(), BackendError>>>,
@@ -196,9 +196,9 @@ impl LockedStateWriter {
         if let Some(error) = self.ownership.lock_loss_error() {
             return Err(error);
         }
-        let current = slot
-            .as_ref()
-            .expect("heartbeat lock must exist while its writer is alive");
+        let current = slot.as_ref().ok_or_else(|| {
+            BackendError::Io("state lock heartbeat has stopped; writer is no longer active".into())
+        })?;
         let result = self
             .backend
             .write_state_locked(state.as_ref(), current)
@@ -230,7 +230,7 @@ impl HeartbeatGuard {
             .as_mut()
             .expect("heartbeat task must exist until stop")
             .await
-            .expect("state lock heartbeat task panicked");
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         self.task.take();
         self.finish(outcome).await
     }
@@ -249,7 +249,7 @@ impl HeartbeatGuard {
             match task.await {
                 Ok(outcome) => outcome,
                 Err(error) if error.is_cancelled() => Ok(()),
-                Err(error) => panic!("state lock heartbeat task panicked: {error}"),
+                Err(error) => std::panic::resume_unwind(error.into_panic()),
             }
         } else {
             Ok(())
@@ -549,6 +549,35 @@ mod tests {
 
         assert_eq!(backend.renewals.load(Ordering::SeqCst), 1);
         assert!(!backend.save_overlapped_renewal.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_writer_fails_without_writing_or_invalidating_returned_lock() {
+        let backend = Arc::new(RecordingBackend::new(Duration::ZERO));
+        let lock = HeldLock::for_test_with_timeout("apply", Duration::from_millis(60));
+        let lock_id = lock.id().to_owned();
+        let guard =
+            LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
+        let writer = guard.writer();
+        let lock = guard.stop().await.expect("lock should remain held");
+        let mut state = StateFile::new();
+        let document = state.prepare_write();
+
+        let error = writer
+            .write_state(&document)
+            .await
+            .expect_err("a stopped writer must return an error");
+
+        assert!(!matches!(error, BackendError::LockNotHeld(_)));
+        assert_eq!(error.save_failure_kind(), crate::SaveFailureKind::Failed);
+        assert!(writer.ownership.lock_loss_error().is_none());
+        assert_eq!(backend.renewals_at_write.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(lock.id(), lock_id);
+        backend
+            .write_state_locked(document.as_ref(), &lock)
+            .await
+            .expect("the returned lock must still allow a direct state write");
+        backend.release_lock(&lock).await.unwrap();
     }
 
     #[tokio::test]

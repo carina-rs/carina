@@ -71,6 +71,14 @@ impl ResourceSelector {
         }
     }
 
+    fn parse_control(value: &str) -> Option<Self> {
+        let valid = value == "*"
+            || (value.split('.').count() >= 3
+                && !value.split('.').any(str::is_empty)
+                && !value.chars().any(|ch| ch.is_whitespace() || ch == '*'));
+        valid.then(|| Self::parse(value))
+    }
+
     pub(crate) fn matches(&self, id: &ResourceId) -> bool {
         let Some(identity) = id.identity_str() else {
             return false;
@@ -83,6 +91,31 @@ impl ResourceSelector {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanicOperation {
+    Read,
+    Create,
+    Update,
+    Delete,
+}
+
+impl PanicOperation {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedPanic {
+    pub operation: PanicOperation,
+    pub selector: ResourceSelector,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -157,6 +190,11 @@ pub struct MockBehavior {
     pub update_fail_for: Option<ResourceSelector>,
     pub delete_fail_for: Option<ResourceSelector>,
     pub delete_fail_identifier: Option<String>,
+    /// `CARINA_MOCK_PANIC_FOR`: comma-separated `operation:selector` entries.
+    /// Operations: `read`, `create`, `update`, `delete`.
+    /// Selectors accept `*` or a resource address, optionally prefixed with `mock.`.
+    /// Mutations panic after the mock store is saved; reads panic before answering.
+    pub panic_for: Vec<SelectedPanic>,
     /// Explicit classification for an injected delete failure.
     pub delete_retryability: Retryability,
     pub delete_timeout_for: Option<ResourceSelector>,
@@ -208,8 +246,8 @@ impl std::error::Error for MockControlError {}
 
 /// Decode the historical controls from the invocation's environment snapshot.
 /// Legacy controls retain their defaults for missing/non-Unicode strings;
-/// managed-read controls reject invalid supplied values. Paths preserve native
-/// OS strings. Environment capture belongs to the executable.
+/// managed-read and panic controls reject invalid supplied values. Paths preserve
+/// native OS strings. Environment capture belongs to the executable.
 pub fn decode_controls(
     environment: &carina_core::EnvironmentSnapshot,
 ) -> Result<DecodedMockControls, MockControlError> {
@@ -245,14 +283,9 @@ pub fn decode_controls(
             accepted: "* or namespace.type.identity (optionally prefixed with provider.)",
         };
         let value = value.to_str().ok_or_else(|| error.clone())?;
-        if value != "*"
-            && (value.split('.').count() < 3
-                || value.split('.').any(str::is_empty)
-                || value.chars().any(|ch| ch.is_whitespace() || ch == '*'))
-        {
-            return Err(error);
-        }
-        Ok(Some(ResourceSelector::parse(value)))
+        ResourceSelector::parse_control(value)
+            .map(Some)
+            .ok_or(error)
     };
     let recovery_read_answer = match raw("RECOVERY_READ_ANSWER").map(|value| value.to_str()) {
         None => None,
@@ -264,6 +297,37 @@ pub fn decode_controls(
                 variable: "CARINA_MOCK_RECOVERY_READ_ANSWER",
                 accepted: "absent, not_found_error, failure",
             });
+        }
+    };
+    let panic_for = match raw("PANIC_FOR") {
+        None => Vec::new(),
+        Some(value) => {
+            let error = MockControlError {
+                variable: "CARINA_MOCK_PANIC_FOR",
+                accepted: "comma-separated operation:selector entries (operation: read, create, update, delete; selector: * or namespace.type.identity, optionally prefixed with provider.)",
+            };
+            value
+                .to_str()
+                .ok_or_else(|| error.clone())?
+                .split(',')
+                .map(|entry| {
+                    let (operation, selector) =
+                        entry.trim().split_once(':').ok_or_else(|| error.clone())?;
+                    let operation = match operation {
+                        "read" => PanicOperation::Read,
+                        "create" => PanicOperation::Create,
+                        "update" => PanicOperation::Update,
+                        "delete" => PanicOperation::Delete,
+                        _ => return Err(error.clone()),
+                    };
+                    let selector =
+                        ResourceSelector::parse_control(selector).ok_or_else(|| error.clone())?;
+                    Ok(SelectedPanic {
+                        operation,
+                        selector,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
         }
     };
     Ok(DecodedMockControls {
@@ -310,6 +374,7 @@ pub fn decode_controls(
             update_fail_for: text("UPDATE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_for: text("DELETE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_identifier: text("DELETE_FAIL_IDENTIFIER"),
+            panic_for,
             delete_retryability: if text("DELETE_DEPENDENCY_BLOCKED").as_deref() == Some("true") {
                 Retryability::DependencyBlocked
             } else {
@@ -366,6 +431,69 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_for_decodes_operations_and_resource_selectors() {
+        assert!(
+            decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .unwrap()
+                .behavior
+                .panic_for
+                .is_empty()
+        );
+        let environment = carina_core::EnvironmentSnapshot::new([(
+            "CARINA_MOCK_PANIC_FOR".to_owned(),
+            "read:test.resource.a, create:mock.test.resource.b,update:*, delete:test.resource.c"
+                .into(),
+        )]);
+        assert_eq!(
+            decode_controls(&environment).unwrap().behavior.panic_for,
+            vec![
+                SelectedPanic {
+                    operation: PanicOperation::Read,
+                    selector: ResourceSelector::parse("test.resource.a"),
+                },
+                SelectedPanic {
+                    operation: PanicOperation::Create,
+                    selector: ResourceSelector::parse("mock.test.resource.b"),
+                },
+                SelectedPanic {
+                    operation: PanicOperation::Update,
+                    selector: ResourceSelector::Any,
+                },
+                SelectedPanic {
+                    operation: PanicOperation::Delete,
+                    selector: ResourceSelector::parse("test.resource.c"),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn panic_for_rejects_invalid_operations_and_selectors() {
+        for value in [
+            "",
+            "resume:test.resource.a",
+            "READ:test.resource.a",
+            "read",
+            "read:",
+            "read:unknown",
+            "read:test.resource.",
+            "read:test.resource.*",
+            "read:test.resource.a,",
+            "read:test.resource.a,invalid:test.resource.b",
+        ] {
+            let environment = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_PANIC_FOR".to_owned(),
+                value.into(),
+            )]);
+            assert_eq!(
+                decode_controls(&environment).unwrap_err().to_string(),
+                "Invalid CARINA_MOCK_PANIC_FOR: accepted values are comma-separated operation:selector entries (operation: read, create, update, delete; selector: * or namespace.type.identity, optionally prefixed with provider.)",
+                "invalid control: {value:?}",
+            );
+        }
+    }
 
     #[test]
     fn read_fail_for_decodes_exact_and_wildcard_selectors() {
@@ -481,13 +609,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn managed_read_controls_reject_non_unicode_values() {
+    fn strict_mock_controls_reject_non_unicode_values() {
         use std::os::unix::ffi::OsStringExt;
 
         for variable in [
             "CARINA_MOCK_RECOVERY_READ_ANSWER",
             "CARINA_MOCK_READ_FAIL_FOR",
             "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+            "CARINA_MOCK_PANIC_FOR",
         ] {
             let environment = carina_core::EnvironmentSnapshot::new([(
                 variable.to_owned(),
@@ -560,6 +689,7 @@ mod tests {
             ("UPDATE_FAIL_FOR", "*"),
             ("DELETE_FAIL_FOR", "mock.test.resource.a"),
             ("DELETE_FAIL_IDENTIFIER", "old-id"),
+            ("PANIC_FOR", "update:test.resource.a"),
             ("DELETE_DEPENDENCY_BLOCKED", "true"),
             ("DELETE_TIMEOUT_FOR", "test.resource.timeout"),
             ("CREATE_DELAY_MS_FOR", "test.resource.create"),
@@ -627,6 +757,10 @@ mod tests {
                 update_fail_for: Some(ResourceSelector::Any),
                 delete_fail_for: Some(ResourceSelector::Address("mock.test.resource.a".to_owned())),
                 delete_fail_identifier: Some("old-id".to_owned()),
+                panic_for: vec![SelectedPanic {
+                    operation: PanicOperation::Update,
+                    selector: ResourceSelector::parse("test.resource.a"),
+                }],
                 delete_retryability: Retryability::DependencyBlocked,
                 delete_timeout_for: Some(ResourceSelector::Address(
                     "test.resource.timeout".to_owned()

@@ -1047,6 +1047,7 @@ pub(super) struct BasicEffectCtx<'a, S> {
     pub(super) runtime_authored: bool,
     pub(super) preparation: &'a ProviderPreparationContext<'a>,
     pub(super) progress: &'a ProgressCounter,
+    pub(super) sent_updates: &'a super::SharedSentUpdates,
 }
 
 /// Requests admitted for scheduled dispatch. A raw ProviderReadyResource cannot
@@ -1495,12 +1496,12 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 unreachable!("prepared update variant")
             };
             let accepted_request = AcceptedRequest::from_update_request(&write);
-            match dispatch_timed(
-                &mut duration,
-                super::dispatch_update(provider, update.authorize(write)),
-            )
-            .await
-            {
+            let permit = update.authorize(write);
+            ctx.sent_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id.clone());
+            match dispatch_timed(&mut duration, super::dispatch_update(provider, permit)).await {
                 Ok(outcome) => {
                     let diagnostic = outcome.diagnostic().cloned();
                     let read_back_end = outcome.read_back_end();

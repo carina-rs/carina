@@ -6,7 +6,9 @@ use carina_state::{PublishedBackend, SaveFailureKind};
 use std::future::Future;
 use std::path::Path;
 
-use super::lock_heartbeat::{StateLock, StateLockMode};
+use super::lock_heartbeat::{LockRun, StateLockMode};
+use futures::FutureExt;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
 /// Project identity carried through state flushing and lock release.
 #[derive(Clone, Copy)]
@@ -22,15 +24,6 @@ impl<'a> FinalizationContext<'a> {
             project_dir,
         }
     }
-}
-
-/// Result of a command that consumed its heartbeat outcome.
-///
-/// Pre-heartbeat failures keep the lock so the command can release it. A
-/// heartbeat loss carries only the terminal command error.
-pub(crate) enum LockCommandOutcome<T> {
-    Kept { result: T, lock: StateLock },
-    Lost(AppError),
 }
 
 #[derive(Clone, Copy)]
@@ -87,32 +80,50 @@ async fn release_lock_after_execute(
     .map_err(AppError::Backend)
 }
 
-/// Finish a lock-owning command, releasing only when ownership survived.
+/// Finish a lock-owning command, attempting release while its slot is retained.
 /// If the operation and release both fail, warn about the release failure and return
 /// the operation error unchanged, including `AppError::Interrupted`.
 pub(crate) async fn finish_lock_command<T>(
     color_mode: crate::output_style::ColorMode,
     context: FinalizationContext<'_>,
-    outcome: LockCommandOutcome<Result<T, AppError>>,
+    run: &mut LockRun,
+    result: Result<T, AppError>,
 ) -> Result<T, AppError> {
-    let (result, lock) = match outcome {
-        LockCommandOutcome::Kept { result, lock } => (result, lock),
-        LockCommandOutcome::Lost(error) => return Err(error),
-    };
-
-    let release_result = match lock.as_ref().mode() {
-        StateLockMode::Held(held) => release_lock_after_execute(context, held)
-            .await
-            .map_err(|error| (error, held.id())),
+    if let Some(lost) = run.loss() {
+        return match result {
+            Err(error) => Err(error),
+            Ok(_) => Err(lost),
+        };
+    }
+    let lock = run.as_ref()?;
+    let release_result = match lock.mode() {
+        StateLockMode::Held(held) => {
+            match AssertUnwindSafe(release_lock_after_execute(context, held))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result.map_err(|error| (error, held.id())),
+                Err(payload) => {
+                    eprintln!(
+                        "{}",
+                        lock_release_failure_warning(
+                            &release_panic_error(),
+                            held.id(),
+                            context.project_dir
+                        )
+                    );
+                    resume_unwind(payload)
+                }
+            }
+        }
         StateLockMode::Disabled(_) => Ok(()),
     };
-    if lock.is_held()
+    if matches!(lock.mode(), StateLockMode::Held(_))
         && release_result.is_ok()
         && (result.is_ok() || matches!(result, Err(AppError::Interrupted)))
     {
         println!("  {} Lock released", "✓".green(color_mode));
     }
-
     match (result, release_result) {
         (Err(error), Err((release_error, lock_id))) => {
             eprintln!(
@@ -123,6 +134,79 @@ pub(crate) async fn finish_lock_command<T>(
         }
         (Err(error), Ok(())) | (Ok(_), Err((error, _))) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
+fn release_panic_error() -> AppError {
+    AppError::Validation("state lock release panicked".into())
+}
+
+pub(crate) async fn finish_panicked_lock_command(context: FinalizationContext<'_>, run: &LockRun) {
+    let unsaved = run.writes().unsaved();
+    let outstanding = run.writes().outstanding();
+    if run.lock_id().is_some() && run.is_lost() {
+        eprintln!("warning: the state lock is no longer held and was not released.");
+    }
+    if !unsaved.is_empty() || outstanding {
+        if run.lock_id().is_some() && !run.is_lost() {
+            eprintln!(
+                "warning: the state lock is kept because these changes could not be confirmed as saved to state:"
+            );
+        } else {
+            eprintln!("warning: these changes could not be confirmed as saved to state:");
+        }
+        for entry in unsaved {
+            let operation = match entry.operation {
+                carina_core::executor::MutationOperation::Create => "create",
+                carina_core::executor::MutationOperation::Update => "update",
+                carina_core::executor::MutationOperation::Delete => "delete",
+            };
+            eprintln!("  {operation} {}", entry.id);
+        }
+        if outstanding {
+            eprintln!("  the last state write could not be confirmed as saved.");
+        }
+        if !run.is_lost()
+            && let Some(id) = run.lock_id()
+        {
+            eprintln!(
+                "Check them against the provider, then run: `{}`",
+                ProjectCommand::new("force-unlock", context.project_dir).with_argument(id)
+            );
+        }
+        return;
+    }
+    if run.is_lost() {
+        return;
+    }
+    if !run.has_slot() {
+        if let Some(id) = run.lock_id() {
+            eprintln!("warning: the state lock could not be recovered and was not released.");
+            eprintln!(
+                "Check ownership, then run: `{}`",
+                ProjectCommand::new("force-unlock", context.project_dir).with_argument(id)
+            );
+        }
+        return;
+    }
+    if let Ok(lock) = run.as_ref()
+        && let StateLockMode::Held(held) = lock.mode()
+    {
+        let release = AssertUnwindSafe(release_lock_after_execute(context, held))
+            .catch_unwind()
+            .await;
+        let error = match release {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(payload) => {
+                std::mem::forget(payload);
+                release_panic_error()
+            }
+        };
+        eprintln!(
+            "{}",
+            lock_release_failure_warning(&error, held.id(), context.project_dir)
+        );
     }
 }
 
@@ -330,6 +414,14 @@ fn cleanup_stage_terminal_message<T, E: std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::shared::lock_heartbeat::StateLock;
+
+    fn held(lock: &StateLock) -> &carina_state::HeldLock {
+        let StateLockMode::Held(held) = lock.as_ref().mode() else {
+            panic!("fixture must hold a lock")
+        };
+        held
+    }
     use carina_core::shutdown::CLEANUP_DEADLINE;
     use carina_core::shutdown::testing::shutdown_channel;
     use carina_state::{BackendResult, LockInfo, StateBackend, StateFile};
@@ -618,24 +710,25 @@ mod tests {
                 let backend = Arc::new(backend);
                 let (trigger, shutdown) = shutdown_channel();
                 let published = PublishedBackend::for_test(backend.clone(), &shutdown);
-                let lock = carina_state::HeldLock::for_test("apply");
+                let lock = StateLock::held(carina_state::HeldLock::for_test("apply"));
                 let mut state = StateFile::new();
                 trigger.prioritize_cleanup();
                 let start = tokio::time::Instant::now();
                 let context = FinalizationContext::new(&published, Path::new("infra/team project"));
                 let aggregate = scenario.starts_with("aggregate_");
                 let save_backend = Arc::clone(&backend);
-                let save_lock = &lock;
+                let save_lock = lock.as_ref();
                 let result = finalize_after_execute(
                     context,
                     |mode| async move {
-                        let result = crate::commands::apply::save_state_locked_after_execute(
+                        let result = crate::commands::apply::save_state_after_execute(
                             save_backend.as_ref(),
                             save_lock,
                             &mut state,
                             mode,
                         )
-                        .await;
+                        .await
+                        .map(|_| ());
                         if aggregate && let Err(error) = result {
                             return crate::error::StateRecordingFailures::finish(
                                 vec![crate::error::StateRowFailure::new(
@@ -668,7 +761,9 @@ mod tests {
                     backend.operations.lock().unwrap().last(),
                     Some(&"cleanup state PUT")
                 );
-                release_lock_after_execute(context, &lock).await.unwrap();
+                release_lock_after_execute(context, held(&lock))
+                    .await
+                    .unwrap();
                 assert!(!backend.lock_held.load(Ordering::SeqCst));
             });
     }
@@ -676,7 +771,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_bounded_cleanup_operations_finish_inside_the_hard_deadline() {
         let backend = Arc::new(LatencyBackend::new(Duration::from_millis(250)));
-        let lock = carina_state::HeldLock::for_test("apply");
+        let lock = StateLock::held(carina_state::HeldLock::for_test("apply"));
         let mut state = StateFile::new();
         let (trigger, shutdown) = shutdown_channel();
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -686,9 +781,9 @@ mod tests {
             let result = finalize_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
                 |mode| {
-                    crate::commands::apply::save_state_locked_after_execute(
+                    crate::commands::apply::save_state_after_execute(
                         backend.as_ref(),
-                        &lock,
+                        lock.as_ref(),
                         &mut state,
                         mode,
                     )
@@ -697,9 +792,12 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
-                .await
-                .unwrap();
+            release_lock_after_execute(
+                FinalizationContext::new(&published, Path::new(".")),
+                held(&lock),
+            )
+            .await
+            .unwrap();
         })
         .await
         .expect("five slow-but-bounded cleanup operations must fit inside the 2s deadline");
@@ -724,7 +822,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_millis(250),
         ));
-        let lock = carina_state::HeldLock::for_test("destroy");
+        let lock = StateLock::held(carina_state::HeldLock::for_test("destroy"));
         let mut state = StateFile::new();
         let (trigger, shutdown) = shutdown_channel();
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -734,9 +832,9 @@ mod tests {
             let result = finalize_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
                 |mode| {
-                    crate::commands::apply::save_state_locked_after_execute(
+                    crate::commands::apply::save_state_after_execute(
                         backend.as_ref(),
-                        &lock,
+                        lock.as_ref(),
                         &mut state,
                         mode,
                     )
@@ -745,9 +843,12 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
-                .await
-                .unwrap();
+            release_lock_after_execute(
+                FinalizationContext::new(&published, Path::new(".")),
+                held(&lock),
+            )
+            .await
+            .unwrap();
         })
         .await
         .expect("state flush must yield the reserved lock-release slice");
@@ -775,7 +876,7 @@ mod tests {
             backend.cleanup_budget =
                 CleanupBudget::new(Duration::from_millis(400), Duration::from_secs(2));
             let backend = Arc::new(backend);
-            let lock = carina_state::HeldLock::for_test("apply");
+            let lock = StateLock::held(carina_state::HeldLock::for_test("apply"));
             let mut state = StateFile::new();
             let (trigger, shutdown) = shutdown_channel();
             let published = PublishedBackend::for_test(backend.clone(), &shutdown);
@@ -786,9 +887,9 @@ mod tests {
             let result = finalize_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
                 |mode| {
-                    crate::commands::apply::save_state_locked_after_execute(
+                    crate::commands::apply::save_state_after_execute(
                         backend.as_ref(),
-                        &lock,
+                        lock.as_ref(),
                         &mut state,
                         mode,
                     )
@@ -825,16 +926,16 @@ mod tests {
             let backend = Arc::new(backend);
             let (trigger, shutdown) = shutdown_channel();
             let published = PublishedBackend::for_test(backend.clone(), &shutdown);
-            let lock = carina_state::HeldLock::for_test("apply");
+            let lock = StateLock::held(carina_state::HeldLock::for_test("apply"));
             let mut state = StateFile::new();
             trigger.prioritize_cleanup();
             let start = tokio::time::Instant::now();
             let result = finalize_after_execute(
                 FinalizationContext::new(&published, Path::new(".")),
                 |mode| {
-                    crate::commands::apply::save_state_locked_after_execute(
+                    crate::commands::apply::save_state_after_execute(
                         backend.as_ref(),
-                        &lock,
+                        lock.as_ref(),
                         &mut state,
                         mode,
                     )
@@ -843,9 +944,12 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
-                .await
-                .unwrap();
+            release_lock_after_execute(
+                FinalizationContext::new(&published, Path::new(".")),
+                held(&lock),
+            )
+            .await
+            .unwrap();
             assert_eq!(start.elapsed(), elapsed);
             assert!(start.elapsed() < published.cleanup_budget().total());
             assert_eq!(backend.state_written.load(Ordering::SeqCst), saved);

@@ -8,7 +8,7 @@ use carina_core::executor::{
     NoopExecutionObserver, ProviderCheckInputs, execute_live_plan_for_test,
 };
 use carina_core::plan::Plan;
-use carina_core::provider::NoopNormalizer;
+use carina_core::provider::{HostProvider, NoopNormalizer};
 use carina_core::resource::{ConcreteValue, ResolvedResource, Resource, Value};
 use carina_core::schema::SchemaRegistry;
 use carina_provider_mock::{
@@ -305,4 +305,135 @@ async fn stopping_saver_rejects_create_record_waiters_during_a_write() {
 #[tokio::test]
 async fn conflicting_desired_address_writes_create_record_before_dispatch() {
     exercise_real_record_write(RecordWriteCase::ConflictingAddress).await;
+}
+
+async fn row_failure_does_not_confirm_mutations(final_write: bool) {
+    let mock = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory());
+    let provider =
+        crate::provider_text_fixtures::boundary(mock.create_provider().into_inner_for_test());
+    let resource = ResolvedResource::collect_resolved([Resource::with_provider(
+        "mock",
+        "test.resource",
+        "app",
+        None,
+    )
+    .with_attribute("name", Value::Concrete(ConcreteValue::String("one".into())))])
+    .unwrap()
+    .remove(0);
+    let mut plan = Plan::new();
+    plan.add(carina_core::effect::Effect::Create(resource.clone()));
+    let mut schemas = SchemaRegistry::new();
+    for schema in carina_provider_mock::builtin_schemas() {
+        schemas.insert("mock", schema);
+    }
+    let checked = carina_core::input_rules::finalize_plan_for_test(plan.clone())
+        .check_inputs(&schemas, &Default::default())
+        .unwrap();
+    let configs = carina_core::test_utils::resolved_provider_configs(&[]);
+    let input = LiveExecutionInput {
+        observation_state: Arc::new(carina_core::value::ObservationState::empty_for_test()),
+        plan: &checked,
+        provider_context: carina_core::parser::ProviderContext::new(
+            carina_core::EnvironmentSnapshot::empty(),
+        ),
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings: Default::default(),
+        managed_current: Default::default(),
+        data_source_values: carina_core::data_source_value::ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: &configs,
+        factories: &[],
+        schemas: &schemas,
+        parallelism: std::num::NonZeroUsize::new(1).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink: ExecutionCheckpointSink::noop(),
+    };
+    let ExecutionOutcome::Completed(owner) = execute_live_plan_for_test(
+        &provider,
+        input,
+        &NoopExecutionObserver,
+        ShutdownToken::running(),
+    )
+    .await
+    else {
+        panic!("fixture execution must finish")
+    };
+    let checkpoint = owner.finish();
+    assert_eq!(checkpoint.success_count, 1);
+    let log = provider.mutation_log();
+    assert_eq!(log.unsaved().len(), 1);
+    let inputs = ApplyStateSaveInputs::new_for_test(
+        vec![resource.clone()],
+        plan,
+        schemas,
+        None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            Default::default(),
+        ),
+    );
+    let mut hooks = crate::runtime::InvocationHooks::default();
+    hooks.fail_state_row = Some(resource.id.to_string());
+    let inputs = Arc::new(inputs.with_invocation_hooks(&hooks));
+    let backend = Arc::new(RecordingBackend::immediate());
+    let mut base = StateFile::new();
+    base.insert_export_json_for_test("checkpoint", serde_json::json!(1));
+    if final_write {
+        let lock = crate::commands::shared::lock_heartbeat::StateLock::disabled_for_test();
+        let result = inputs
+            .build_final_state(
+                super::super::FinalStateBase::for_test(Some(base)),
+                checkpoint.result(),
+            )
+            .into_final_write()
+            .write(
+                crate::output_style::ColorMode::Plain,
+                backend.as_ref(),
+                lock.as_ref(),
+                crate::commands::shared::finalize::StatePersistence::Normal,
+                std::path::Path::new("."),
+                Ok(Default::default()),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::error::AppError::StateRecording(_))
+        ));
+    } else {
+        let fixed = ApplyCheckpointWriter::new(
+            base,
+            MidRunStateWriter::unlocked_for_test(backend.clone()),
+            inputs,
+        );
+        write_apply_checkpoint(
+            &checkpoint,
+            &fixed,
+            StateWriteSerial {
+                latest_attempted_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        backend.writes(),
+        [1],
+        "the backend accepted the incomplete state"
+    );
+    assert_eq!(
+        log.unsaved().len(),
+        1,
+        "a successful write cannot confirm a failed row"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_with_a_row_failure_does_not_confirm_its_mark() {
+    row_failure_does_not_confirm_mutations(false).await;
+}
+
+#[tokio::test]
+async fn final_write_with_a_row_failure_does_not_confirm_its_mark() {
+    row_failure_does_not_confirm_mutations(true).await;
 }

@@ -1676,7 +1676,8 @@ fn create_plan_parts(
 /// remain in the desired destroy closure through a wait. Removed dependencies give the inverse
 /// edge needed by `Effect::Delete::blocked_by_updates`.
 ///
-/// A new inverse edge is skipped when the desired consumer still depends on the delete binding.
+/// For current-generation deletes, a new inverse edge is skipped when the desired consumer still
+/// depends on the delete binding.
 /// The guard is required because:
 ///
 /// 1. a delete-before-create replacement with a still-referencing consumer would otherwise form
@@ -1736,6 +1737,7 @@ pub fn block_deletes_on_prior_consumer_updates(
     for effect in plan.effects_mut() {
         let Effect::Delete {
             id,
+            generation,
             binding: _,
             blocked_by_updates,
             ..
@@ -1751,6 +1753,16 @@ pub fn block_deletes_on_prior_consumer_updates(
                 consumer.value_dependencies.kind(id),
                 consumer.explicit_dependencies.contains(id),
             ) {
+                (kind, explicit) if !generation.is_current() && (kind.is_some() || explicit) => {
+                    // Desired edges name the current generation.
+                    Some(
+                        if matches!(kind, Some(crate::resource::StateDependencyKind::Value)) {
+                            PriorConsumerUpdateBlock::PriorValue
+                        } else {
+                            PriorConsumerUpdateBlock::DependencyRemoved
+                        },
+                    )
+                }
                 (Some(crate::resource::StateDependencyKind::OrderOnlyThroughWait), _)
                 | (None, true)
                     if !consumer.desired_closure.contains(id) =>

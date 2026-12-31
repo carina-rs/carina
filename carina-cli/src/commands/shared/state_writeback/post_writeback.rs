@@ -65,7 +65,7 @@ impl<S: Clone> PostWritebackState<S> {
 
 /// A checkpoint write only. Row failures are rebuilt and reported by the final write.
 pub(crate) struct CheckpointState {
-    state: StateFile,
+    assembled: AssembledState,
 }
 
 impl CheckpointState {
@@ -75,12 +75,15 @@ impl CheckpointState {
         writer: &MidRunStateWriter,
         serial: StateWriteSerial,
     ) -> Result<(), AppError> {
-        let prepared = serial.assign_to(&mut self.state);
+        let covered = self.assembled.covered_mutations().cloned();
+        let prepared = serial.assign_to(&mut self.assembled.state);
         checkpoint
-            .commit(&prepared, |state| writer.write_state(state))
+            .commit(&prepared, covered.as_ref(), |state| {
+                writer.write_state(state)
+            })
             .await
-            .map(|_| ())
-            .map_err(AppError::Checkpoint)
+            .map_err(AppError::Checkpoint)?;
+        Ok(())
     }
 }
 
@@ -116,9 +119,8 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         base: &StateFile,
         result: &CheckpointResult<S>,
     ) -> CheckpointState {
-        let (assembled, _) = self.assemble_state(base.clone(), result);
         CheckpointState {
-            state: assembled.state,
+            assembled: self.assemble_state(base.clone(), result),
         }
     }
 
@@ -135,7 +137,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self,
         mut state: StateFile,
         result: &CheckpointResult<S>,
-    ) -> (AssembledState, Vec<SkippedRetirement>) {
+    ) -> AssembledState {
         let recording_base = state.clone();
         state.apply_name_override_cleanup(&self.name_override_cleanup);
         let mut assembled = build_state_after_apply_with_comparisons(
@@ -181,7 +183,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             }),
             self.recovery_state.as_ref(),
         );
-        let skipped_retirements = recovery_missing.retire_in(&mut assembled.state);
+        assembled.skipped_retirements = recovery_missing.retire_in(&mut assembled.state);
         let before_cleanup = assembled.state.clone();
         assembled
             .state
@@ -189,6 +191,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         for id in &failed_addresses {
             assembled.state.restore_resource_row(&before_cleanup, id);
         }
-        (assembled, skipped_retirements)
+        assembled.mark = result.mutation_mark().cloned();
+        assembled
     }
 }

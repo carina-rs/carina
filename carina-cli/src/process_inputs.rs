@@ -404,6 +404,7 @@ mod tests {
             "CARINA_MOCK_RECOVERY_READ_ANSWER",
             "CARINA_MOCK_READ_FAIL_FOR",
             "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+            "CARINA_MOCK_PANIC_FOR",
         ] {
             let project = tempfile::tempdir().unwrap();
             let inputs = ProcessInputs::from_values(

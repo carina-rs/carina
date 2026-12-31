@@ -151,28 +151,31 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
             fixture.backend_handle(),
             &fixture.cancel_token(),
         );
-        let outcome = run_apply_from_plan_locked_owned(
+        let result = run_with_state_lock(
             fixture.runtime().color_mode(),
-            fixture.runtime().hooks(),
-            bound,
-            fixture.provider_context(),
-            true,
-            backend.clone(),
-            StateLock::disabled_for_test(),
-            ApplyTarget::SavedPlan {
-                plan_file: &plan_path,
-                source_dir: fixture.config_path(),
-            },
-            &source,
-            fixture.cancel_token(),
-            &fixture.observer_factory(),
-            NonZeroUsize::new(1).unwrap(),
-        )
-        .await;
-        let result = finish_lock_command(
-            fixture.runtime().color_mode(),
+            fixture.runtime().mutation_log().clone(),
             FinalizationContext::new(&backend, fixture.config_path()),
-            outcome,
+            StateLock::disabled_for_test(),
+            async |lock| {
+                Box::pin(run_apply_from_plan_locked_owned(
+                    fixture.runtime().color_mode(),
+                    fixture.runtime().hooks(),
+                    bound,
+                    fixture.provider_context(),
+                    true,
+                    backend.clone(),
+                    lock,
+                    ApplyTarget::SavedPlan {
+                        plan_file: &plan_path,
+                        source_dir: fixture.config_path(),
+                    },
+                    &source,
+                    fixture.cancel_token(),
+                    &fixture.observer_factory(),
+                    NonZeroUsize::new(1).unwrap(),
+                ))
+                .await
+            },
         )
         .await;
         {
