@@ -6,6 +6,8 @@ Format `.crn` files. The formatter aligns attributes within each block and appli
 
 The result depends only on the file contents. Formatting does not need providers or `carina init`. List literals (`attr = [{ ... }]`) and nested blocks are kept in the syntax you wrote; [`carina lint`](/reference/cli/lint/) suggests block syntax where appropriate.
 
+A file that does not follow the Carina syntax is reported and left unchanged, and the command exits with a non-zero status. Other files in the directory are still formatted.
+
 Comments are never removed. A comment on the same line as an entry, an opening `{` or a closing `}` stays on that line. A `/* */` comment between a comma and the next entry on the same line belongs to that next entry. A comment on its own line between entries keeps its own line. Consecutive blank lines inside a block are reduced to one.
 
 Trailing `#` and `//` comments on consecutive lines are aligned to one column, two spaces after the longest line of the group. Lines with an opening `{` or a closing `}`, `]` or `)` take part, so a group can span nesting levels:

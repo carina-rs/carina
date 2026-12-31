@@ -922,30 +922,11 @@ fn suggestion_id(name: &str, instance: &str) -> ResolvedResourceId {
 
 fn rematched_resource(current: &str, recorded: &str, local: &str, nested: bool) -> Resource {
     let mut resource = module_resource(current, local, false, nested);
-    resource
-        .id
-        .set_identity(ResourceIdentity::new(format!("{recorded}.{local}")));
-    let module = resource
-        .module_source
-        .as_ref()
-        .unwrap()
-        .module_call()
-        .unwrap();
-    resource.module_source = Some(ModuleSource::expanded_module(
-        module.name(),
-        recorded,
-        module.identity_scope().remap_prefix(current, recorded),
-        module.module_call_path().clone(),
-    ));
-    resource
-        .module_source
-        .as_mut()
-        .unwrap()
-        .map_absolute_bindings(&mut |binding| {
-            binding
-                .remap_instance_prefix(current, recorded)
-                .unwrap_or_else(|| binding.clone())
-        });
+    resource.map_absolute_bindings(&mut |binding| {
+        binding
+            .remap_instance_prefix(current, recorded)
+            .unwrap_or_else(|| binding.clone())
+    });
     let module = resource
         .module_source
         .as_ref()
@@ -953,12 +934,6 @@ fn rematched_resource(current: &str, recorded: &str, local: &str, nested: bool) 
         .module_call()
         .unwrap();
     assert_eq!(module.configured_unbound_outer_instance(), Some(current));
-    resource.module_source = Some(ModuleSource::expanded_module(
-        module.name(),
-        module.instance(),
-        module.identity_scope().clone(),
-        module.module_call_path().clone(),
-    ));
     resource
 }
 

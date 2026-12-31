@@ -1766,7 +1766,8 @@ mod tests {
             visited.push(binding.to_string());
             root.resolve(RelativeBindingName::new(format!("remapped.{binding}")))
         });
-        assert_eq!(visited, ["source"]);
+        assert_eq!(visited, ["target", "source"]);
+        assert_eq!(resource.id.identity_str(), Some("remapped.target"));
         assert_eq!(
             resource
                 .dependencies

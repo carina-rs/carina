@@ -149,8 +149,8 @@ fn trailing_comments_follow_physical_output_lines() {
         ),
         (
             "2f",
-            "for x in xs { # f\n  let a = x # a\n} # fe\n\nif true { # i\n  let a = 1 # a\n} else { # e\n  let bbb = 1 # b\n} # ie\n\nfn f(x: Int) { # fn\n  let s = x # s\n  s # r\n} # fne\n",
-            "for x in xs {  # f\n  let a = x    # a\n}              # fe\n\nif true {      # i\n  let a = 1    # a\n} else {       # e\n  let bbb = 1  # b\n}              # ie\n\nfn f(x: Int) {  # fn\n  let s = x     # s\n  s             # r\n}               # fne\n",
+            "for x in xs { # f\n  let a = x # a\n  child {} # r\n} # fe\n\nif true { # i\n  let a = 1 # a\n  a # r\n} else { # e\n  let bbb = 1 # b\n  bbb # r\n} # ie\n\nfn f(x: Int) { # fn\n  let s = x # s\n  s # r\n} # fne\n",
+            "for x in xs {  # f\n  let a = x    # a\n  child {}     # r\n}              # fe\n\nif true {      # i\n  let a = 1    # a\n  a            # r\n} else {       # e\n  let bbb = 1  # b\n  bbb          # r\n}              # ie\n\nfn f(x: Int) {  # fn\n  let s = x     # s\n  s             # r\n}               # fne\n",
         ),
         (
             "3",
@@ -327,74 +327,105 @@ fn trailing_comments_follow_physical_output_lines() {
 fn every_block_kind_uses_the_same_comment_placement() {
     // The head and tail include any enclosing blocks, already formatted.
     let cases = [
-        ("mock.test.Resource ", "\n", "a = 1", 0),
-        ("let r = mock.test.Resource ", "\n", "a = 1", 0),
-        ("let r = read mock.test.Resource ", "\n", "a = 1", 0),
-        ("provider mock ", "\n", "a = 1", 0),
-        ("let p = provider mock ", "\n", "a = 1", 0),
-        ("backend local ", "\n", "a = 1", 0),
-        ("let m = use ", "\n", "source = './module'", 0),
-        ("let s = upstream_state ", "\n", "source = './state'", 0),
-        ("child ", "\n", "a = 1", 0),
-        ("let m = child ", "\n", "a = 1", 0),
-        ("mock.test.Resource {\n  directives ", "\n}\n", "a = 1", 1),
-        ("let m = ", "\n", "a = 1", 0),
-        ("arguments ", "\n", "a: Int", 0),
-        ("arguments {\n  a: Int ", "\n}\n", "default = 1", 1),
+        ("mock.test.Resource ", "\n", "a = 1", 0, false),
+        ("let r = mock.test.Resource ", "\n", "a = 1", 0, false),
+        ("let r = read mock.test.Resource ", "\n", "a = 1", 0, false),
+        ("provider mock ", "\n", "a = 1", 0, false),
+        ("let p = provider mock ", "\n", "a = 1", 0, false),
+        ("backend local ", "\n", "a = 1", 0, false),
+        ("let m = use ", "\n", "source = './module'", 0, false),
+        (
+            "let s = upstream_state ",
+            "\n",
+            "source = './state'",
+            0,
+            false,
+        ),
+        ("child ", "\n", "a = 1", 0, false),
+        ("let m = child ", "\n", "a = 1", 0, false),
+        (
+            "mock.test.Resource {\n  directives ",
+            "\n}\n",
+            "a = 1",
+            1,
+            false,
+        ),
+        ("let m = ", "\n", "a = 1", 0, false),
+        ("arguments ", "\n", "a: Int", 0, false),
+        ("arguments {\n  a: Int ", "\n}\n", "default = 1", 1, false),
         (
             "arguments {\n  a: Int {\n    validation ",
             "\n  }\n}\n",
             "condition = true",
             2,
+            false,
         ),
-        ("attributes ", "\n", "a = 1", 0),
-        ("exports ", "\n", "a = 1", 0),
-        ("let w = wait target ", "\n", "timeout = 1s", 0),
-        ("import ", "\n", "id = 'r'", 0),
-        ("removed ", "\n", "from = mock.test.Resource 'r'", 0),
-        ("moved ", "\n", "to = mock.test.Resource 'r'", 0),
-        ("fn f() ", "\n", "1", 0),
-        ("for x in xs ", "\n", "let a = 1", 0),
-        ("if true ", "\n", "let a = 1", 0),
-        ("if true {\n} else ", "\n", "let a = 1", 0),
+        ("attributes ", "\n", "a = 1", 0, false),
+        ("exports ", "\n", "a = 1", 0, false),
+        ("let w = wait target ", "\n", "timeout = 1s", 0, false),
+        ("import ", "\n", "id = 'r'", 0, false),
+        ("removed ", "\n", "from = mock.test.Resource 'r'", 0, false),
+        ("moved ", "\n", "to = mock.test.Resource 'r'", 0, false),
+        ("fn f() ", "\n", "1", 0, true),
+        ("for x in xs ", "\n", "child {}", 0, true),
+        ("if true ", "\n", "1", 0, true),
+        ("if true {\n  1\n} else ", "\n", "1", 0, false),
     ];
-    for (head, tail, item, level) in cases {
+    for (head, tail, item, level, requires_item) in cases {
         let indent = "  ".repeat(level + 1);
         let close_indent = "  ".repeat(level);
         for comment in ["# c", "// c", "/* c */"] {
             let second = comment.replace('c', "c2");
-            for (body, expected_body) in [
+            for (body, expected_body, has_item) in [
                 (
                     format!(" {comment}\n\n\n{item}"),
                     format!("  {comment}\n{indent}{item}\n"),
+                    true,
                 ),
                 (
                     format!(" {comment}\n\n{second}\n{item}"),
                     format!("  {comment}\n{indent}{second}\n{indent}{item}\n"),
+                    true,
                 ),
                 (
                     format!(" {comment}\n{item}"),
                     format!("  {comment}\n{indent}{item}\n"),
+                    true,
                 ),
                 (
                     format!("\n{comment}\n{item}"),
                     format!("\n{indent}{comment}\n{indent}{item}\n"),
+                    true,
                 ),
                 (
                     format!("\n{item} {comment}\n"),
                     format!("\n{indent}{item}  {comment}\n"),
+                    true,
                 ),
                 (
                     format!("\n{item}\n{comment}\n"),
                     format!("\n{indent}{item}\n{indent}{comment}\n"),
+                    true,
                 ),
-                (format!("\n{comment}\n"), format!("\n{indent}{comment}\n")),
-                (format!(" {comment}\n"), format!("  {comment}\n")),
+                (
+                    format!("\n{comment}\n"),
+                    format!("\n{indent}{comment}\n"),
+                    false,
+                ),
+                (format!(" {comment}\n"), format!("  {comment}\n"), false),
             ] {
-                assert_format(
-                    &format!("{head}{{{body}}}{tail}"),
-                    &format!("{head}{{{expected_body}{close_indent}}}{tail}"),
-                );
+                let source = format!("{head}{{{body}}}{tail}");
+                if requires_item && !has_item {
+                    assert!(
+                        format(&source, &FormatConfig::default()).is_err(),
+                        "a body item is required:\n{source}"
+                    );
+                } else {
+                    assert_format(
+                        &source,
+                        &format!("{head}{{{expected_body}{close_indent}}}{tail}"),
+                    );
+                }
             }
         }
     }
@@ -561,7 +592,7 @@ fn entry_head_comments_have_one_continuation_indent() {
             1,
         ),
         ("import {", "}", "id", "import {", "}\n", 1),
-        ("fn f() {", "}", "let a", "fn f() {", "}\n", 1),
+        ("fn f() {", "\na\n}", "let a", "fn f() {", "  a\n}\n", 1),
     ] {
         let source = format!("{head} {key} # key\n= # value\n'x' {tail}");
         let indent = "  ".repeat(level);
@@ -707,7 +738,7 @@ fn all_as_written_bodies_preserve_blank_line_positions() {
         ("fn f() ", "\n", "let a = 1", "a"),
         ("for x in xs ", "\n", "let a = 1", "child {}"),
         ("if true ", "\n", "let a = 1", "a"),
-        ("if true {\n} else ", "\n", "let a = 1", "a"),
+        ("if true {\n  1\n} else ", "\n", "let a = 1", "a"),
         ("let w = wait r ", "\n", "until = true", "timeout = 1s"),
         ("import ", "\n", "to = mock.test.Resource 'r'", "id = 'id'"),
         (
@@ -768,8 +799,8 @@ fn else_gap_comments_choose_the_else_line() {
         ),
     ] {
         assert_format(
-            &format!("if true {{}}{gap}else {{}}"),
-            &format!("if true {{\n{expected}\n}}\n"),
+            &format!("if true {{ 1 }}{gap}else {{ 1 }}"),
+            &format!("if true {{\n  1\n{expected}\n  1\n}}\n"),
         );
     }
 }
@@ -799,8 +830,8 @@ fn block_heads_keep_opening_braces_at_the_block_indent() {
         );
     }
     assert_format(
-        "if true {} else # c\n{ 1 }",
-        "if true {\n} else  # c\n{\n  1\n}\n",
+        "if true { 1 } else # c\n{ 1 }",
+        "if true {\n  1\n} else  # c\n{\n  1\n}\n",
     );
     assert_format(
         "fn outer() { for x in xs # c\n{ child {} } }",
@@ -1037,13 +1068,16 @@ fn top_level_comments_and_statement_spacing() {
         "import {\n}",
         "removed {\n}",
         "moved {\n}",
-        "fn f() {\n}",
-        "if true {\n}",
-        "for x in xs {\n}",
+        "fn f() {\n  1\n}",
+        "if true {\n  1\n}",
+        "for x in xs {\n  child {}\n}",
     ] {
         assert_format(&format!("{statement} # c"), &format!("{statement}  # c\n"));
     }
-    assert_format("for x in xs {}\n# c", "for x in xs {\n}\n# c\n");
+    assert_format(
+        "for x in xs {\n  child {}\n}\n# c",
+        "for x in xs {\n  child {}\n}\n# c\n",
+    );
     assert_format(
         "# a\n\n# b\n\nlet a = 1\n# next\nlet b = 2",
         "# a\n# b\n\nlet a = 1\n\n# next\nlet b = 2\n",

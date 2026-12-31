@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::parser::{SourceSpan, display_string_literal};
 
-use super::ResourceIdentity;
+use super::{AbsoluteBindingAddress, ResourceIdentity, map_absolute_binding_string};
 
 /// The authored construct that produced an anonymous resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,12 +88,12 @@ impl LegacyLoopAddress {
         Self(format!("{}.{}", prefix.exact_state_name(), self.0))
     }
 
-    fn remap_identity_prefix(&mut self, from: &ResourceIdentity, to: &ResourceIdentity) {
-        if let Some(rewritten) =
-            replace_identity_prefix(self.exact_state_name(), from.as_str(), to.as_str())
-        {
-            self.0 = rewritten;
-        }
+    fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self(address) = self;
+        *address = map_absolute_binding_string(address, map);
     }
 }
 
@@ -112,6 +112,7 @@ pub struct LoopSource {
     line: usize,
     column: usize,
     kind: LoopKind,
+    // This run-local scheduler key is independent of reconciled resource addresses.
     system_identity: ResourceIdentity,
     #[serde(skip, default)]
     authoring: Option<LoopAuthoring>,
@@ -428,13 +429,19 @@ impl LoopElementOrigin {
         ));
     }
 
-    fn remap_identity_prefix(&mut self, from: &ResourceIdentity, to: &ResourceIdentity) {
-        self.legacy.remap_identity_prefix(from, to);
-        if let Some(current_parent) = &mut self.current_parent
-            && let Some(rewritten) =
-                replace_identity_prefix(current_parent.as_str(), from.as_str(), to.as_str())
-        {
-            *current_parent = ResourceIdentity::new(rewritten);
+    pub(crate) fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
+            kind: _kind,
+            source: _source,
+            legacy,
+            current_parent,
+        } = self;
+        legacy.map_absolute_bindings(map);
+        if let Some(parent) = current_parent {
+            *parent = ResourceIdentity::new(map_absolute_binding_string(parent.as_str(), map));
         }
     }
 
@@ -506,14 +513,6 @@ impl LoopModulePrefixOrigin {
         Some((LegacyLoopAddress::new(from), to))
     }
 
-    pub(crate) fn remap_current_prefix(&mut self, from: &ResourceIdentity, to: &ResourceIdentity) {
-        if let Some(rewritten) =
-            replace_identity_prefix(self.current_prefix.as_str(), from.as_str(), to.as_str())
-        {
-            self.current_prefix = ResourceIdentity::new(rewritten);
-        }
-    }
-
     fn prefix_for_module(
         &mut self,
         current_parent: &ResourceIdentity,
@@ -529,9 +528,17 @@ impl LoopModulePrefixOrigin {
         self.origin.source_mut().scope_to_module(current_parent);
     }
 
-    fn remap_identity_prefix(&mut self, from: &ResourceIdentity, to: &ResourceIdentity) {
-        self.remap_current_prefix(from, to);
-        self.origin.remap_identity_prefix(from, to);
+    fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
+            origin,
+            current_prefix,
+        } = self;
+        origin.map_absolute_bindings(map);
+        *current_prefix =
+            ResourceIdentity::new(map_absolute_binding_string(current_prefix.as_str(), map));
     }
 }
 
@@ -611,12 +618,19 @@ impl LoopProvenance {
         }
     }
 
-    pub(crate) fn remap_identity_prefix(&mut self, from: &ResourceIdentity, to: &ResourceIdentity) {
-        if let Some(origin) = &mut self.direct {
-            origin.remap_identity_prefix(from, to);
+    pub(crate) fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
+            direct,
+            module_prefixes,
+        } = self;
+        if let Some(origin) = direct {
+            origin.map_absolute_bindings(map);
         }
-        for prefix in &mut self.module_prefixes {
-            prefix.remap_identity_prefix(from, to);
+        for prefix in module_prefixes {
+            prefix.map_absolute_bindings(map);
         }
     }
 
@@ -746,6 +760,17 @@ impl UnboundLoopTemplate {
     ) {
         self.source.scope_to_module(current_parent);
         self.legacy_base = self.legacy_base.with_parent_legacy(legacy_parent);
+    }
+
+    pub(crate) fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
+            source: _source,
+            legacy_base,
+        } = self;
+        legacy_base.map_absolute_bindings(map);
     }
 }
 
