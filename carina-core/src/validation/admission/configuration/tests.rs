@@ -1,4 +1,5 @@
 use super::*;
+use crate::executor::MutationLog;
 use crate::provider::*;
 use crate::resource::{AbsoluteBindingAddress, ConcreteValue, NoPlaceholder};
 use crate::schema::{AttributeType, DslTransform, TypeIdentity};
@@ -236,8 +237,11 @@ fn provider_config_admission_owns_exact_canonical_payload() {
         ready.inner.admitted.placements().len(),
         ready.attributes().len()
     );
-    crate::test_utils::provider_text::block_on(ProviderBoundary::initialize(&construction))
-        .unwrap();
+    crate::test_utils::provider_text::block_on(ProviderBoundary::initialize(
+        &construction,
+        &MutationLog::default(),
+    ))
+    .unwrap();
     assert_eq!(factory.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(
         factory.witnesses.load(Ordering::SeqCst),
@@ -399,8 +403,11 @@ fn provider_config_directory_empty_and_named_sessions_are_admitted() {
                 .attributes()
                 .is_empty()
         );
-        crate::test_utils::provider_text::block_on(ProviderBoundary::initialize(&construction))
-            .unwrap();
+        crate::test_utils::provider_text::block_on(ProviderBoundary::initialize(
+            &construction,
+            &MutationLog::default(),
+        ))
+        .unwrap();
     }
     assert_eq!(factory.initialized.load(Ordering::SeqCst), 2);
 }

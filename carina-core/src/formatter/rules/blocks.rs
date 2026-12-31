@@ -5,7 +5,7 @@ use super::super::format::Formatter;
 use super::super::parser::Rule;
 use super::super::writer::{BlankLines, BlockGap};
 
-impl Formatter {
+impl Formatter<'_> {
     pub(in crate::formatter) fn format_block_node(&mut self, node: &CstNode) {
         let open_index = node
             .children

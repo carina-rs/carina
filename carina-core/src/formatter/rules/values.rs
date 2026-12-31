@@ -24,7 +24,7 @@ fn list_items(children: &[CstChild]) -> impl Iterator<Item = ListItem<'_>> {
     })
 }
 
-impl Formatter {
+impl Formatter<'_> {
     pub(in crate::formatter) fn format_type_expr(&mut self, node: &CstNode) {
         let is_struct = node.children.iter().any(|child| {
             matches!(child,
@@ -108,7 +108,8 @@ impl Formatter {
             self.writer
                 .empty_list_comments_before(close.span.start, multiline);
         } else {
-            self.writer.begin_items();
+            self.writer
+                .begin_items(if multiline { "" } else { ", " }, sorted);
             for (index, item) in items.iter().enumerate() {
                 self.writer
                     .list_leading_before(item.child.start(), multiline);
@@ -134,15 +135,14 @@ impl Formatter {
                 if multiline {
                     self.writer.newline();
                 }
-                let sort_key = sorted.then(|| {
-                    item.child
-                        .first_token()
-                        .map(|token| token.text.clone())
-                        .unwrap_or_default()
-                });
+                let sort_key = item
+                    .child
+                    .first_token()
+                    .map(|token| token.text.as_str())
+                    .unwrap_or_default();
                 self.writer.end_item(sort_key);
             }
-            self.writer.finish_items(if multiline { "" } else { ", " });
+            self.writer.finish_items();
             self.writer.list_leading_before(close.span.start, multiline);
         }
         if multiline {

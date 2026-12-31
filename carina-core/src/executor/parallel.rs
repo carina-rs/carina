@@ -366,6 +366,7 @@ pub(super) async fn execute_effects_sequential<
     let result = ExecutionResult {
         success_count: input.precompleted_success_count,
         failures: super::FailureSink::default(),
+        mutation_mark: None,
         partial_count: 0,
         partial_diagnostics: Vec::new(),
         skip_count: 0,
@@ -379,6 +380,7 @@ pub(super) async fn execute_effects_sequential<
         data_source_values: input.data_source_values.clone(),
         bindings: std::mem::take(&mut input.bindings),
         failed_refreshes: HashSet::new(),
+        sent_updates: HashSet::new(),
     };
     let (mut accumulated, wait_identifiers) = ExecutionAccumulator::new(result);
     if input.precompleted_success_count > 0 {
@@ -539,6 +541,9 @@ pub(super) async fn execute_effects_sequential<
     let cleanup_loop = shutdown.cleanup_aware_loop();
 
     'execution: loop {
+        if in_flight.is_empty() && pending_refreshes.is_empty() {
+            accumulated.settle(provider.mutation_log());
+        }
         let undispatched_at_loop_start = actionable_indices
             .iter()
             .filter(|&&idx| !dispatched.contains(&idx))
@@ -943,6 +948,7 @@ pub(super) async fn execute_effects_sequential<
             // Snapshot bindings for this effect's resolution.
             let binding_snapshot = accumulated.result().bindings.clone();
             let wait_identifiers = wait_identifiers.clone();
+            let sent_updates = accumulated.sent_updates.clone();
             let provider_check_inputs = &input.provider_check_inputs;
             let runtime_authored = runtime_authored_resource_ids.contains(effect.resource_id());
             let module_gate = &module_gate;
@@ -1042,6 +1048,7 @@ pub(super) async fn execute_effects_sequential<
                     runtime_authored,
                     preparation: &preparation,
                     progress: progress_ref,
+                    sent_updates: &sent_updates,
                 };
                 // Preparation and dispatch each retain a large provider state
                 // machine. Store them separately on the heap so their frames
@@ -1652,6 +1659,7 @@ pub(super) async fn execute_effects_sequential<
     // Every loop exit passes through this point, so the total includes both
     // cleanup abandonment and any release-mode fail-safe interruptions that
     // were emitted while processing a completed future.
+    let had_in_flight = !in_flight.is_empty();
     let abandonment = in_flight.abandon(observer);
     if abandonment.interrupted_count > 0 {
         accumulated.mutate(|result| result.interrupted_count += abandonment.interrupted_count);
@@ -1676,6 +1684,9 @@ pub(super) async fn execute_effects_sequential<
         }
     };
     cancelled |= refresh_cancelled;
+    if !refresh_cancelled && !had_in_flight && abandonment.interrupted_count == 0 {
+        accumulated.settle(provider.mutation_log());
+    }
 
     let report_unresolved_constraints =
         accumulated.result().failure_count() == 0 && accumulated.result().skip_count == 0;

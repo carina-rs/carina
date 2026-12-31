@@ -3093,6 +3093,31 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
         }
     }
 
+    /// Whether the plan can change the live current object's dependency authority.
+    pub(crate) fn mutates_current(&self) -> bool {
+        match self {
+            Effect::Create(_)
+            | Effect::ResumeCreate { .. }
+            | Effect::Update { .. }
+            | Effect::Import { .. }
+            | Effect::Delete {
+                generation: EffectGeneration::Current,
+                ..
+            }
+            | Effect::DeferredCreate(_)
+            | Effect::DeferredReplace(_) => true,
+            Effect::Read { .. }
+            | Effect::Remove { .. }
+            | Effect::Move(_)
+            | Effect::ReleaseListKeys { .. }
+            | Effect::Wait { .. }
+            | Effect::Delete {
+                generation: EffectGeneration::Deposed(_),
+                ..
+            } => false,
+        }
+    }
+
     /// Returns whether this is a state-only operation.
     pub fn is_state_operation(&self) -> bool {
         match self {

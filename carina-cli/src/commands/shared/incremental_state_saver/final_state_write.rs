@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use carina_core::executor::CheckpointResult;
+use carina_core::executor::{CheckpointResult, MutationMark};
 use carina_state::{StateBackend, StateFile};
 
 use super::FinalStateBase;
 use crate::commands::shared::finalize::StatePersistence;
-use crate::commands::shared::lock_heartbeat::{StateLockMode, StateLockRef};
+use crate::commands::shared::lock_heartbeat::StateLockRef;
 use crate::commands::shared::managed_refresh::SkippedRetirement;
 use crate::commands::shared::state_writeback::{
     ApplyStateSaveInputs, AssembledState, SkippedExports,
@@ -17,7 +17,6 @@ use crate::output_style::{ColorMode, Colorize};
 pub(crate) struct FinalStateWrite {
     state: AssembledState,
     saver_error: Option<AppError>,
-    skipped_retirements: Vec<SkippedRetirement>,
 }
 
 impl FinalStateWrite {
@@ -26,19 +25,16 @@ impl FinalStateWrite {
         inputs: &ApplyStateSaveInputs<S>,
         result: &CheckpointResult<S>,
     ) -> Self {
-        let (state, skipped_retirements) = inputs.assemble_state(base.state, result);
         Self {
-            state,
+            state: inputs.assemble_state(base.state, result),
             saver_error: base.error,
-            skipped_retirements,
         }
     }
 
-    pub(crate) fn from_base(base: FinalStateBase) -> Self {
+    pub(crate) fn from_base(base: FinalStateBase, mark: Option<MutationMark>) -> Self {
         Self {
-            state: AssembledState::without_failures(base.state),
+            state: AssembledState::without_failures(base.state, mark),
             saver_error: base.error,
-            skipped_retirements: Vec::new(),
         }
     }
 
@@ -51,7 +47,7 @@ impl FinalStateWrite {
     }
 
     pub(in crate::commands::shared) fn skipped_retirements(&self) -> &[SkippedRetirement] {
-        &self.skipped_retirements
+        self.state.skipped_retirements()
     }
 
     pub(crate) async fn write(
@@ -64,27 +60,17 @@ impl FinalStateWrite {
         later: Result<SkippedExports, AppError>,
     ) -> Result<SkippedExports, AppError> {
         // Provider mutations must be durable even when export resolution failed.
-        let saved = match lock.mode() {
-            StateLockMode::Held(lock) => {
-                crate::commands::apply::save_state_locked_after_execute(
-                    backend,
-                    lock,
-                    self.state.state_mut(),
-                    persistence,
-                )
-                .await
-            }
-            StateLockMode::Disabled(disabled) => {
-                crate::commands::apply::save_state_unlocked_after_execute(
-                    backend,
-                    disabled,
-                    self.state.state_mut(),
-                    persistence,
-                )
-                .await
-            }
-        };
-        for skipped in &self.skipped_retirements {
+        let saved = crate::commands::apply::save_state_after_execute(
+            backend,
+            lock,
+            self.state.state_mut(),
+            persistence,
+        )
+        .await;
+        if let (Ok(written), Some(mark)) = (&saved, self.state.covered_mutations()) {
+            mark.confirm(written);
+        }
+        for skipped in self.state.skipped_retirements() {
             log::warn!("{skipped}");
         }
         if saved.is_ok() {

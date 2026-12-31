@@ -40,7 +40,7 @@ use carina_core::resource::{ConcreteValue, State};
 use carina_core::shutdown::ShutdownToken;
 use carina_core::upstream_exports::AdmittedRemoteBindings;
 use carina_core::value::RenderedKey;
-use carina_state::{HeldLock, StateBackend, StateFile, StorageReadiness};
+use carina_state::{StateBackend, StateFile, StorageReadiness};
 
 #[cfg(test)]
 use carina_core::parser::ProviderConfig;
@@ -57,16 +57,17 @@ use crate::commands::plan::{
 };
 use crate::commands::shared::effect_execution::execute_import_effects;
 use crate::commands::shared::finalize::{
-    FinalizationContext, LockCommandOutcome, StatePersistence, finalize_after_execute,
-    finish_lock_command,
+    FinalizationContext, StatePersistence, finalize_after_execute,
 };
 use crate::commands::shared::incremental_state_saver::{
     FinalStateBase, IncrementalStateSaver, MidRunStateWriter,
 };
 use crate::commands::shared::lock_heartbeat::{
-    HeartbeatOutcome, StateLock, StateLockMode, StateLockPreparation, StateLockRef,
-    UnlockedStateLock, with_lock_heartbeat,
+    LockRun, StateLockMode, StateLockPreparation, StateLockRef, UnlockedStateLock,
+    with_lock_heartbeat, with_state_lock,
 };
+#[cfg(test)]
+use crate::commands::shared::lock_heartbeat::{StateLock, run_with_state_lock};
 use crate::commands::shared::managed_refresh::{
     ApplyStateRemovals, ManagedRefreshRead, SkippedRetirement, format_missing_removal_reasons,
 };
@@ -80,7 +81,6 @@ use crate::commands::shared::state_writeback::{
     apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
     resolve_export_values_post_apply,
 };
-use crate::commands::state::map_lock_error;
 use crate::cursor::CursorReveal;
 use crate::display::print_plan;
 use crate::error::{
@@ -1064,39 +1064,56 @@ pub(crate) async fn finalize_apply<S: Clone>(
     Ok((skipped_exports, skipped_retirements))
 }
 
-/// Renew the lock and write state with lock validation.
+/// Write state using the command's lock mode, without releasing the lock.
 ///
-/// This ensures that the lock is still held before writing state, preventing
-/// silent state corruption when a lock has expired and been acquired by another
-/// process during a long-running operation.
-pub(crate) async fn save_state_locked(
+/// With locking enabled, renew and validate the lock before writing so an
+/// expired or stolen lock cannot silently corrupt state. Explicitly disabled
+/// locking instead uses the unlocked witness to authorize the write.
+pub(crate) async fn save_state(
     backend: &dyn StateBackend,
-    lock: &HeldLock,
+    lock: StateLockRef<'_>,
     state: &mut StateFile,
-) -> Result<(), AppError> {
-    let renewed = backend.renew_lock(lock).await.map_err(AppError::Backend)?;
-    state.increment_serial();
-    backend
-        .write_state_locked(state, &renewed)
-        .await
-        .map(|_| ())
-        .map_err(AppError::Backend)
+) -> Result<carina_state::StateWritten, AppError> {
+    match lock.mode() {
+        StateLockMode::Held(held) => {
+            let renewed = backend.renew_lock(held).await.map_err(|error| {
+                lock.writes().observe_loss(&error);
+                AppError::Backend(error)
+            })?;
+            state.increment_serial();
+            lock.writes()
+                .write(|| backend.write_state_locked(state, &renewed))
+                .await
+                .map_err(AppError::Backend)
+        }
+        StateLockMode::Disabled(disabled) => save_state_unlocked(backend, disabled, state).await,
+    }
 }
 
-pub(crate) async fn save_state_locked_after_execute(
+pub(crate) async fn save_state_after_execute(
     backend: &dyn StateBackend,
-    lock: &HeldLock,
+    lock: StateLockRef<'_>,
     state: &mut StateFile,
     persistence: StatePersistence<'_>,
-) -> Result<(), AppError> {
+) -> Result<carina_state::StateWritten, AppError> {
     match persistence {
-        StatePersistence::Normal => save_state_locked(backend, lock, state).await,
+        StatePersistence::Normal => save_state(backend, lock, state).await,
         StatePersistence::CancellationCleanup(backend) => {
             state.increment_serial();
-            backend
-                .write_state_locked_for_cleanup(state, lock)
+            lock.writes()
+                .write(|| async {
+                    match lock.mode() {
+                        StateLockMode::Held(held) => {
+                            backend.write_state_locked_for_cleanup(state, held).await
+                        }
+                        StateLockMode::Disabled(disabled) => {
+                            backend
+                                .write_state_for_cleanup(state, disabled.section())
+                                .await
+                        }
+                    }
+                })
                 .await
-                .map(|_| ())
                 .map_err(AppError::Backend)
         }
     }
@@ -1106,36 +1123,17 @@ pub(crate) async fn save_state_locked_after_execute(
 ///
 /// Used when `--lock=false` is specified. Increments the serial number and
 /// writes using `write_state` (no lock check).
-pub(crate) async fn save_state_unlocked(
+async fn save_state_unlocked(
     backend: &dyn StateBackend,
     unlocked: &UnlockedStateLock,
     state: &mut StateFile,
-) -> Result<(), AppError> {
+) -> Result<carina_state::StateWritten, AppError> {
     state.increment_serial();
-    backend
-        .write_state(state, unlocked.section())
+    unlocked
+        .writes()
+        .write(|| backend.write_state(state, unlocked.section()))
         .await
-        .map(|_| ())
         .map_err(AppError::Backend)
-}
-
-pub(crate) async fn save_state_unlocked_after_execute(
-    backend: &dyn StateBackend,
-    disabled: &UnlockedStateLock,
-    state: &mut StateFile,
-    persistence: StatePersistence<'_>,
-) -> Result<(), AppError> {
-    match persistence {
-        StatePersistence::Normal => save_state_unlocked(backend, disabled, state).await,
-        StatePersistence::CancellationCleanup(backend) => {
-            state.increment_serial();
-            backend
-                .write_state_for_cleanup(state, disabled.section())
-                .await
-                .map(|_| ())
-                .map_err(AppError::Backend)
-        }
-    }
 }
 
 /// Remove pre-#3181 identifier-less data-source rows identified by the
@@ -1158,10 +1156,7 @@ pub(crate) async fn prune_legacy_data_source_rows_persist_if_changed(
     if state.remove_legacy_data_source_rows(data_sources) == 0 {
         return Ok(());
     }
-    match lock.mode() {
-        StateLockMode::Held(lock) => save_state_locked(backend, lock, state).await?,
-        StateLockMode::Disabled(disabled) => save_state_unlocked(backend, disabled, state).await?,
-    }
+    save_state(backend, lock, state).await?;
     Ok(())
 }
 
@@ -1221,12 +1216,7 @@ pub(crate) async fn persist_exports_only(
     })?;
     let resolution = materialize_exports(&values)?;
     let skipped_exports = resolution.write_into(color_mode, &mut state);
-    match lock.mode() {
-        StateLockMode::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
-        StateLockMode::Disabled(disabled) => {
-            save_state_unlocked(backend, disabled, &mut state).await?
-        }
-    }
+    save_state(backend, lock, &mut state).await?;
     println!(
         "  {} State saved (serial: {})",
         "✓".green(color_mode),
@@ -1252,12 +1242,7 @@ async fn persist_directives_only(
     mut state: StateFile,
     directive_change_count: usize,
 ) -> Result<(), AppError> {
-    match lock.mode() {
-        StateLockMode::Held(lock) => save_state_locked(backend, lock, &mut state).await?,
-        StateLockMode::Disabled(disabled) => {
-            save_state_unlocked(backend, disabled, &mut state).await?
-        }
-    }
+    save_state(backend, lock, &mut state).await?;
     println!(
         "  {} State saved (serial: {})",
         "✓".green(color_mode),
@@ -1784,48 +1769,32 @@ async fn run_apply_using(
 
     // Must stay before acquire_lock and before operation providers are built.
     let preparation = prepare_apply_storage(runtime, backend.as_ref(), &cancel).await?;
-    let color_mode = runtime.color_mode();
 
-    // Acquire lock (unless --lock=false)
-    let state_lock = if lock {
-        println!("{}", "Acquiring state lock...".cyan(color_mode));
-        let acquired = preparation
-            .acquire(backend.as_ref(), "apply")
+    let timing = with_state_lock(
+        runtime,
+        &backend,
+        path,
+        lock,
+        "apply",
+        preparation,
+        async |state_lock| {
+            symlink_retarget_test_barrier("CARINA_TEST_APPLY_LOCK_HANDSHAKE_DIR").await;
+            // All code after lock acquisition observes the shared cancellation token.
+            // A lock that survives execution is released after cancellation; proven
+            // heartbeat loss leaves no capability in the run that could be released.
+            Box::pin(run_apply_locked_owned(
+                validated_config,
+                auto_approve,
+                backend.clone(),
+                state_lock,
+                project,
+                provider_context,
+                cancel.clone(),
+                observer_factory,
+                parallelism,
+            ))
             .await
-            .map_err(|error| map_lock_error(error, path))?;
-        println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::Held(acquired)
-    } else {
-        println!(
-            "{}",
-            "Warning: State locking is disabled. This is unsafe if others might run commands against the same state."
-                .yellow(color_mode)
-                .bold(color_mode)
-        );
-        preparation.disabled_by_cli_flag()
-    };
-
-    symlink_retarget_test_barrier("CARINA_TEST_APPLY_LOCK_HANDSHAKE_DIR").await;
-
-    // All code after lock acquisition observes the shared cancellation token.
-    // A lock that survives execution is released after cancellation; proven
-    // heartbeat loss returns without a capability that could be released.
-    let outcome = run_apply_locked_owned(
-        validated_config,
-        auto_approve,
-        backend.clone(),
-        state_lock,
-        project,
-        provider_context,
-        cancel.clone(),
-        observer_factory,
-        parallelism,
-    )
-    .await;
-    let timing = finish_lock_command(
-        color_mode,
-        FinalizationContext::new(&backend, path),
-        outcome,
+        },
     )
     .await?;
     if let Some(elapsed) = timing {
@@ -1980,37 +1949,28 @@ async fn run_apply_locked_owned(
     mut validated_config: ValidatedConfig,
     auto_approve: bool,
     backend: carina_state::PublishedBackend,
-    lock: StateLock,
+    lock: &mut LockRun,
     project_dir: &ResolvedPath,
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_>,
     parallelism: NonZeroUsize,
-) -> LockCommandOutcome<Result<Option<Duration>, AppError>> {
+) -> Result<Option<Duration>, AppError> {
     let project_label = project_dir.source_label();
     let project_display = project_label.as_path();
     let runtime = validated_config.context().runtime().clone();
     let color_mode = validated_config.context().runtime().color_mode();
-    let mut state_file = match carina_state::ObservationStateAuthority::load(backend.as_ref())
+    let mut state_file = carina_state::ObservationStateAuthority::load(backend.as_ref())
         .await
         .map(|(file, authority)| authority.bind(file))
-        .map_err(AppError::Backend)
-    {
-        Ok(state) => state,
-        Err(error) => {
-            return LockCommandOutcome::Kept {
-                result: Err(error),
-                lock,
-            };
-        }
-    };
+        .map_err(AppError::Backend)?;
     // Reconcile against normalized state, but defer its cleanup write until
     // upstream and provider inputs have passed the load-time checks.
     let removed_legacy_data_source_rows = state_file.as_mut().is_some_and(|state| {
         state.remove_legacy_data_source_rows(&validated_config.resources().parsed().data_sources)
             > 0
     });
-    let heartbeat_outcome = with_lock_heartbeat(
+    let heartbeat_result = with_lock_heartbeat(
         backend.shared_backend(),
         lock,
         cancel,
@@ -2575,20 +2535,10 @@ async fn run_apply_locked_owned(
             )))
         },
     )
-    .await;
-    let (heartbeat_result, lock) = match heartbeat_outcome {
-        HeartbeatOutcome::Kept { result, lock } => (result, lock),
-        HeartbeatOutcome::Lost {
-            result: _result,
-            lost,
-        } => {
-            return LockCommandOutcome::Lost(AppError::StateLockLost {
-                error: lost.into_error(),
-            });
-        }
-    };
+    .await?;
+    let lock = lock.as_ref()?;
 
-    let op_result = async {
+    async {
         match heartbeat_result? {
             SourceApplyAfterHeartbeat::Done(result) => Ok(result),
             SourceApplyAfterHeartbeat::PersistExports(context) => {
@@ -2610,7 +2560,7 @@ async fn run_apply_locked_owned(
                     persist_directives_only(
                         color_mode,
                         backend.as_ref(),
-                        lock.as_ref(),
+                        lock,
                         state_file.unwrap_or_default(),
                         directive_change_count,
                     )
@@ -2620,7 +2570,7 @@ async fn run_apply_locked_owned(
                         no_provider_writes,
                         color_mode,
                         backend.as_ref(),
-                        lock.as_ref(),
+                        lock,
                         state_file,
                         &resources,
                         &data_source_values,
@@ -2678,7 +2628,7 @@ async fn run_apply_locked_owned(
                                     provider_context: &provider_context,
                                 }),
                                 backend: backend.as_ref(),
-                                lock: lock.as_ref(),
+                                lock,
                                 wait_aliases: &wait_aliases,
                                 pre_resolve_compositions: &pre_resolve_compositions,
                             },
@@ -2700,12 +2650,7 @@ async fn run_apply_locked_owned(
             }
         }
     }
-    .await;
-
-    LockCommandOutcome::Kept {
-        result: op_result,
-        lock,
-    }
+    .await
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -2772,22 +2717,25 @@ async fn run_apply_locked_canonical(
     let project =
         ResolvedPath::new(project_dir).map_err(|error| AppError::Config(error.to_string()))?;
     let color_mode = validated_config.context().runtime().color_mode();
-    let outcome = run_apply_locked_owned(
-        validated_config,
-        auto_approve,
-        backend.clone(),
-        lock,
-        &project,
-        provider_context,
-        cancel.clone(),
-        observer_factory,
-        parallelism,
-    )
-    .await;
-    finish_lock_command(
+    run_with_state_lock(
         color_mode,
+        validated_config.context().runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, project_dir),
-        outcome,
+        lock,
+        async |lock| {
+            Box::pin(run_apply_locked_owned(
+                validated_config,
+                auto_approve,
+                backend.clone(),
+                lock,
+                &project,
+                provider_context,
+                cancel.clone(),
+                observer_factory,
+                parallelism,
+            ))
+            .await
+        },
     )
     .await
 }
@@ -3527,44 +3475,30 @@ async fn run_apply_from_plan_using(
 
     let section = cancel.enter_cleanup_section()?;
 
-    // Acquire lock (unless --lock=false)
-    let state_lock = if lock {
-        println!("{}", "Acquiring state lock...".cyan(color_mode));
-        let li = backend
-            .acquire_lock("apply", section)
+    let timing = with_state_lock(
+        runtime,
+        &backend,
+        &source_path,
+        lock,
+        "apply",
+        StateLockPreparation::new(section),
+        async |state_lock| {
+            Box::pin(run_apply_from_plan_locked_owned(
+                color_mode,
+                runtime.hooks(),
+                inspected_plan,
+                provider_context,
+                auto_approve,
+                backend.clone(),
+                state_lock,
+                apply_target,
+                base_dir,
+                cancel.clone(),
+                observer_factory,
+                parallelism,
+            ))
             .await
-            .map_err(|error| map_lock_error(error, &source_path))?;
-        println!("  {} Lock acquired", "✓".green(color_mode));
-        StateLock::Held(li)
-    } else {
-        println!(
-            "{}",
-            "Warning: State locking is disabled. This is unsafe if others might run commands against the same state."
-                .yellow(color_mode)
-                .bold(color_mode)
-        );
-        StateLock::disabled_by_cli_flag(section)
-    };
-
-    let outcome = run_apply_from_plan_locked_owned(
-        color_mode,
-        runtime.hooks(),
-        inspected_plan,
-        provider_context,
-        auto_approve,
-        backend.clone(),
-        state_lock,
-        apply_target,
-        base_dir,
-        cancel.clone(),
-        observer_factory,
-        parallelism,
-    )
-    .await;
-    let timing = finish_lock_command(
-        color_mode,
-        FinalizationContext::new(&backend, &source_path),
-        outcome,
+        },
     )
     .await
     .map_err(|error| error.with_project_dir(&source_path))?;
@@ -3583,52 +3517,34 @@ async fn run_apply_from_plan_locked_owned(
     provider_context: &ProviderContext,
     auto_approve: bool,
     backend: carina_state::PublishedBackend,
-    lock: StateLock,
+    lock: &mut LockRun,
     apply_target: ApplyTarget<'_>,
     source: &ResolvedPath,
     cancel: ShutdownToken,
     observer_factory: &ObserverFactory<'_, SavedModuleSource>,
     parallelism: NonZeroUsize,
-) -> LockCommandOutcome<Result<Option<Duration>, AppError>> {
-    macro_rules! try_with_lock {
-        ($expression:expr) => {
-            match $expression {
-                Ok(value) => value,
-                Err(error) => {
-                    return LockCommandOutcome::Kept {
-                        result: Err(error),
-                        lock,
-                    };
-                }
-            }
-        };
-    }
-
+) -> Result<Option<Duration>, AppError> {
     let project_dir = apply_target.source_dir();
     let legacy_data_source_ids = inspected_plan.legacy_data_source_ids();
     // Validate lineage and serial against the original locked state.
-    let (mut state_file, observation_authority) = try_with_lock!(
+    let (mut state_file, observation_authority) =
         carina_state::ObservationStateAuthority::load(backend.as_ref())
             .await
-            .map_err(AppError::Backend)
-    );
+            .map_err(AppError::Backend)?;
     if let Some(ref state) = state_file {
         // Validate state lineage
         if let Some(plan_lineage) = inspected_plan.state_lineage()
             && state.lineage != plan_lineage
         {
-            return LockCommandOutcome::Kept {
-                result: Err(AppError::Config(format!(
-                    "State lineage mismatch: plan was created for lineage '{}' but current state has '{}'",
-                    plan_lineage, state.lineage
-                ))),
-                lock,
-            };
+            return Err(AppError::Config(format!(
+                "State lineage mismatch: plan was created for lineage '{}' but current state has '{}'",
+                plan_lineage, state.lineage
+            )));
         }
     }
 
     let (inspected_plan, name_override_cleanup) =
-        try_with_lock!(inspected_plan.admit_names(state_file.as_ref()));
+        inspected_plan.admit_names(state_file.as_ref())?;
 
     if let Some(ref state) = state_file {
         // Warn on serial mismatch (state may have drifted)
@@ -3647,11 +3563,11 @@ async fn run_apply_from_plan_locked_owned(
         }
     }
 
-    let inspected_plan = try_with_lock!(ProviderBoundPlanFile::reload_in_flight_from_locked_state(
+    let inspected_plan = ProviderBoundPlanFile::reload_in_flight_from_locked_state(
         inspected_plan,
         state_file.as_ref(),
-        source
-    ));
+        source,
+    )?;
 
     // A typed `read` address plus an identifier-less row shape distinguishes
     // historical pre-#3181 data-source rows without erasing an identifier-
@@ -3661,7 +3577,7 @@ async fn run_apply_from_plan_locked_owned(
     let removed_legacy_data_source_rows = state_file.as_mut().is_some_and(|state| {
         state.remove_legacy_data_source_rows_by_ids(&legacy_data_source_ids) > 0
     });
-    let heartbeat_outcome = with_lock_heartbeat(
+    let heartbeat_result = with_lock_heartbeat(
         backend.shared_backend(),
         lock,
         cancel,
@@ -4117,20 +4033,10 @@ async fn run_apply_from_plan_locked_owned(
             )))
         },
     )
-    .await;
-    let (heartbeat_result, lock) = match heartbeat_outcome {
-        HeartbeatOutcome::Kept { result, lock } => (result, lock),
-        HeartbeatOutcome::Lost {
-            result: _result,
-            lost,
-        } => {
-            return LockCommandOutcome::Lost(AppError::StateLockLost {
-                error: lost.into_error(),
-            });
-        }
-    };
+    .await?;
+    let lock = lock.as_ref()?;
 
-    let op_result = async {
+    async {
         match heartbeat_result? {
             SavedPlanApplyAfterHeartbeat::Done(result) => Ok(result),
             SavedPlanApplyAfterHeartbeat::PersistStateOnly(context) => {
@@ -4141,7 +4047,7 @@ async fn run_apply_from_plan_locked_owned(
                 persist_directives_only(
                     color_mode,
                     backend.as_ref(),
-                    lock.as_ref(),
+                    lock,
                     state,
                     directive_change_count,
                 )
@@ -4173,7 +4079,7 @@ async fn run_apply_from_plan_locked_owned(
                                 // (#2932).
                                 export_resolution_inputs: None,
                                 backend: backend.as_ref(),
-                                lock: lock.as_ref(),
+                                lock,
                                 // No export resolution runs here, but pass the reconstructed
                                 // aliases so the value is correct if a future plan file persists
                                 // export parameters.
@@ -4200,12 +4106,7 @@ async fn run_apply_from_plan_locked_owned(
             }
         }
     }
-    .await;
-
-    LockCommandOutcome::Kept {
-        result: op_result,
-        lock,
-    }
+    .await
 }
 
 #[cfg(test)]
@@ -4226,53 +4127,44 @@ async fn run_apply_from_plan_locked(
     let source = ResolvedPath::new(apply_target.source_dir())
         .map_err(|error| AppError::Config(error.to_string()))?;
     let color_mode = runtime.color_mode();
-    let loading_configs = inspected_plan
-        .provider_configs()
-        .as_provider_configs()
-        .iter()
-        .map(carina_core::parser::ProviderConfig::loading_projection)
-        .collect::<Vec<_>>();
-    let inspected_plan = match ProviderLoad::load_loading(
-        runtime,
-        &loading_configs,
-        &source,
-        &mut crate::commands::human_provider_notices(runtime.color_mode()),
-    )
-    .and_then(ProviderLoad::into_complete)
-    .and_then(|providers| ProviderBoundPlanFile::for_test(inspected_plan, providers, &source))
-    {
-        Ok(inspected_plan) => inspected_plan,
-        Err(error) => {
-            return finish_lock_command(
-                color_mode,
-                FinalizationContext::new(&backend, apply_target.source_dir()),
-                LockCommandOutcome::Kept {
-                    result: Err(error),
-                    lock,
-                },
-            )
-            .await;
-        }
-    };
-    let outcome = run_apply_from_plan_locked_owned(
+    run_with_state_lock(
         color_mode,
-        runtime.hooks(),
-        inspected_plan,
-        provider_context,
-        auto_approve,
-        backend.clone(),
-        lock,
-        apply_target,
-        &source,
-        cancel.clone(),
-        observer_factory,
-        parallelism,
-    )
-    .await;
-    finish_lock_command(
-        color_mode,
+        runtime.mutation_log().clone(),
         FinalizationContext::new(&backend, apply_target.source_dir()),
-        outcome,
+        lock,
+        async |lock| {
+            let loading_configs = inspected_plan
+                .provider_configs()
+                .as_provider_configs()
+                .iter()
+                .map(carina_core::parser::ProviderConfig::loading_projection)
+                .collect::<Vec<_>>();
+            let inspected_plan = ProviderLoad::load_loading(
+                runtime,
+                &loading_configs,
+                &source,
+                &mut crate::commands::human_provider_notices(runtime.color_mode()),
+            )
+            .and_then(ProviderLoad::into_complete)
+            .and_then(|providers| {
+                ProviderBoundPlanFile::for_test(inspected_plan, providers, &source)
+            })?;
+            Box::pin(run_apply_from_plan_locked_owned(
+                color_mode,
+                runtime.hooks(),
+                inspected_plan,
+                provider_context,
+                auto_approve,
+                backend.clone(),
+                lock,
+                apply_target,
+                &source,
+                cancel.clone(),
+                observer_factory,
+                parallelism,
+            ))
+            .await
+        },
     )
     .await
 }
