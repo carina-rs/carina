@@ -162,14 +162,20 @@ let cs = for (_, x) in g.generated_strings {
 
 Without `let`, `carina destroy` stops if state has a resource the loop may have
 created: one in the same module, of the same type, that no other declaration
-stands for. This can include a resource the loop did not create. To continue,
-run `carina apply` first, remove `prevent_destroy`, or put `let` on the `for`
-and apply.
+stands for. This can include a resource the loop did not create. In a nested
+module, every resource without `let` under the same outermost module call counts
+as the same module. You can:
+
+- run `carina apply` first. A resource the loop created is then recorded as
+  protected and stays. One that nothing declares any more is deleted by that
+  apply;
+- put `let` on the `for` and apply, with the same effect;
+- remove `prevent_destroy` to allow the deletion.
 
 `carina plan` and `carina apply` stop under the same conditions when the change
 itself makes the list unknown, for example by replacing the resource the list
-comes from. Undo that change and apply `prevent_destroy` first, or remove
-`prevent_destroy`.
+comes from. To keep the resource, undo that change. To allow the deletion,
+remove `prevent_destroy`.
 
 If the value of `prevent_destroy` also comes from the list, for example
 `prevent_destroy = x.protect`, Carina does not know whether the child is

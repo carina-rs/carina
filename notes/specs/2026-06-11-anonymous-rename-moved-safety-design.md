@@ -453,7 +453,15 @@ is on:
   A resource the `for` never created can match too, which was accepted because a
   deletion cannot be undone;
 - a `for` with `let` whose list is not known, if the row still has the name it
-  got before the `let` was added, under the same three conditions.
+  got before the `let` was added, under the same three conditions;
+- any declaration above at an address of a group connected by moves, including a
+  `for` child that a `moved` block names as `to`.
+
+A resource without `let` in a nested module is recorded under the outermost
+module instance only (`o.mock_test_resource_<hash>` for a resource in `o.i`).
+State does not tell which inner module it came from, so "same module" means the
+same outermost instance for such rows. A row left over from another module
+inside `o` therefore also stops the command, unless it is still declared.
 
 The provider instance is not compared in any of them. These rules only add
 protection. They never replace the protection recorded in state.
