@@ -23,9 +23,10 @@ use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::resource::plan_input_desired_resources;
 use crate::resource::{
-    AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
-    PlanInputDesiredResources, PresentResourceState, ResolvedDataSource, ResolvedResource,
-    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, ConcreteValue, Current, Directives, MaskedComparisonAttributes,
+    PlanInputCurrent, PlanInputDesired, PlanInputDesiredResources, PresentResourceState,
+    ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
+    SnapshotState as State, Value,
 };
 use crate::row_protection::{DeclaredProtections, RowDeletionProtection};
 use crate::schema::{
@@ -824,9 +825,14 @@ pub(super) fn find_changed_create_only_for_resource<S, D>(
         .collect()
 }
 
-fn cascade_ref_attrs(resource: &ResolvedResource, dependency: &ResolvedResourceId) -> Vec<RefAttr> {
+fn cascade_ref_attrs(
+    resource: &ResolvedResource,
+    dependency: &ResolvedResourceId,
+    masked: &MaskedComparisonAttributes,
+) -> Vec<RefAttr> {
     resource
         .referencing_attributes(dependency)
+        .filter(|(attribute, _)| !masked.is_fully_masked(attribute))
         .map(|(attribute, hint)| RefAttr {
             attribute: attribute.to_owned(),
             hint: hint.to_owned(),
@@ -2307,7 +2313,7 @@ fn promote_pending_replaces_for_dependents(
                         Some(schema),
                         context,
                     );
-                    let ref_attrs = cascade_ref_attrs(resource, dependency)
+                    let ref_attrs = cascade_ref_attrs(resource, dependency, &masked)
                         .into_iter()
                         .filter(|reference| {
                             if reader.prefix_is_unchanged(&reference.attribute) {
@@ -2668,7 +2674,13 @@ mod review3_tests {
             let resource = graph
                 .resolve_resource(consumer, &SchemaRegistry::new())
                 .unwrap();
-            let attrs = cascade_ref_attrs(&resource, &dependency);
+            let desired = PlanInputDesired::with_resource_schema(&resource, None);
+            let masked = desired.masked_comparison(
+                &crate::resource::CanonicalComparisonAttributes::default(),
+                None,
+                None,
+            );
+            let attrs = cascade_ref_attrs(&resource, &dependency, &masked);
             assert_eq!(attrs.len(), 1);
             assert_eq!(attrs[0].attribute, "input");
             assert_eq!(attrs[0].hint, expected);

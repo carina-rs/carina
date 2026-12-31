@@ -103,9 +103,15 @@ pub(crate) struct MaskedComparisonAttributes {
     desired: CanonicalComparisonAttributes,
     current: CanonicalComparisonAttributes,
     saved: Option<CanonicalComparisonAttributes>,
+    /// Present in unmasked desired, absent from both masked comparison sides.
+    fully_masked_desired_attributes: HashSet<String>,
 }
 
 impl MaskedComparisonAttributes {
+    pub(crate) fn is_fully_masked(&self, attribute: &str) -> bool {
+        self.fully_masked_desired_attributes.contains(attribute)
+    }
+
     /// Display-only accounting for whole attributes removed by the mask. This
     /// uses key presence, never reference equality on the ignored values.
     pub(crate) fn fully_masked_attribute_count(
@@ -115,11 +121,7 @@ impl MaskedComparisonAttributes {
     ) -> usize {
         desired
             .keys()
-            .filter(|key| {
-                current.contains_key(key)
-                    && !self.desired.contains_key(key)
-                    && !self.current.contains_key(key)
-            })
+            .filter(|key| current.contains_key(key) && self.is_fully_masked(key))
             .count()
     }
 
@@ -193,10 +195,18 @@ impl ResolvedIgnoreChanges {
                 ),
             }
         };
+        let masked_desired = mask(desired);
+        let masked_current = mask(current);
+        let fully_masked_desired_attributes = desired
+            .keys()
+            .filter(|key| !masked_desired.contains_key(key) && !masked_current.contains_key(key))
+            .cloned()
+            .collect();
         MaskedComparisonAttributes {
-            desired: mask(desired),
-            current: mask(current),
+            desired: masked_desired,
+            current: masked_current,
             saved: saved.map(mask),
+            fully_masked_desired_attributes,
         }
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &ResolvedIgnorePath> {
