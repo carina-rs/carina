@@ -571,7 +571,7 @@ pub struct SchemaUnresolvedDeferredCreatePayload<
 
 impl<S, V: PlanValueKind> SchemaUnresolvedDeferredCreatePayload<S, V> {
     pub fn template(&self) -> &SchemaUnresolvedDeferredForExpression<S, V, V::Template> {
-        self.template.as_expression()
+        &self.template
     }
 
     pub fn id(&self) -> &ResolvedResourceId {
@@ -653,7 +653,7 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             dependency_template,
             takeovers,
         } = DeferredCreatePayloadWire::<S, V>::deserialize(deserializer)?;
-        validate_deferred_payload::<De::Error, S, V, _>(&id, template.as_expression(), &takeovers)?;
+        validate_deferred_payload::<De::Error, S, V, _>(&id, &template, &takeovers)?;
         Ok(Self {
             template,
             dependency_template,
@@ -993,7 +993,7 @@ pub struct SchemaUnresolvedDeferredReplacePayload<
 
 impl<S, V: PlanValueKind> SchemaUnresolvedDeferredReplacePayload<S, V> {
     pub fn template(&self) -> &SchemaUnresolvedDeferredForExpression<S, V, V::Template> {
-        self.request.template.as_expression()
+        &self.request.template
     }
 
     pub fn id(&self) -> &ResolvedResourceId {
@@ -1006,10 +1006,6 @@ impl<S, V: PlanValueKind> SchemaUnresolvedDeferredReplacePayload<S, V> {
 
     pub fn required_by(&self) -> Option<&crate::replacement::Dependents> {
         self.request.required_by()
-    }
-
-    pub fn display_glyph(&self) -> &'static str {
-        "~"
     }
 
     pub fn takeovers(&self) -> &[DeferredChildOp<V>] {
@@ -1120,7 +1116,7 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             dependency_template,
             takeovers,
         } = DeferredReplacePayloadWire::<S, V>::deserialize(deserializer)?;
-        validate_deferred_payload::<De::Error, S, V, _>(&id, template.as_expression(), &takeovers)?;
+        validate_deferred_payload::<De::Error, S, V, _>(&id, &template, &takeovers)?;
         let mut request = crate::replacement::ReplacementRequest::new(template, deletes);
         if let Some(dependent) = required_by {
             request = request.require_create_first(dependent);

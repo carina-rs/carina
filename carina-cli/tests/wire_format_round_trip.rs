@@ -294,11 +294,6 @@ fn current_deferred_replacement_admission_requests_round_trip() {
                 .previous_attributes
                 .contains_key("name")
         );
-        assert_eq!(
-            payload.display_glyph(),
-            "~",
-            "wire intents are not admitted previews"
-        );
     }
     for effect in wire["plan"]["effects"].as_array().unwrap() {
         if let Some(payload) = effect.get("DeferredReplace") {

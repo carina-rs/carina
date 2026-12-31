@@ -162,9 +162,21 @@ fn replacement_with_ignored_comment(form: LoopForm, saved: bool) {
         ]);
         scenario.assert_unlocked();
         let operations = scenario.mutations();
-        assert!(
-            !operations.is_empty(),
-            "replacement must mutate resources ({form:?}, saved={saved}, ignore={ignore})",
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|line| line.starts_with("delete test.resource."))
+                .count(),
+            2,
+            "replacement must delete both children ({form:?}, saved={saved}, ignore={ignore})",
+        );
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|line| line.starts_with("create test.resource."))
+                .count(),
+            2,
+            "replacement must create both children ({form:?}, saved={saved}, ignore={ignore})",
         );
         if saved {
             scenario.success(&["apply", ".", "--auto-approve"]);

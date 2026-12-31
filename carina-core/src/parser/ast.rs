@@ -1536,7 +1536,7 @@ impl<'de> serde::Deserialize<'de> for SchemaUnresolvedDependencies {
 ///     resolved_graph::ExpandedBindingIndex, schema::SchemaRegistry};
 /// fn recompile(saved: &SchemaUnresolvedDeferredForExpression,
 ///     graph: &ExpandedBindingIndex, schemas: &SchemaRegistry) {
-///     graph.compile_deferred_for(saved.as_expression().clone(), schemas);
+///     graph.compile_deferred_for(saved.clone(), schemas);
 /// }
 /// ```
 ///
@@ -1545,7 +1545,7 @@ impl<'de> serde::Deserialize<'de> for SchemaUnresolvedDependencies {
 /// ```compile_fail,E0599
 /// use carina_core::parser::SchemaUnresolvedDeferredForExpression;
 /// fn dependencies(saved: &SchemaUnresolvedDeferredForExpression) {
-///     saved.as_expression().template_resource().dependency_bindings();
+///     saved.template_resource().dependency_bindings();
 /// }
 /// ```
 pub type SchemaUnresolvedDeferredForExpression<
@@ -1558,10 +1558,6 @@ pub type SchemaUnresolvedDeferredForExpression<
 impl<S, P: ValueKind, T: ValueKind, B: BindingAddress>
     SchemaUnresolvedDeferredForExpression<S, P, T, B>
 {
-    pub fn as_expression(&self) -> &Self {
-        self
-    }
-
     pub fn resolve_with_schemas(
         self,
         registry: &crate::schema::SchemaRegistry,
