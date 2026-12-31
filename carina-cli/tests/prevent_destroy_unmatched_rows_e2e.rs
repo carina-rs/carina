@@ -210,6 +210,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: String, main: &str, module: Option<&str>, expected_rows: usize) -> Self {
+        let mut files = vec![("main.crn", main)];
+        if let Some(module) = module {
+            files.push(("sub/main.crn", module));
+        }
+        Self::with_files(label, &files, expected_rows)
+    }
+
+    fn with_files(label: String, files: &[(&str, &str)], expected_rows: usize) -> Self {
         let fixture = Self {
             project: tempfile::tempdir().expect(&label),
             label,
@@ -224,9 +232,8 @@ impl Fixture {
         );
         // A sibling export also has to survive any refused operation.
         fixture.write("exports.crn", "exports { ready = true }\n");
-        fixture.write("main.crn", main);
-        if let Some(module) = module {
-            fixture.write("sub/main.crn", module);
+        for (path, source) in files {
+            fixture.write(path, source);
         }
         fixture.assert_success(&["init", "."]);
         fixture.assert_success(APPLY);
@@ -445,6 +452,205 @@ impl Fixture {
         assert_eq!(
             deletes, expected,
             "{context}: each persisted row, including g, must be deleted exactly once"
+        );
+    }
+}
+
+fn nested_loop_fixture(call: &str) -> Fixture {
+    Fixture::with_files(
+        format!("nested let-less loop, {call}"),
+        &[
+            (
+                "main.crn",
+                &format!("let outer = use {{ source = './outer' }}\n{call}\n"),
+            ),
+            (
+                "outer/main.crn",
+                "let inner = use { source = '../inner' }\nlet i = inner {}\n",
+            ),
+            ("inner/main.crn", &per_element_source(false, "g", None)),
+        ],
+        2,
+    )
+}
+
+#[test]
+fn nested_unknown_loops_protect_anonymous_rows_before_and_after_adding_let() {
+    for call in [
+        "let o = outer {}",
+        "outer {}",
+        "let m = for (_, x) in ['a'] { outer {} }",
+        "let m = for k, x in { 'a.b' = 'a' } { outer {} }",
+    ] {
+        for bound in [false, true] {
+            for args in [DESTROY, CACHED_DESTROY, PLAN, APPLY] {
+                let fixture = nested_loop_fixture(call);
+                let state = fixture.state();
+                let child = state
+                    .resources()
+                    .iter()
+                    .find(|row| row.resource_type() == "test.resource")
+                    .expect(&fixture.label);
+                assert!(child.binding.is_none(), "{}", fixture.label);
+                assert!(
+                    child.identity().as_str().starts_with("o.")
+                        || child.identity().as_str().starts_with("m[0].")
+                        || child.identity().as_str().starts_with("m['a.b'].")
+                        || child.identity().as_str().starts_with("m[\"a.b\"].")
+                        || child.identity().as_str().starts_with("outer_"),
+                    "{}: {}",
+                    fixture.label,
+                    child.id()
+                );
+                // Replacing g keeps the list unknown even during plan/apply.
+                let producer = if args == PLAN || args == APPLY {
+                    "g2"
+                } else {
+                    "g"
+                };
+                fixture.write(
+                    "inner/main.crn",
+                    per_element_source(bound, producer, Some("true")),
+                );
+                let text = fixture.assert_stopped_for_type(args, "test.resource");
+                assert!(
+                    text.contains("cannot tell whether the for created this resource"),
+                    "{text}"
+                );
+                assert!(text.contains("may protect it"), "{text}");
+                assert!(!text.contains("moves it to the new name"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_protected_sibling_top_level_module_does_not_adopt_nested_anonymous_rows() {
+    for destroy in DESTROY_COMMANDS {
+        let fixture = nested_loop_fixture("let o = outer {}");
+        fixture.write("inner/main.crn", SOURCE);
+        fixture.write("p/main.crn", per_element_source(false, "p-g", Some("true")));
+        fixture.write("main.crn", "let outer = use { source = './outer' }\nlet other = use { source = './p' }\nlet o = outer {}\nlet p = other {}\n");
+        fixture.assert_deleted(destroy);
+    }
+}
+
+#[test]
+fn protected_deferred_move_destinations_stop_destroy_but_still_plan_and_apply_moves() {
+    for chain in [false, true] {
+        for setting in ["true", TRUE_ELEMENT_SETTING, FALSE_ELEMENT_SETTING] {
+            let fixture = Fixture::new(
+                format!("protected deferred move destination, chain={chain}, setting={setting}"),
+                if chain {
+                    "let old = mock.test.resource { name = 'a' }\nlet middle = mock.test.resource { name = 'r' }\n"
+                } else {
+                    "let old = mock.test.resource { name = 'r' }\n"
+                },
+                None,
+                if chain { 2 } else { 1 },
+            );
+            let before = fixture.state();
+            let target_source = if chain { "middle" } else { "old" };
+            let original = before
+                .resources()
+                .iter()
+                .find(|row| row.identity().as_str() == target_source)
+                .expect(&fixture.label)
+                .identifier()
+                .expect(&fixture.label)
+                .as_str()
+                .to_owned();
+            let middle = if chain {
+                "let middle = mock.test.resource { name = 'a' }\nmoved { from = mock.test.resource 'old' to = mock.test.resource 'middle' }\n"
+            } else {
+                ""
+            };
+            fixture.write("main.crn", format!("{middle}{}moved {{ from = mock.test.resource '{target_source}' to = mock.test.resource 'cs[0]' }}\n", per_element_source(true, "g", Some(setting))));
+            for destroy in DESTROY_COMMANDS {
+                let text = fixture.assert_stopped_for_type(destroy, "test.resource");
+                assert!(text.contains("`moved` block"), "{text}");
+                assert!(text.contains("mock.test.resource.cs[0]"), "{text}");
+                if setting != "true" {
+                    assert_unknown_element_message(&text, true);
+                }
+            }
+            let (code, plan) = fixture.run(PLAN);
+            assert_eq!(code, Some(0), "{plan}");
+            assert!(
+                plan.contains(if chain { "2 to move" } else { "1 to move" }),
+                "{plan}"
+            );
+            assert!(plan.contains("0 to destroy"), "{plan}");
+            // g is new: the move destination must remain deferred at plan.
+            assert!(plan.contains("N records after producer applies"), "{plan}");
+            fixture.assert_success(SAVED_PLAN);
+            fixture.clear_operations();
+            fixture.assert_success(APPLY);
+            assert!(
+                fixture.deletes().is_empty(),
+                "{}: {:?}",
+                fixture.label,
+                fixture.deletes()
+            );
+            fixture.assert_managed_rows(if chain { 3 } else { 2 });
+            let state = fixture.state();
+            let child = state
+                .resources()
+                .iter()
+                .find(|row| row.identity().as_str() == "cs[0]")
+                .expect(&fixture.label);
+            assert_eq!(
+                child.identifier().expect(&fixture.label).as_str(),
+                original,
+                "{}",
+                fixture.label
+            );
+            assert_eq!(
+                child.directives().prevent_destroy_setting(),
+                PreventDestroy::Explicit(setting != FALSE_ELEMENT_SETTING),
+                "{}",
+                fixture.label
+            );
+            for row in before.resources() {
+                assert!(
+                    fixture
+                        .mock_objects()
+                        .get(row.identifier().expect(&fixture.label).as_str())
+                        .is_some(),
+                    "{}: preserve {}",
+                    fixture.label,
+                    row.id()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_protected_other_instance_at_a_move_address_explains_the_declaration() {
+    let fixture = Fixture::new(
+        "protected declaration reuses the move source address on east".to_owned(),
+        "let old = mock.test.resource { name = 'a' }\n",
+        None,
+        1,
+    );
+    fixture.write("main.crn", "let new = mock.test.resource { name = 'a' }\nlet old = mock.test.resource { name = 'b' directives { provider = east prevent_destroy = true } }\nmoved { from = mock.test.resource 'old' to = mock.test.resource 'new' }\n");
+    let (code, plan) = fixture.run(PLAN);
+    assert_eq!(code, Some(0), "{plan}");
+    assert!(
+        plan.contains("1 to move") && plan.contains("0 to destroy"),
+        "{plan}"
+    );
+    for destroy in DESTROY_COMMANDS {
+        let text = fixture.assert_stopped_for_type(destroy, "test.resource");
+        assert!(text.contains("the address is also declared by mock.test.resource.old (provider instance `east`), which has prevent_destroy"), "{text}");
+        assert!(
+            text.contains("To delete it on purpose: remove prevent_destroy on that declaration."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("continuing would delete") && !text.contains("creates a new one"),
+            "{text}"
         );
     }
 }
@@ -700,7 +906,11 @@ fn assert_unknown_list_plan_refused(args: &[&str]) {
             let (main, module) = case.configuration(other_instance, Some(true));
             assert!(module.is_none());
             fixture.write("main.crn", main.replace("name = 'g'", "name = 'g2'"));
-            fixture.assert_stopped(args);
+            let text = fixture.assert_stopped_for_type(args, "test.resource");
+            assert!(
+                text.contains("to keep the resource, undo the change that makes the list unknown; to allow the deletion, remove prevent_destroy in the for body"),
+                "{text}"
+            );
         }
     }
 }
@@ -817,6 +1027,8 @@ fn unknown_for_without_let_uses_ordinary_destroy_output_after_apply_records_prot
             case.configure(&fixture, false, Some(true));
             let before = fixture.assert_stopped_for_type(destroy, "test.resource");
             assert!(before.contains("run `carina apply` first"), "{before}");
+            assert!(before.contains("first: a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply"), "{before}");
+            assert!(before.contains("put `let` on the `for` and apply, with the same effect; or remove prevent_destroy in the for body"), "{before}");
 
             let project_dir = fixture.project.path().to_str().expect(&fixture.label);
             let mut args = destroy.to_vec();
@@ -1092,6 +1304,7 @@ fn an_unchanged_east_loop_allows_plain_apply_to_delete_only_an_unrelated_default
             text.contains("Cannot delete mock.test.resource.old (provider instance `default`)"),
             "{text}",
         );
+        assert!(text.contains("a resource the for created is then recorded as protected and stays; one that nothing declares any more is deleted by that apply"), "{text}");
         assert!(
             text.contains("if the `for` itself changed its provider instance, change it back to `default` before that apply"),
             "{text}",
