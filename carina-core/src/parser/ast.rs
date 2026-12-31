@@ -2031,6 +2031,7 @@ impl DeferredForExpansionError {
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::MissingManagedAttribute { .. }
+            | crate::resolver::ResolutionError::ReferenceCycle { .. }
             | crate::resolver::ResolutionError::DeferredForExpansion(_)
             | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::AdmissionConstraints(_)) => Self::Evaluation {

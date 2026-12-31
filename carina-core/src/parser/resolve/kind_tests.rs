@@ -318,6 +318,115 @@ fn reference_to(binding: &str) -> S<RelativeBindingName> {
     })
 }
 
+fn cyclic_lookups_terminate<P: ResolveKind>() {
+    for size in [1, 2, 3, 12] {
+        let target = |index: usize| {
+            if size == 12 {
+                S::Concrete(ConcreteValue::List(
+                    (0..size)
+                        .filter(|other| *other != index)
+                        .map(|other| reference_to(&format!("r{other}")))
+                        .collect(),
+                ))
+            } else {
+                reference_to(&format!("r{}", (index + 1) % size))
+            }
+        };
+        let visits = std::cell::Cell::new(0);
+        let input = reference_to("r0");
+        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let output = resolve_value_with_binding_lookup::<P, _>(
+            &input,
+            &|binding: &RelativeBindingName, attribute| {
+                assert_eq!(attribute, "value");
+                visits.set(visits.get() + 1);
+                assert!(
+                    visits.get() <= 1024,
+                    "lookup cycle of size {size} did not stop"
+                );
+                let index = binding
+                    .as_str()
+                    .strip_prefix('r')
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                Some(target(index))
+            },
+            &config,
+            None,
+            strict_resolution_context(),
+            DiagnosticScope::Public,
+        )
+        .expect("leave cyclic lookup unresolved");
+        assert!(matches!(
+            P::project(&output).as_ref(),
+            S::Deferred(DeferredValue::ResourceRef { path })
+                if path == &AccessPath::new("r0", "value")
+        ));
+        assert!(
+            visits.get() <= size,
+            "cycle of size {size}: excessive lookups"
+        );
+    }
+}
+
+#[test]
+fn output_kind_cyclic_lookups_terminate() {
+    cyclic_lookups_terminate::<ParserPlaceholder>();
+}
+
+#[test]
+fn output_kind_enriched_cyclic_lookups_terminate() {
+    cyclic_lookups_terminate::<EnrichedAuthored>();
+}
+
+fn repeated_lookups_are_substituted<P: ResolveKind>() {
+    let repeated = S::Deferred(DeferredValue::Interpolation(vec![
+        InterpolationPart::Expr(reference_to("b")),
+        InterpolationPart::Expr(reference_to("b")),
+    ]));
+    let outer = reference_to("outer");
+    for (input, expected_visits) in [(&repeated, 4), (&outer, 5)] {
+        let visits = std::cell::Cell::new(0);
+        let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let output = resolve_value_with_binding_lookup::<P, _>(
+            input,
+            &|binding: &RelativeBindingName, attribute| {
+                visits.set(visits.get() + 1);
+                assert!(visits.get() <= 16, "acyclic reads did not stop");
+                Some(match (binding.as_str(), attribute) {
+                    ("outer", "value") => repeated.clone(),
+                    ("b", "value") => S::Deferred(DeferredValue::ResourceRef {
+                        path: AccessPath::new("b", "other"),
+                    }),
+                    ("b", "other") => S::Concrete(ConcreteValue::String("read".into())),
+                    _ => panic!("unexpected lookup"),
+                })
+            },
+            &config,
+            None,
+            strict_resolution_context(),
+            DiagnosticScope::Public,
+        )
+        .expect("resolve repeated reads at output and plain kinds");
+        assert!(matches!(
+            P::project(&output).as_ref(),
+            S::Concrete(ConcreteValue::String(value)) if value == "readread"
+        ));
+        assert_eq!(visits.get(), expected_visits);
+    }
+}
+
+#[test]
+fn output_kind_repeated_lookups_are_substituted() {
+    repeated_lookups_are_substituted::<ParserPlaceholder>();
+}
+
+#[test]
+fn output_kind_enriched_repeated_lookups_are_substituted() {
+    repeated_lookups_are_substituted::<EnrichedAuthored>();
+}
+
 fn lookup_chain_on_small_stack<P: ResolveKind>(name: &str) {
     on_small_stack(name, || {
         let visits = std::cell::Cell::new(0);

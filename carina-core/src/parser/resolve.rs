@@ -2570,10 +2570,12 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
         ),
         Coalesce(Cow<'a, S<B>>, ResolutionContext, DiagnosticScope),
         Default(Resolved<P, B>),
-        Read(Cow<'a, S<B>>),
+        Read(Cow<'a, S<B>>, bool),
     }
     let mut work = vec![Work::Enter(Cow::Borrowed(value), resolution, scope, false)];
     let mut values: Vec<Resolved<P, B>> = Vec::new();
+    let mut in_progress: HashMap<B, HashSet<String>> = HashMap::new();
+    let mut cycle_detected = false;
     while let Some(item) = work.pop() {
         match item {
             Work::Enter(value, resolution, scope, plain) => {
@@ -2589,11 +2591,19 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                 match value.as_ref() {
                     GenericValue::Deferred(DeferredValue::ResourceRef { path }) => {
                         // Preserve suffixes for BindingIndex and runtime selection.
-                        let target = if path.segments().is_empty() {
+                        let target = if cycle_detected || !path.segments().is_empty() {
+                            None
+                        } else if in_progress
+                            .get(path.binding_address())
+                            .is_some_and(|attributes| attributes.contains(path.attribute()))
+                        {
+                            // Stop further lookups to avoid exploring every simple path
+                            // through a dense cyclic graph. Pending reads stay as written.
+                            cycle_detected = true;
+                            None
+                        } else {
                             count(Event::Lookup);
                             binding_lookup(path.binding_address(), path.attribute())
-                        } else {
-                            None
                         };
                         if let Some(target) = target {
                             let target = crate::resolver::project_public_binding_read(
@@ -2611,9 +2621,11 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                             })?
                             .into_value();
                             count(Event::LookupHit);
-                            if !plain {
-                                work.push(Work::Read(value));
-                            }
+                            in_progress
+                                .entry(path.binding_address().clone())
+                                .or_default()
+                                .insert(path.attribute().to_owned());
+                            work.push(Work::Read(value, plain));
                             work.push(Work::Enter(Cow::Owned(target), resolution, scope, true));
                         } else if plain {
                             values.push(Resolved::Plain(value.into_owned()));
@@ -2773,7 +2785,7 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                     }
                 });
             }
-            Work::Read(value) => {
+            Work::Read(value, plain) => {
                 let result = match values.pop().expect("scheduled lookup target") {
                     Resolved::Plain(result) => result,
                     Resolved::Output(_) => {
@@ -2784,6 +2796,25 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                 else {
                     unreachable!("read continuation retains its reference")
                 };
+                let attributes = in_progress
+                    .get_mut(path.binding_address())
+                    .expect("lookup target is in progress");
+                attributes.remove(path.attribute());
+                if attributes.is_empty() {
+                    in_progress.remove(path.binding_address());
+                }
+                if cycle_detected {
+                    values.push(if plain {
+                        Resolved::Plain(value.into_owned())
+                    } else {
+                        Resolved::Output(P::read(path, value.as_ref().clone()))
+                    });
+                    continue;
+                }
+                if plain {
+                    values.push(Resolved::Plain(result));
+                    continue;
+                }
                 let result = crate::resolver::project_public_binding_read(
                     &result,
                     &[],
