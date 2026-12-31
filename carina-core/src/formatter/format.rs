@@ -22,6 +22,7 @@ pub fn format(source: &str, config: &FormatConfig) -> Result<String, FormatParse
         writer,
         block_stack: Vec::new(),
         attr_stack: Vec::new(),
+        after_let_start: None,
     };
     formatter.format_file(&root);
     Ok(crate::heredoc::restore_heredocs(
@@ -43,6 +44,9 @@ pub(super) struct Formatter {
     /// The current attribute key, together with block_stack, limits sorting to
     /// directives.depends_on; ordinary list values keep their source order.
     pub(super) attr_stack: Vec<String>,
+    /// Start of an item after a local let. A singleton list needs its comma:
+    /// `[1]` would be read as an index of the let value on the preceding line.
+    pub(super) after_let_start: Option<usize>,
 }
 
 impl Formatter {

@@ -93,6 +93,10 @@ impl Formatter {
             multiline |= gap.has_newline || gap.comments.iter().any(|c| c.line);
             from = child.end();
         }
+        let preserve_trailing_comma = !multiline
+            && items.len() == 1
+            && items[0].comma_end.is_some()
+            && self.after_let_start == Some(open.span.start);
         let sorted = self.block_stack.last().map(String::as_str) == Some("directives")
             && self.attr_stack.last().map(String::as_str) == Some("depends_on");
         self.token(open);
@@ -124,6 +128,9 @@ impl Formatter {
                     next.is_some(),
                     multiline,
                 );
+                if preserve_trailing_comma {
+                    self.writer.comma();
+                }
                 if multiline {
                     self.writer.newline();
                 }
@@ -149,7 +156,165 @@ impl Formatter {
 
 #[cfg(test)]
 mod tests {
+    use pest::iterators::Pair;
+
     use crate::formatter::{FormatConfig, format};
+    use crate::parser::{Rule, parse_rule_for_test};
+
+    fn canonical_tree(source: &str) -> Vec<(Rule, String)> {
+        fn collect(pair: Pair<'_, Rule>, tree: &mut Vec<(Rule, String)>) {
+            let rule = pair.as_rule();
+            if rule == Rule::string {
+                tree.push((
+                    rule,
+                    crate::parser::decode_attribute_key(pair.as_str()).unwrap(),
+                ));
+                return;
+            }
+            let mut children = pair.clone().into_inner().peekable();
+            // Composite spans contain trivia and optional commas. Keep their
+            // rules and terminal text instead; plain strings are atoms above.
+            let text = if children.peek().is_none() && !matches!(rule, Rule::list | Rule::map) {
+                pair.as_str().trim().to_owned()
+            } else {
+                String::new()
+            };
+            tree.push((rule, text));
+            for child in children {
+                collect(child, tree);
+            }
+        }
+
+        let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
+        let pairs = parse_rule_for_test(Rule::file, preprocessed.transformed_source())
+            .unwrap_or_else(|error| panic!("canonical parser: {error}\n{source}"));
+        let mut tree = Vec::new();
+        for pair in pairs {
+            collect(pair, &mut tree);
+        }
+        tree
+    }
+
+    fn assert_format(source: &str, expected: &str) {
+        let before = canonical_tree(source);
+        let config = FormatConfig::default();
+        let actual = format(source, &config).unwrap();
+        assert_eq!(actual, expected, "source:\n{source}");
+        assert_eq!(canonical_tree(&actual), before, "source:\n{source}");
+        assert_eq!(
+            format(&actual, &config).unwrap(),
+            actual,
+            "source:\n{source}"
+        );
+    }
+
+    #[test]
+    fn canonical_tree_distinguishes_a_list_after_xs_from_indexing_xs() {
+        let list = canonical_tree("fn f(xs) { let b = xs\n[1,] |> f() }");
+        let index = canonical_tree("fn f(xs) { let b = xs[1]\nf() }");
+        let terminals = |tree: &[(Rule, String)]| {
+            tree.iter()
+                .map(|(_, text)| text)
+                .filter(|text| !text.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(terminals(&list), terminals(&index));
+        assert!(list.iter().any(|(rule, _)| *rule == Rule::list));
+        assert!(index.iter().any(|(rule, _)| *rule == Rule::index_access));
+        assert_ne!(list, index);
+    }
+
+    #[test]
+    fn body_result_lists_preserve_disambiguating_commas() {
+        let cases = [
+            ("  let b=xs\n  [1,]", "  let b = xs\n  [1,]"),
+            ("  let b=xs\n  ['a',]", "  let b = xs\n  ['a',]"),
+            ("  let b=xs\n  [\"a\",]", "  let b = xs\n  ['a',]"),
+            ("  let b=xs\n  [b,]", "  let b = xs\n  [b,]"),
+            ("  let b=xs\n  [[1,],]", "  let b = xs\n  [[1],]"),
+            ("  let b=xs\n  [1,]??xs", "  let b = xs\n  [1,] ?? xs"),
+            ("  let b=xs\n  [1,][0]", "  let b = xs\n  [1,][0]"),
+            ("  let b=xs\n  [1,]|>f()", "  let b = xs\n  [1,] |> f()"),
+            ("  let b=xs\n  [1 /* c */,]", "  let b = xs\n  [1 /* c */,]"),
+            ("  let b=xs\n  [/* c */ 1,]", "  let b = xs\n  [/* c */ 1,]"),
+            ("  let b=xs\n  [1, /* c */]", "  let b = xs\n  [1 /* c */,]"),
+            (
+                "  let b=xs\n  # between\n  [1,]",
+                "  let b = xs\n  # between\n  [1,]",
+            ),
+            ("  let b=xs\n\n  [1,]", "  let b = xs\n\n  [1,]"),
+            (
+                "  let a=xs\n  let b=a\n  [1,]",
+                "  let a = xs\n  let b = a\n  [1,]",
+            ),
+            ("  let b=f(xs)\n  [1,]", "  let b = f(xs)\n  [1,]"),
+            ("  let b=[2,]\n  [1,]", "  let b = [2]\n  [1,]"),
+            (
+                "  let b={x=xs}\n  [1,]",
+                "  let b = {\n    x = xs\n  }\n  [1,]",
+            ),
+            ("  let b=\"x\"\n  [1,]", "  let b = 'x'\n  [1,]"),
+            (
+                "  let b=if true { xs } else { xs }\n  [1,]",
+                "  let b = if true {\n    xs\n  } else {\n    xs\n  }\n  [1,]",
+            ),
+            (
+                "  let b=<<EOF\nfirst\nsecond\nEOF\n  [1,]",
+                "  let b = <<EOF\nfirst\nsecond\nEOF\n  [1,]",
+            ),
+            (
+                "  let b=if true { let c=xs [2,] } else { [3,] }\n  [1,]",
+                "  let b = if true {\n    let c = xs\n    [2,]\n  } else {\n    [3]\n  }\n  [1,]",
+            ),
+        ];
+        for head in [
+            "fn f(xs) {",
+            "let value = if true {",
+            "let value = if false {\n  []\n} else {",
+        ] {
+            for (body, expected) in cases {
+                assert_format(
+                    &format!("{head}\n{body}\n}}\n"),
+                    &format!("{head}\n{expected}\n}}\n"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_body_lists_keep_current_comma_formatting() {
+        let cases = [
+            ("  let b=xs\n  [1,2,]", "  let b = xs\n  [1, 2]"),
+            ("  [1,]", "  [1]"),
+            ("  let x=[1,]\n  x", "  let x = [1]\n  x"),
+            ("  let b=xs\n  f([1,])", "  let b = xs\n  f([1])"),
+            (
+                "  let b={value=[1,]}\n  b",
+                "  let b = {\n    value = [1]\n  }\n  b",
+            ),
+            (
+                "  let b=xs\n  mock.test.resource {value=[1,]}",
+                "  let b = xs\n  mock.test.resource {\n    value = [1]\n  }",
+            ),
+            ("  let b=xs\n  [\n1,\n]", "  let b = xs\n  [\n    1,\n  ]"),
+            ("  let b=xs\n  []", "  let b = xs\n  []"),
+            ("  let b=x as T\n  [1]", "  let b = x as T\n  [1]"),
+        ];
+        for head in [
+            "fn f(xs) {",
+            "let value = if true {",
+            "let value = if false {\n  []\n} else {",
+        ] {
+            for (body, expected) in cases {
+                assert_format(
+                    &format!("{head}\n{body}\n}}\n"),
+                    &format!("{head}\n{expected}\n}}\n"),
+                );
+            }
+        }
+        assert_format("let x=[1,]\n", "let x = [1]\n");
+    }
 
     #[test]
     fn many_list_items_use_only_synthesized_commas() {
