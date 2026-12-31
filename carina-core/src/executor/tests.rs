@@ -11636,6 +11636,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
         &HashMap::new(),
         &[],
         &std::collections::HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .expect("test provider hints should succeed")

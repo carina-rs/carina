@@ -45,10 +45,65 @@ use crate::schema::{
 };
 use crate::value::{CanonicalizedProviderConfigs, CanonicalizedResources};
 
-/// Schema and runtime inputs for evaluating deferred identity attributes.
+/// Inputs for evaluating deferred identity attributes and screening candidate rows.
 pub struct IdentityEvaluationContext<'a> {
     pub schemas: &'a SchemaRegistry,
     pub provider_context: &'a crate::parser::ProviderContext,
+    pub instance_matching: InstanceMatching,
+}
+
+/// Automatic moves stay on the same provider instance. The second pass may
+/// ignore instances solely to gather deletion-protection evidence.
+#[derive(Clone, Copy)]
+pub enum InstanceMatching {
+    Same,
+    Any,
+}
+
+/// Persisted rows and their matching declarations on other instances.
+/// These are protection evidence, never address projections or move claims.
+#[derive(Debug, Clone, Default)]
+pub struct OtherInstanceMatches {
+    declarations: BTreeMap<ResolvedResourceId, Vec<ResolvedResourceId>>,
+}
+
+impl OtherInstanceMatches {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Detect each declaration independently, retaining every matched pair.
+    /// The callback runs the existing automatic matcher without applying moves.
+    /// It must keep all desired addresses reserved and exclude real move origins.
+    pub fn detect<'r, E>(
+        resources: impl IntoIterator<Item = &'r Resource>,
+        mut detect: impl FnMut(&Resource) -> Result<Vec<ResolvedMove>, E>,
+    ) -> Result<Self, E> {
+        let mut declarations = BTreeMap::<_, Vec<_>>::new();
+        for resource in resources {
+            let Some(declared) = ResolvedResourceId::try_new(resource.id.clone()) else {
+                continue;
+            };
+            for matched in detect(resource)? {
+                let row = matched.from();
+                if row.provider_instance() != declared.provider_instance() {
+                    declarations
+                        .entry(row.clone())
+                        .or_default()
+                        .push(declared.clone());
+                }
+            }
+        }
+        Ok(Self { declarations })
+    }
+
+    pub fn get(&self, row: &ResolvedResourceId) -> Option<&[ResolvedResourceId]> {
+        self.declarations.get(row).map(Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.declarations.is_empty()
+    }
 }
 
 /// Addresses claimed by operator-written state blocks. Heuristic move
@@ -3423,12 +3478,17 @@ impl ScreenedStateEntries<AnonymousIdStateInfo> {
     fn for_resource(
         &self,
         desired: &ResolvedResourceId,
+        instance_matching: InstanceMatching,
     ) -> ScreenedStateEntries<&AnonymousIdStateInfo> {
         ScreenedStateEntries {
             entries: self
                 .entries
                 .iter()
-                .filter(|entry| entry.value.matches_provider_type_and_instance(desired))
+                .filter(|entry| {
+                    entry
+                        .value
+                        .matches_provider_type_and_instance(desired, instance_matching)
+                })
                 .map(|entry| ScreenedStateEntry {
                     value: &entry.value,
                     claimed: entry.claimed,
@@ -3534,10 +3594,15 @@ impl AnonymousIdStateInfo {
         self.projected_id().provider_instance()
     }
 
-    fn matches_provider_type_and_instance(&self, desired: &ResolvedResourceId) -> bool {
+    fn matches_provider_type_and_instance(
+        &self,
+        desired: &ResolvedResourceId,
+        instance_matching: InstanceMatching,
+    ) -> bool {
         self.projected_id().provider() == desired.provider()
             && self.projected_id().resource_type() == desired.resource_type()
-            && self.provider_instance() == desired.provider_instance()
+            && (matches!(instance_matching, InstanceMatching::Any)
+                || self.provider_instance() == desired.provider_instance())
     }
 
     pub fn create_only_values(&self) -> &StateCreateOnlyValues {
@@ -4050,6 +4115,7 @@ pub fn detect_legacy_loop_address_moves(
     let IdentityEvaluationContext {
         schemas: registry,
         provider_context,
+        instance_matching,
     } = context;
     let desired_ids: HashSet<LegacyLoopAddressKey> = resources
         .iter()
@@ -4104,7 +4170,8 @@ pub fn detect_legacy_loop_address_moves(
         }
 
         let state_entries = find_state_by_type(&group_key.0, &group_key.1);
-        let candidate_entries = state_entries.for_resource(&candidate.destination);
+        let candidate_entries =
+            state_entries.for_resource(&candidate.destination, instance_matching);
         let exact_rows: Vec<&AnonymousIdStateInfo> = candidate_entries
             .all()
             .copied()
@@ -4849,6 +4916,7 @@ pub fn reconcile_anonymous_identifiers(
     let IdentityEvaluationContext {
         schemas: registry,
         provider_context,
+        instance_matching,
     } = context;
     let mut moves = Vec::new();
     let mut used_names: HashMap<(String, String), HashSet<String>> = HashMap::new();
@@ -4906,7 +4974,8 @@ pub fn reconcile_anonymous_identifiers(
         {
             continue;
         }
-        let candidate_entries = state_entries.for_resource(&resolved_resource_id);
+        let candidate_entries =
+            state_entries.for_resource(&resolved_resource_id, instance_matching);
 
         let candidate_is_available = |entry: &AnonymousIdStateInfo| {
             entry.name() != resource_identity
@@ -5205,6 +5274,14 @@ impl AnonymousToNamedRenameDetection {
     pub fn into_parts(self) -> (Vec<ResolvedMove>, Vec<AnonymousToNamedCrossPassContest>) {
         (self.moves, self.cross_pass_contests)
     }
+
+    pub fn into_protection_candidates(self) -> Vec<ResolvedMove> {
+        if self.cross_pass_contests.is_empty() {
+            self.moves
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// State indexes used while matching named resources to anonymous state rows.
@@ -5276,6 +5353,7 @@ pub fn detect_anonymous_to_named_renames(
     let IdentityEvaluationContext {
         schemas: registry,
         provider_context,
+        instance_matching,
     } = context;
     // Collect the set of resource names currently used in the DSL per
     // (provider, resource_type). Any state entry not in this set is an orphan.
@@ -5326,7 +5404,7 @@ pub fn detect_anonymous_to_named_renames(
         {
             continue;
         }
-        let candidate_entries = state_entries.for_resource(&to);
+        let candidate_entries = state_entries.for_resource(&to, instance_matching);
 
         let used_in_dsl = used_names
             .get(&(
@@ -5476,6 +5554,7 @@ pub fn detect_anonymous_to_named_renames_for_test(
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: InstanceMatching::Same,
         },
         &comparison_provider,
         AnonymousToNamedStateLookup::new(find_state_by_type, find_state_by_binding),

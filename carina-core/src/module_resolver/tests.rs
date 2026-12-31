@@ -2455,6 +2455,7 @@ fn nested_unbound_module_loop_migrates_composed_legacy_address() {
             provider_context: &crate::parser::ProviderContext::new(
                 crate::EnvironmentSnapshot::empty(),
             ),
+            instance_matching: crate::identifier::InstanceMatching::Same,
         },
         &comparison_provider,
         &|provider, resource_type| {

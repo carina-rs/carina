@@ -7,11 +7,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use indexmap::IndexMap;
-
 use crate::deps::sort_resources_by_dependencies;
+use crate::differ::Orphan;
 use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
 use crate::effect::{Effect, EffectGeneration, ResolvedMovePairs};
+use crate::parser::ResolvedDeferredForPhase;
 use crate::planning_state::{PlanningCurrentKind, PlanningStateRow, PlanningStateRows};
 use crate::provider::AppliedIdentifier;
 use crate::resolved_graph::{ExpandedGraphResolutionError, ResolvedExpandedGraph};
@@ -19,7 +19,12 @@ use crate::resource::{
     AbsoluteBindingAddress, Directives, PreventDestroySource, ResolvedDependencies,
     ResolvedResourceId, StateDependencyKind, StateDestroyDependencies,
 };
-use crate::schema::{SchemaKind, SchemaRegistry};
+#[cfg(test)]
+use crate::row_protection::declared_to_row;
+use crate::row_protection::{
+    DeclaredProtections, DeletableRow, RowDeletionProtection, same_address,
+};
+use crate::schema::SchemaRegistry;
 
 /// An address in the persisted row namespace, never a declared address.
 ///
@@ -33,6 +38,10 @@ use crate::schema::{SchemaKind, SchemaRegistry};
 pub struct StateRowAddress(ResolvedResourceId);
 
 impl StateRowAddress {
+    pub(crate) fn from_resolved(id: ResolvedResourceId) -> Self {
+        Self(id)
+    }
+
     pub fn from_row(row: &PlanningStateRow) -> Self {
         Self(row.resolved_id().clone())
     }
@@ -47,64 +56,12 @@ impl StateRowAddress {
     pub fn as_resolved(&self) -> &ResolvedResourceId {
         &self.0
     }
-
-    pub(crate) fn matches_row(&self, row: &PlanningStateRow) -> bool {
-        &self.0 == row.resolved_id()
-    }
 }
 
 impl fmt::Display for StateRowAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, formatter)
     }
-}
-
-fn same_address(a: &ResolvedResourceId, b: &ResolvedResourceId) -> bool {
-    a.provider == b.provider
-        && a.resource_type == b.resource_type
-        && a.identity_str() == b.identity_str()
-}
-
-/// The one row whose recorded directives the declaration replaces.
-fn declared_to_row(id: &ResolvedResourceId, moves: &ResolvedMovePairs) -> StateRowAddress {
-    StateRowAddress(
-        moves
-            .iter()
-            .find(|edge| edge.to() == id)
-            .map(|edge| edge.from())
-            .unwrap_or(id)
-            .clone(),
-    )
-}
-
-fn addresses_connected_by_moves(
-    id: &ResolvedResourceId,
-    moves: &ResolvedMovePairs,
-) -> Vec<StateRowAddress> {
-    if !moves
-        .iter()
-        .any(|edge| edge.from() == id || edge.to() == id)
-    {
-        return Vec::new();
-    }
-    let mut pending = vec![id];
-    let mut visited = HashSet::new();
-    let mut addresses = Vec::new();
-    while let Some(address) = pending.pop() {
-        if !visited.insert(address) {
-            continue;
-        }
-        addresses.push(StateRowAddress(address.clone()));
-        for edge in moves.iter() {
-            if edge.from() == address {
-                pending.push(edge.to());
-            }
-            if edge.to() == address {
-                pending.push(edge.from());
-            }
-        }
-    }
-    addresses
 }
 
 /// Configuration describes ordering only when the address is neither a source
@@ -123,12 +80,23 @@ fn row_described_by_configuration(
 /// A declaration's policy and binding after its row claim has been resolved.
 #[derive(Debug, Clone)]
 pub struct StateRowClaim {
-    directives: Directives,
-    binding: Option<AbsoluteBindingAddress>,
-    protection: Option<PreventDestroySource>,
+    pub(crate) directives: Directives,
+    pub(crate) binding: Option<AbsoluteBindingAddress>,
+    pub(crate) protection: Option<PreventDestroySource>,
 }
 
 impl StateRowClaim {
+    pub fn preferred(claims: &[Self]) -> Option<&Self> {
+        claims
+            .iter()
+            .filter(|claim| claim.protection.is_some())
+            .min_by_key(|claim| match claim.protection {
+                Some(PreventDestroySource::ExplicitDirective) => 0,
+                Some(PreventDestroySource::SchemaDefault) => 1,
+                None => 2,
+            })
+    }
+
     pub fn directives(&self) -> &Directives {
         &self.directives
     }
@@ -161,20 +129,17 @@ struct StateRowWait {
 
 /// Configuration claims and ordering resolved once for destroy.
 pub struct StateRowConfiguration {
-    claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
-    /// Moves only add protection throughout each connected group. Keep this
-    /// separate from claims, which decide whether recorded protection is replaced:
-    /// an added claim could silently remove protection recorded in state.
-    move_protection: HashMap<StateRowAddress, PreventDestroySource>,
+    protections: DeclaredProtections,
     ordering: HashMap<StateRowAddress, StateRowOrdering>,
     waits: Vec<StateRowWait>,
     kept_targets: BTreeSet<ResolvedResourceId>,
 }
 
 impl StateRowConfiguration {
-    pub fn resolve<E, D>(
-        graph: &ResolvedExpandedGraph<E, D>,
+    pub fn resolve<E>(
+        graph: &ResolvedExpandedGraph<E, ResolvedDeferredForPhase>,
         moves: &ResolvedMovePairs,
+        other_instance_matches: &crate::identifier::OtherInstanceMatches,
         persisted_rows: &BTreeSet<StateRowAddress>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, ExpandedGraphResolutionError> {
@@ -196,32 +161,19 @@ impl StateRowConfiguration {
                     .collect(),
             });
         }
-        let mut claims: IndexMap<StateRowAddress, Vec<StateRowClaim>> = IndexMap::new();
-        let mut move_protection = HashMap::new();
+        let protections = DeclaredProtections::new(
+            &sorted_resources,
+            graph.configuration().deferred_for_expressions(),
+            moves,
+            other_instance_matches,
+            schemas,
+        );
         let mut ordering = HashMap::new();
         let mut described_by_configuration = Vec::new();
         for resource in &sorted_resources {
             let Some(declared) = ResolvedResourceId::try_new(resource.id.clone()) else {
                 continue;
             };
-            let address = declared_to_row(&declared, moves);
-            let protection = schemas
-                .resolve_directives(
-                    declared.as_inner(),
-                    SchemaKind::Resource,
-                    &resource.directives,
-                )
-                .prevent_destroy_source();
-            if let Some(source) = protection {
-                for address in addresses_connected_by_moves(&declared, moves) {
-                    move_protection.entry(address).or_insert(source);
-                }
-            }
-            claims.entry(address).or_default().push(StateRowClaim {
-                directives: resource.directives.clone(),
-                binding: resource.binding.clone(),
-                protection,
-            });
             if row_described_by_configuration(&declared, moves).is_some() {
                 described_by_configuration.push((declared, resource));
             }
@@ -288,8 +240,7 @@ impl StateRowConfiguration {
             .filter_map(|id| ResolvedResourceId::try_new(id.clone()))
             .collect();
         Ok(Self {
-            claims,
-            move_protection,
+            protections,
             ordering,
             waits,
             kept_targets,
@@ -297,26 +248,34 @@ impl StateRowConfiguration {
     }
 
     pub fn claimed_addresses(&self) -> impl Iterator<Item = &StateRowAddress> {
-        self.claims.keys()
+        self.protections.claimed_addresses()
     }
 
     pub fn claims(&self, address: &StateRowAddress) -> &[StateRowClaim] {
-        self.claims
-            .get(address)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        self.protections.claims(address)
     }
 
-    pub fn move_protection(&self, address: &StateRowAddress) -> Option<PreventDestroySource> {
-        self.move_protection.get(address).copied()
+    #[cfg(test)]
+    pub fn declared_protections(&self) -> &DeclaredProtections {
+        &self.protections
+    }
+
+    pub fn deletion_permit(
+        &self,
+        orphan: &Orphan,
+        schemas: &SchemaRegistry,
+    ) -> Result<DeletableRow, RowDeletionProtection> {
+        self.protections.deletion_permit(orphan, schemas)
     }
 
     pub(crate) fn delete_effect(
         &self,
+        permit: &DeletableRow,
         row: &PlanningStateRow,
         identifier: AppliedIdentifier,
     ) -> Effect {
-        let address = StateRowAddress::from_row(row);
+        assert!(permit.matches_row(row));
+        let address = StateRowAddress::from_resolved(permit.as_resolved().clone());
         let mut dependencies = row.dependency_bindings().clone();
         dependencies.extend_projected(&StateDestroyDependencies::without_recorded_kinds(
             row.directives().depends_on.clone(),
@@ -581,6 +540,7 @@ mod tests {
                         let configuration = StateRowConfiguration::resolve(
                             &graph,
                             &moves,
+                            &crate::identifier::OtherInstanceMatches::empty(),
                             &names
                                 .map(|name| StateRowAddress(id(name)))
                                 .into_iter()
@@ -588,17 +548,26 @@ mod tests {
                             &SchemaRegistry::new(),
                         )
                         .unwrap();
-                        let protects_group = protected && instance.is_none();
+                        // #4936: group protection ignores provider instances; claims stay exact.
+                        let protects_group = protected;
+                        let move_protection = |row| {
+                            configuration.declared_protections().for_row(&id(row), None)
+                                .filter(|protection| matches!(protection.reason, crate::row_protection::DeclaredProtectionReason::MoveConnected { .. }))
+                                .map(|protection| protection.source)
+                        };
                         for row in names {
                             assert_eq!(
-                                configuration.move_protection(&StateRowAddress(id(row))),
+                                move_protection(row),
                                 (protects_group && connected.contains(&row))
                                     .then_some(PreventDestroySource::ExplicitDirective),
                                 "{pairs:?}, {declared:?}, protected={protected}, {row}",
                             );
                         }
                         assert_eq!(
-                            configuration.move_protection.len(),
+                            names
+                                .iter()
+                                .filter(|row| move_protection(row).is_some())
+                                .count(),
                             if protects_group { connected.len() } else { 0 },
                             "{pairs:?}, {declared:?}, protected={protected}",
                         );
@@ -637,6 +606,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[("old", "o2"), ("o2", "new")]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &["old", "o2"]
                 .map(|name| StateRowAddress(id(name)))
                 .into_iter()
@@ -687,8 +657,11 @@ mod tests {
             ),
             [id("new"), id("orphan"), query_id].into_iter().collect(),
         );
-        let effect =
-            configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap());
+        let effect = configuration.delete_effect(
+            &DeclaredProtections::force_delete(row.resolved_id()),
+            &row,
+            AppliedIdentifier::new("stored-id").unwrap(),
+        );
         assert!(matches!(effect, Effect::Delete {
             directives, binding, dependencies, explicit_dependencies, ..
         } if directives.force_delete
@@ -702,7 +675,9 @@ mod tests {
             crate::resource::SnapshotState::existing(id("o2").into_inner(), HashMap::new())
                 .with_identifier("stored-id");
         let plan = crate::planning_state::DestroyPlan::from_state(
-            [StateRowAddress(id("o2"))].into_iter().collect(),
+            [DeclaredProtections::force_delete(&id("o2"))]
+                .into_iter()
+                .collect(),
             &HashMap::from([(
                 id("o2").into_inner(),
                 crate::resource::Current::from_snapshot(current),
@@ -750,6 +725,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves,
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress(id("x"))].into_iter().collect(),
             &SchemaRegistry::new(),
         )
@@ -778,7 +754,11 @@ mod tests {
             dependencies,
             explicit_dependencies,
             ..
-        } = configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap())
+        } = configuration.delete_effect(
+            &DeclaredProtections::force_delete(row.resolved_id()),
+            &row,
+            AppliedIdentifier::new("stored-id").unwrap(),
+        )
         else {
             panic!("expected one delete");
         };
@@ -852,6 +832,7 @@ mod tests {
             let configuration = StateRowConfiguration::resolve(
                 &graph,
                 &moves,
+                &crate::identifier::OtherInstanceMatches::empty(),
                 &["x", row, "orphan"]
                     .map(|name| StateRowAddress(id(name)))
                     .into_iter()
@@ -866,7 +847,11 @@ mod tests {
             let recorded_dependencies =
                 StateDestroyDependencies::from_test_dependencies([wait_id.as_resolved().clone()]);
             let delete = |row: &PlanningStateRow| {
-                configuration.delete_effect(row, AppliedIdentifier::new("stored-id").unwrap())
+                configuration.delete_effect(
+                    &DeclaredProtections::force_delete(row.resolved_id()),
+                    row,
+                    AppliedIdentifier::new("stored-id").unwrap(),
+                )
             };
             let target_row = applied_row(row, recorded_dependencies.clone());
             assert!(
@@ -930,6 +915,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &schemas,
         )
@@ -998,6 +984,7 @@ mod tests {
         let configuration = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &SchemaRegistry::new(),
         )
@@ -1018,7 +1005,11 @@ mod tests {
             dependencies,
             explicit_dependencies,
             ..
-        } = configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap())
+        } = configuration.delete_effect(
+            &DeclaredProtections::force_delete(row.resolved_id()),
+            &row,
+            AppliedIdentifier::new("stored-id").unwrap(),
+        )
         else {
             panic!("expected one delete");
         };
@@ -1063,6 +1054,7 @@ mod tests {
         let result = StateRowConfiguration::resolve(
             &graph,
             &moves(&[]),
+            &crate::identifier::OtherInstanceMatches::empty(),
             &[StateRowAddress::from_row(&row)].into_iter().collect(),
             &SchemaRegistry::new(),
         );

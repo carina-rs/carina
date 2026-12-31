@@ -593,6 +593,7 @@ impl ReferencePreparation {
         explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
         waits: &[crate::wait::ResolvedWaitBinding],
         unknown_imports: &HashSet<crate::effect::OutcomeUnknownImportReplacement>,
+        other_instance_matches: &crate::identifier::OtherInstanceMatches,
     ) -> crate::differ::PlanComparisonResult<PreparedComparison<crate::differ::PendingCascadePlan>>
     {
         let inputs = inputs.inputs();
@@ -630,6 +631,7 @@ impl ReferencePreparation {
                     explicit,
                     waits,
                     unknown_imports,
+                    other_instance_matches,
                     session.references,
                 ))
             },

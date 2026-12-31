@@ -4,6 +4,7 @@ use crate::resource::{PersistedDirectives, ResolvedDependencies};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::effect::deps::ApplyGraphInputs;
+use crate::identifier::OtherInstanceMatches;
 
 use crate::effect::{
     ChangedCreateOnly, DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload,
@@ -27,6 +28,7 @@ use crate::resource::{
     ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
     SnapshotState as State, Value,
 };
+use crate::row_protection::{DeclaredProtections, RowDeletionProtection};
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
     SchemaKind, SchemaRegistry, WAIT_DEFAULT_INTERVAL, WAIT_DEFAULT_TIMEOUT,
@@ -159,6 +161,12 @@ impl DeferredCreateTargets {
 /// The retained target owner after binding-to-row graph resolution.
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedDeferredCreateTargets(Vec<CompiledDeferredCreate>);
+
+impl ResolvedDeferredCreateTargets {
+    fn templates(&self) -> impl Iterator<Item = &crate::parser::CompiledDeferredForExpression> {
+        self.0.iter().map(|target| &target.template)
+    }
+}
 #[derive(Debug, Clone)]
 struct CompiledDeferredCreate {
     template: crate::parser::CompiledDeferredForExpression,
@@ -1126,6 +1134,7 @@ pub(crate) fn create_plan_with_provider(
     let managed_current = prior_states.materialize_current_states(desired.authored(), registry);
     let build = create_plan_parts(
         &desired,
+        &ResolvedDeferredCreateTargets::default(),
         data_sources,
         comparison_provider,
         &managed_current,
@@ -1134,6 +1143,7 @@ pub(crate) fn create_plan_with_provider(
         prev_explicit,
         prior_states.orphans(),
         &HashSet::new(),
+        &OtherInstanceMatches::empty(),
         references,
     )?;
     let plan = build.lower_replacements(
@@ -1169,11 +1179,13 @@ pub fn create_plan_with_cascades(
     prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     wait_bindings: &[ResolvedWaitBinding],
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
+    other_instance_matches: &OtherInstanceMatches,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PendingCascadePlan> {
     let managed_current = prior_states.materialize_current_states(managed.authored(), registry);
     let mut build = create_plan_parts(
         managed,
+        &dependents.deferred,
         data_sources,
         provider,
         &managed_current,
@@ -1182,6 +1194,7 @@ pub fn create_plan_with_cascades(
         prev_explicit,
         prior_states.orphans(),
         outcome_unknown_import_replacements,
+        other_instance_matches,
         references,
     )?;
     cascade_dependent_updates(
@@ -1408,6 +1421,7 @@ fn judge_current<'a>(
 #[allow(clippy::too_many_arguments)]
 fn create_plan_parts(
     managed: &PlanInputDesiredResources<'_>,
+    deferred: &ResolvedDeferredCreateTargets,
     data_sources: &[ResolvedDataSource],
     comparison_provider: &ProviderRouter,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
@@ -1416,12 +1430,24 @@ fn create_plan_parts(
     prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     orphans: &super::Orphans,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
+    other_instance_matches: &OtherInstanceMatches,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PlanBuild> {
     let rows = classify_plan_rows(managed, current_states, orphans);
     let mut plan = Plan::new();
     let mut pending_replaces = HashMap::new();
     let authored_managed = managed.authored();
+    // Moves have already projected persisted rows to their new addresses here.
+    // Only retained loops participate: known-list removals remain ordinary deletes.
+    let protections = DeclaredProtections::new(
+        authored_managed.iter().map(ResolvedResource::as_resource),
+        deferred.templates(),
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
+        other_instance_matches,
+        registry,
+    );
     plan.retain_observation_desired(
         authored_managed
             .iter()
@@ -1614,39 +1640,25 @@ fn create_plan_parts(
                         continue;
                     }
                 };
-                let persisted_directives = orphan.directives().clone();
-                let directives: Directives = (&persisted_directives).into();
-                let resolved_directives =
-                    registry.resolve_directives(id, SchemaKind::Resource, &directives);
-                let prevent_destroy_source = resolved_directives.prevent_destroy_source();
-                if let Some(source) = prevent_destroy_source {
-                    plan.add_error(PlanError::prevent_destroy(
-                        id.clone(),
-                        PreventDestroyAction::DeleteRemovedFromConfiguration,
-                        source,
-                    ));
-                    continue;
-                }
-                let binding = orphan.binding_address().cloned();
-                let explicit_dependencies =
-                    persisted_directives.depends_on.to_resolved_dependencies();
-                let mut dependencies = orphan.destroy_dependencies().clone();
-                dependencies.extend_projected(
-                    &crate::resource::StateDestroyDependencies::without_recorded_kinds(
-                        persisted_directives.depends_on.clone(),
-                    ),
-                );
-                plan.add_delete(DeferredReplaceDelete {
-                    id: ResolvedResourceId::new(id.clone()),
-                    identifier,
-                    generation: crate::effect::EffectGeneration::Current,
-                    directives,
-                    binding,
-                    dependencies: dependencies.into(),
-                    explicit_dependencies,
-                    blocked_by_updates: ResolvedDependencies::default(),
-                    previous_attributes: state.attributes.clone(),
-                });
+                let permit = match protections.deletion_permit(orphan, registry) {
+                    Ok(permit) => permit,
+                    Err(RowDeletionProtection::Declared(protection)) => {
+                        plan.add_error(PlanError::new(
+                            id.clone(),
+                            PlanErrorKind::DeclaredPreventDestroy(protection),
+                        ));
+                        continue;
+                    }
+                    Err(RowDeletionProtection::Existing(source)) => {
+                        plan.add_error(PlanError::prevent_destroy(
+                            id.clone(),
+                            PreventDestroyAction::DeleteRemovedFromConfiguration,
+                            source,
+                        ));
+                        continue;
+                    }
+                };
+                plan.add_delete(permit.orphan_delete(orphan, identifier, state.attributes.clone()));
             }
             PlanningRow::NoDeclarationYet { current } => {
                 if let Some(JudgedCurrent::CreateInFlight(pending)) = judge_current(
@@ -2720,6 +2732,7 @@ mod review_fix_tests {
         let references = crate::references::prepare_empty_for_tests();
         let mut build = create_plan_parts(
             &desired,
+            &ResolvedDeferredCreateTargets::default(),
             &[],
             &provider,
             &current,
@@ -2728,6 +2741,7 @@ mod review_fix_tests {
             &HashMap::new(),
             &super::super::Orphans::new(),
             &HashSet::new(),
+            &OtherInstanceMatches::empty(),
             &references,
         )
         .unwrap();

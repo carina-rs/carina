@@ -603,6 +603,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
             &HashMap::new(),
             &[],
             &HashSet::new(),
+            &crate::identifier::OtherInstanceMatches::empty(),
         )
         .await
         .expect("cascade comparison must participate in reference recording");

@@ -867,6 +867,7 @@ fn import_replacement_suppresses_only_the_matching_provider_instance() {
         &HashMap::new(),
         &[],
         &HashSet::from([replacement]),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()
@@ -5801,6 +5802,7 @@ let lookup = read mock.iam.Roles {{ name_regex = cert_issued.domain_name }}
         &HashMap::new(),
         &waits,
         &HashSet::new(),
+        &crate::identifier::OtherInstanceMatches::empty(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()
