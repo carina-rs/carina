@@ -13,13 +13,9 @@ pub(crate) fn map_template<S: Clone, P: PlanValueKind, Q: PlanValueKind, E>(
         .iter()
         .map(|(key, value)| attribute(key, value).map(|value| (key.clone(), value)))
         .collect::<Result<_, _>>()?;
-    let resource = resource.clone().with_value_stage(
-        attributes,
-        convert_directives::<_, P::Template, Q::Template>(resource.directives.clone()),
-    );
     Ok(template
         .clone()
-        .with_value_stages(iterable(&template.iterable)?, resource))
+        .with_value_stages(iterable(&template.iterable)?, attributes))
 }
 
 impl<S: Clone, P: PlanValueKind> EffectWithSource<S, P> {

@@ -1022,6 +1022,7 @@ impl ParseError {
             | ResolutionError::CollectionPayload(_)
             | ResolutionError::MissingUpstreamExport { .. }
             | ResolutionError::MissingManagedAttribute { .. }
+            | ResolutionError::ReferenceCycle { .. }
             | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
             | ResolutionError::DeferredForExpansion(_)

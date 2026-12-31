@@ -192,6 +192,17 @@ impl<T> ReplacementRequest<T> {
             stage: self.stage,
         }
     }
+    pub fn try_map_target<U, E>(
+        self,
+        map: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<ReplacementRequest<U>, E> {
+        Ok(ReplacementRequest {
+            template: map(self.template)?,
+            deletes: self.deletes,
+            required_by: self.required_by,
+            stage: self.stage,
+        })
+    }
 }
 
 // The witness owns its target. There is no separately transferable order token.
@@ -3095,7 +3106,8 @@ mod tests {
                         crate::parser::ForBinding::Simple("item".into()),
                         Resource::<_, crate::resource::LoopSlot>::new("test.Record", "records"),
                     )
-                    .into_compiled();
+                    .into_compiled(&crate::schema::SchemaRegistry::new())
+                    .unwrap();
                     let dependencies = crate::resource::DeferredDependencyTemplate::from_graph(
                         std::iter::once(parent_id.clone()).collect(),
                         Default::default(),

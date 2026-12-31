@@ -75,7 +75,8 @@ fn deferred_alias_requirement_is_rejected_before_materialization() {
             ForBinding::Simple("value".into()),
             Resource::<_, LoopSlot>::with_provider("mock", "Child", "children", Some("new".into())),
         )
-        .into_compiled();
+        .into_compiled(&crate::schema::SchemaRegistry::new())
+        .unwrap();
         let mut plan = Plan::new();
         if absorbed {
             plan.add(Effect::DeferredReplace(Box::new(
@@ -155,9 +156,13 @@ fn read_gate_plan(bound: bool, generation: EffectGeneration) -> (Plan, ResolvedR
             ForBinding::Simple("value".into()),
             Resource::<_, LoopSlot>::with_provider("mock", "Child", "children", None),
         )
-        .into_compiled()
+        .into_compiled(&crate::schema::SchemaRegistry::new())
+        .unwrap()
     } else {
-        parsed.deferred_for_expressions()[0].clone().into_compiled()
+        parsed.deferred_for_expressions()[0]
+            .clone()
+            .into_compiled(&crate::schema::SchemaRegistry::new())
+            .unwrap()
     };
     let mut plan = Plan::new();
     plan.add(Effect::Create(ResolvedResource::from_id(parent.clone())));
@@ -290,7 +295,8 @@ fn deferred_alias_requirement_preserves_sibling_orders_after_reload() {
         ForBinding::Simple("value".into()),
         Resource::<_, LoopSlot>::with_provider("mock", "Child", "children", Some("new".into())),
     )
-    .into_compiled();
+    .into_compiled(&crate::schema::SchemaRegistry::new())
+    .unwrap();
     let mut plan = Plan::new();
     plan.add(Effect::DeferredReplace(Box::new(
         DeferredReplacePayload::new(

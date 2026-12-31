@@ -934,6 +934,7 @@ impl ExpandedBindingIndex {
     pub fn compile_deferred_for<S>(
         &self,
         mut template: crate::parser::DeferredForExpression<S>,
+        schemas: &SchemaRegistry,
     ) -> Result<
         (
             crate::parser::CompiledDeferredForExpression<S>,
@@ -955,7 +956,7 @@ impl ExpandedBindingIndex {
         let persisted_value = self.project_resolved_dependencies(&value, &owner)?;
         let persisted_explicit = self.project_resolved_dependencies(&explicit, &owner)?;
         Ok((
-            template.into_compiled(),
+            template.into_compiled(schemas)?,
             crate::resource::DeferredDependencyTemplate::from_graph(
                 value,
                 explicit,
@@ -2133,7 +2134,9 @@ mod tests {
             ),
         );
         let expected = std::iter::once(ids[0].clone()).collect();
-        let (_, dependencies) = graph.compile_deferred_for(template).unwrap();
+        let (_, dependencies) = graph
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+            .unwrap();
         assert_eq!(
             dependencies.dependencies(),
             expected,
@@ -2518,7 +2521,9 @@ mod tests {
                 crate::parser::ForBinding::Simple("item".into()),
                 child,
             );
-            let (template, dependencies) = graph.compile_deferred_for(template).unwrap();
+            let (template, dependencies) = graph
+                .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+                .unwrap();
             let consumer =
                 dependencies.with_resource(template.template_resource().as_resource().clone());
 
@@ -3014,7 +3019,9 @@ mod tests {
                     .into_placeholder_type(),
             ),
         );
-        let (_, dependencies) = graph.compile_deferred_for(template).unwrap();
+        let (_, dependencies) = graph
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
+            .unwrap();
         assert_eq!(
             dependencies.dependencies(),
             std::iter::once(ResolvedResourceId::with_provider_identity(
@@ -3226,7 +3233,7 @@ mod tests {
                 .with_absolute_binding(absolute("children")),
         );
         let (_, template) = graph
-            .compile_deferred_for(template)
+            .compile_deferred_for(template, &crate::schema::SchemaRegistry::new())
             .expect("upstream loop compiles");
         assert!(template.dependencies().is_empty());
     }

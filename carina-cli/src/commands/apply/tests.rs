@@ -1081,7 +1081,7 @@ for account_id in orgs.accounts {
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            UnresolvedSavedEffect::DeferredCreate(payload) => Some(payload.template.target()),
+            UnresolvedSavedEffect::DeferredCreate(payload) => Some(payload.template().target()),
             _ => None,
         })
         .collect::<Vec<_>>();
