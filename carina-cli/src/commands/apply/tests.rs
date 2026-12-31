@@ -4545,6 +4545,7 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
     let backend = carina_state::PublishedBackend::for_test(fixture.backend_handle(), &cancel);
     let error = run_with_state_lock(
         fixture.runtime().color_mode(),
+        fixture.runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, tmp.path()),
         StateLock::disabled_for_test(),
         async |lock| {

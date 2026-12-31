@@ -142,6 +142,7 @@ async fn lost_lock_is_not_released_on_panic() {
     let payload = Arc::clone(&original);
     let result = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test_with_timeout(
             "apply",
@@ -177,6 +178,7 @@ async fn panicking_locked_write_drops_its_future_before_joining_heartbeat() {
     let published = PublishedBackend::for_test(backend.clone(), &shutdown);
     let operation = run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test("apply")),
         async |run| {
@@ -221,6 +223,7 @@ async fn dropped_and_unconfirmed_writes_keep_the_lock_but_definite_failure_relea
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
         let result = AssertUnwindSafe(run_with_state_lock::<()>(
             ColorMode::Plain,
+            MutationLog::default(),
             FinalizationContext::new(&published, Path::new(".")),
             StateLock::held(HeldLock::for_test("apply")),
             async |run| {
@@ -263,6 +266,7 @@ async fn failing_and_panicking_release_preserve_the_original_payload() {
         let payload = Arc::clone(&original);
         let result = AssertUnwindSafe(run_with_state_lock::<()>(
             ColorMode::Plain,
+            MutationLog::default(),
             FinalizationContext::new(&published, Path::new(".")),
             StateLock::held(HeldLock::for_test("apply")),
             async |_| {
@@ -293,6 +297,7 @@ async fn panic_inside_state_forget_before_writing_releases_the_lock() {
     let address = carina_core::parser::StateBlockAddress::new("mock", "test.resource", "a");
     let result = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test("state forget")),
         async |run| {
@@ -329,6 +334,7 @@ async fn unlocked_panic_tracks_an_unconfirmed_write_without_releasing() {
     let mut facts = None;
     let result = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::disabled_for_test(),
         async |run| {
@@ -362,6 +368,7 @@ async fn a_lost_write_capability_cannot_write_again_or_release() {
     let published = PublishedBackend::for_test(backend.clone(), &shutdown);
     let result = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test("apply")),
         async |run| {
@@ -410,6 +417,7 @@ async fn panicked_heartbeat_keeps_the_lock_and_preserves_the_original_payload() 
     let payload = Arc::clone(&original);
     let result = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test_with_timeout(
             "apply",
@@ -446,6 +454,7 @@ async fn panic_joins_an_active_renewal_even_during_cleanup_priority() {
     let panicking = Notify::new();
     let operation = AssertUnwindSafe(run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test_with_timeout(
             "apply",
@@ -487,6 +496,7 @@ async fn normal_lock_loss_preserves_the_heartbeat_error_and_skips_release() {
     let published = PublishedBackend::for_test(backend.clone(), &shutdown);
     let result = run_with_state_lock::<()>(
         ColorMode::Plain,
+        MutationLog::default(),
         FinalizationContext::new(&published, Path::new(".")),
         StateLock::held(HeldLock::for_test_with_timeout(
             "apply",
@@ -535,6 +545,7 @@ async fn final_save_lock_not_held_preserves_row_failures_and_attempts_release() 
                 );
                 let result = run_with_state_lock::<()>(
                     ColorMode::Plain,
+                    MutationLog::default(),
                     FinalizationContext::new(&published, Path::new(".")),
                     StateLock::held(HeldLock::for_test("apply")),
                     async |run| {
@@ -604,6 +615,7 @@ async fn heartbeat_loss_preserves_body_row_failures_and_cannot_be_swallowed() {
         let published = PublishedBackend::for_test(backend.clone(), &shutdown);
         let result = run_with_state_lock::<()>(
             ColorMode::Plain,
+            MutationLog::default(),
             FinalizationContext::new(&published, Path::new(".")),
             StateLock::held(HeldLock::for_test_with_timeout(
                 "apply",

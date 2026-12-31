@@ -661,6 +661,58 @@ fn delete_schedule_chain() -> crate::plan::AdmittedPlan {
 }
 
 #[tokio::test]
+async fn scheduler_delete_marks_only_calls_completed_through_their_receipts() {
+    let schemas = crate::schema::SchemaRegistry::new();
+    let plan = delete_schedule_chain();
+    let mut scheduler = DeleteScheduler::for_test(&plan, &[], &Default::default()).unwrap();
+    let provider = MockProvider::new();
+    provider.push_delete(Err(ProviderError::api_error("retry this delete")));
+    provider.push_delete(Ok(()));
+    provider.push_delete(Err(ProviderError::api_error("final delete failure")));
+    let provider = crate::provider::ProviderBoundary::fixture(&provider);
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(0).unwrap() else {
+        panic!("leaf ready");
+    };
+    assert!(scheduler.settled_mark(&provider).is_none());
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    assert!(result.is_err());
+    assert!(scheduler.settled_mark(&provider).is_none());
+    scheduler.retry(completion).unwrap();
+    assert!(
+        scheduler.settled_mark(&provider).is_none(),
+        "a pending retry has not completed its released delete"
+    );
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(0).unwrap() else {
+        panic!("retry ready");
+    };
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    result.unwrap();
+    assert!(scheduler.settled_mark(&provider).is_none());
+    scheduler.complete(completion).unwrap();
+    let covered = scheduler.settled_mark(&provider).unwrap();
+    assert_eq!(provider.mutation_log().unsaved().len(), 2);
+    covered.confirm(&crate::state_document::StateWritten);
+    assert!(provider.mutation_log().unsaved().is_empty());
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(1).unwrap() else {
+        panic!("middle ready");
+    };
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    assert!(result.is_err());
+    assert!(scheduler.settled_mark(&provider).is_none());
+    covered.confirm(&crate::state_document::StateWritten);
+    assert_eq!(provider.mutation_log().unsaved().len(), 1);
+    scheduler.complete(completion).unwrap();
+    scheduler
+        .settled_mark(&provider)
+        .expect("every released delete completed, including the failed attempt")
+        .confirm(&crate::state_document::StateWritten);
+    assert!(provider.mutation_log().unsaved().is_empty());
+}
+
+#[tokio::test]
 async fn scheduler_delete_retry_keeps_ancestors_blocked() {
     let schemas = crate::schema::SchemaRegistry::new();
     let plan = delete_schedule_chain();

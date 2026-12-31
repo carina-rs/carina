@@ -14,6 +14,7 @@ use futures::FutureExt;
 
 use crate::error::AppError;
 use crate::output_style::{ColorMode, Colorize};
+use crate::runtime::CommandRuntime;
 
 use super::finalize::{FinalizationContext, finish_lock_command, finish_panicked_lock_command};
 use super::incremental_state_saver::MidRunStateWriter;
@@ -38,22 +39,22 @@ impl StateLockPreparation {
 struct WriteFacts {
     outstanding: AtomicUsize,
     lost: Mutex<Option<String>>,
-    logs: Mutex<Vec<MutationLog>>,
+    log: MutationLog,
 }
 
-/// Shared write facts and mutation logs retained until command finalization.
+/// Shared write facts and the command's mutation log retained until finalization.
 /// An unfinished or unconfirmed write, or a mutation beyond a saved mark,
 /// prevents panic cleanup from releasing the lock; loss refuses later writes.
 #[derive(Clone, Default)]
 pub(crate) struct StateWrites(Arc<WriteFacts>);
 
 impl StateWrites {
-    pub(crate) fn adopt(&self, log: &MutationLog) {
-        self.0
-            .logs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(log.clone());
+    fn new(log: MutationLog) -> Self {
+        Self(Arc::new(WriteFacts {
+            outstanding: AtomicUsize::new(0),
+            lost: Mutex::new(None),
+            log,
+        }))
     }
 
     pub(crate) async fn write<
@@ -100,11 +101,7 @@ impl StateWrites {
     }
 
     fn is_lost(&self) -> bool {
-        self.0
-            .lost
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.loss().is_some()
     }
 
     pub(super) fn outstanding(&self) -> bool {
@@ -112,13 +109,7 @@ impl StateWrites {
     }
 
     pub(super) fn unsaved(&self) -> Vec<carina_core::executor::MutationEntry> {
-        self.0
-            .logs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .flat_map(MutationLog::unsaved)
-            .collect()
+        self.0.log.unsaved()
     }
 }
 
@@ -214,12 +205,15 @@ impl StateLock {
 pub(crate) struct LockRun {
     slot: Option<StateLock>,
     writes: StateWrites,
-    lost: Option<BackendError>,
     lock_id: Option<String>,
 }
 
 impl LockRun {
-    fn new(lock: StateLock) -> Self {
+    fn new(mut lock: StateLock, log: MutationLog) -> Self {
+        lock.writes = StateWrites::new(log);
+        if let OwnedStateLock::Disabled(unlocked) = &mut lock.mode {
+            unlocked.writes = lock.writes.clone();
+        }
         let lock_id = match &lock.mode {
             OwnedStateLock::Held(held) => Some(held.id().to_owned()),
             OwnedStateLock::Disabled(_) => None,
@@ -227,7 +221,6 @@ impl LockRun {
         Self {
             writes: lock.writes.clone(),
             slot: Some(lock),
-            lost: None,
             lock_id,
         }
     }
@@ -239,7 +232,9 @@ impl LockRun {
             .as_ref()
             .map(StateLock::as_ref)
             .ok_or_else(|| AppError::StateLockLost {
-                error: BackendError::LockNotHeld("state lock capability is unavailable".into()),
+                error: self.writes.loss().unwrap_or_else(|| {
+                    BackendError::LockNotHeld("state lock capability is unavailable".into())
+                }),
             })
     }
 
@@ -250,29 +245,25 @@ impl LockRun {
         self.lock_id.as_deref()
     }
     pub(super) fn is_lost(&self) -> bool {
-        self.lost.is_some() || self.writes.is_lost()
+        self.writes.is_lost()
     }
     pub(super) fn has_slot(&self) -> bool {
         self.slot.is_some()
     }
-    pub(super) fn take_loss(&mut self) -> Option<AppError> {
+    pub(super) fn loss(&self) -> Option<AppError> {
         if self.has_slot() {
             return None;
         }
         Some(AppError::StateLockLost {
-            error: self
-                .lost
-                .take()
-                .or_else(|| self.writes.loss())
-                .unwrap_or_else(|| {
-                    BackendError::LockNotHeld("state lock capability is unavailable".into())
-                }),
+            error: self.writes.loss().unwrap_or_else(|| {
+                BackendError::LockNotHeld("state lock capability is unavailable".into())
+            }),
         })
     }
 }
 
 pub(crate) async fn with_state_lock<T>(
-    color_mode: ColorMode,
+    runtime: &CommandRuntime,
     backend: &PublishedBackend,
     project_dir: &Path,
     enabled: bool,
@@ -280,6 +271,7 @@ pub(crate) async fn with_state_lock<T>(
     preparation: StateLockPreparation,
     body: impl AsyncFnOnce(&mut LockRun) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
+    let color_mode = runtime.color_mode();
     let lock = if enabled {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
         let lock = backend
@@ -298,6 +290,7 @@ pub(crate) async fn with_state_lock<T>(
     };
     Box::pin(run_with_state_lock(
         color_mode,
+        runtime.mutation_log().clone(),
         FinalizationContext::new(backend, project_dir),
         lock,
         body,
@@ -329,11 +322,12 @@ where
 
 pub(crate) async fn run_with_state_lock<T>(
     color_mode: ColorMode,
+    log: MutationLog,
     context: FinalizationContext<'_>,
     lock: StateLock,
     body: impl AsyncFnOnce(&mut LockRun) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    let mut run = LockRun::new(lock);
+    let mut run = LockRun::new(lock, log);
     let result = catch_body(Box::pin(body(&mut run))).await;
     match result {
         Ok(result) => finish_lock_command(color_mode, context, &mut run, result).await,
@@ -390,7 +384,6 @@ pub(crate) async fn with_lock_heartbeat<T>(
                 Ok(Err(lost)) => {
                     let error = lost.into_error();
                     run.writes.observe_loss(&error);
-                    run.lost = Some(error);
                 }
                 Err(payload) => {
                     if let Err(original) = result {
@@ -402,7 +395,7 @@ pub(crate) async fn with_lock_heartbeat<T>(
             }
             match result {
                 Err(payload) => resume_unwind(payload),
-                Ok(result) => match run.take_loss() {
+                Ok(result) => match run.loss() {
                     Some(error) => Err(error),
                     None => Ok(result),
                 },
@@ -586,7 +579,10 @@ mod tests {
         let run_finish_first = finish_first.clone();
         let run_backend = backend.clone();
         let simulated_run = tokio::spawn(async move {
-            let mut run = LockRun::new(StateLock::held(lock));
+            let mut run = LockRun::new(
+                StateLock::held(lock),
+                carina_core::executor::MutationLog::default(),
+            );
             let result = with_lock_heartbeat(
                 run_backend,
                 &mut run,
@@ -641,7 +637,10 @@ mod tests {
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
         let run_backend = backend.clone();
 
-        let mut run = LockRun::new(StateLock::held(lock));
+        let mut run = LockRun::new(
+            StateLock::held(lock),
+            carina_core::executor::MutationLog::default(),
+        );
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
             with_lock_heartbeat(backend, &mut run, shutdown, async move |_, _writer| {

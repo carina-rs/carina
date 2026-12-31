@@ -702,12 +702,6 @@ pub struct Written<'d, D: ?Sized> {
     _receipt: StateWritten,
 }
 
-impl<D: ?Sized> Written<'_, D> {
-    pub fn receipt(&self) -> &StateWritten {
-        &self._receipt
-    }
-}
-
 impl<D: ?Sized> std::fmt::Debug for Written<'_, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Written").finish_non_exhaustive()
@@ -760,13 +754,15 @@ impl<S> ExecutionCheckpoint<S> {
     /// Write one immutable document, then compare its create records with this
     /// checkpoint. Only a completed write containing a matching row can mint
     /// a dispatch proof; write errors and missing records reject their waiters.
+    /// A mark covered by the complete document is confirmed after the write
+    /// receipt and before any acknowledgement is settled.
     ///
     /// The writer receives a shared reference and cannot mutate the document.
     ///
     /// ```compile_fail,E0308
     /// use carina_core::{executor::{CreateRecordRows, ExecutionCheckpoint}, state_document::StateWritten};
     /// async fn cannot_mutate_document<D: CreateRecordRows>(checkpoint: &ExecutionCheckpoint, document: &D) {
-    ///     let _ = checkpoint.commit(document, |document| {
+    ///     let _ = checkpoint.commit(document, None, |document| {
     ///         let _: &mut D = document;
     ///         std::future::ready(Ok::<_, std::io::Error>(StateWritten))
     ///     }).await;
@@ -778,7 +774,7 @@ impl<S> ExecutionCheckpoint<S> {
     /// ```compile_fail,E0271
     /// use carina_core::executor::{CreateRecordRows, ExecutionCheckpoint};
     /// async fn no_receipt<D: CreateRecordRows>(checkpoint: &ExecutionCheckpoint, document: &D) {
-    ///     let _ = checkpoint.commit(document, |_| {
+    ///     let _ = checkpoint.commit(document, None, |_| {
     ///         std::future::ready(Ok::<(), std::io::Error>(()))
     ///     }).await;
     /// }
@@ -786,6 +782,7 @@ impl<S> ExecutionCheckpoint<S> {
     pub async fn commit<'d, D, E, Fut>(
         &self,
         document: &'d D,
+        covered: Option<&super::MutationMark>,
         write: impl FnOnce(&'d D) -> Fut,
     ) -> Result<Written<'d, D>, CheckpointWriteError>
     where
@@ -801,6 +798,11 @@ impl<S> ExecutionCheckpoint<S> {
                 return Err(error);
             }
         };
+        // Confirm covered mutations before waking any create that may dispatch
+        // and panic as soon as its record acknowledgement becomes ready.
+        if let Some(mark) = covered {
+            mark.confirm(&receipt);
+        }
         let written = Written {
             document,
             _receipt: receipt,

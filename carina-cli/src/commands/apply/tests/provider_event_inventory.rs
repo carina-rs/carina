@@ -142,6 +142,7 @@ async fn exercise(deferred: bool) {
     let lock = StateLock::held(backend.acquire_lock("apply", section).await.unwrap());
     let error = run_with_state_lock(
         fixture.runtime().color_mode(),
+        fixture.runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, directory),
         lock,
         async |lock| {

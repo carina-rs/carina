@@ -175,7 +175,6 @@ async fn run_destroy_using(
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
-    let color_mode = runtime.color_mode();
     let (providers, loaded) = ProviderLoad::load_configuration(
         runtime,
         base_dir,
@@ -208,7 +207,7 @@ async fn run_destroy_using(
     let section = cancel.enter_cleanup_section()?;
 
     with_state_lock(
-        color_mode,
+        runtime,
         &backend,
         path,
         lock,
@@ -264,7 +263,7 @@ pub async fn run_destroy_with_factories_for_test(
     let cancel = ShutdownToken::running();
     let backend = carina_state::PublishedBackend::for_test(backend, &cancel);
     with_state_lock(
-        runtime.color_mode(),
+        runtime,
         &backend,
         path,
         false,
@@ -418,18 +417,6 @@ impl DestroyedInstances {
         }
     }
 
-    fn record(&mut self, destroyed: DestroyedInstance, mark: Option<MutationMark>) {
-        self.snapshot.instances.push(destroyed);
-        if let Some(mark) = mark {
-            self.snapshot.mark = Some(mark);
-        }
-        // ponytail: this clones the cumulative destroyed-instance list once
-        // per completion; use delta checkpoints if very large plans make that
-        // remaining ceiling material.
-        self.publisher
-            .send_replace(Some(Arc::new(self.snapshot.clone())));
-    }
-
     fn finish(mut self, settled: Option<MutationMark>) -> DestroySnapshot {
         if let Some(mark) = settled {
             self.snapshot.mark = Some(mark);
@@ -446,11 +433,20 @@ impl DestroyedInstances {
 fn record_destroyed_before_completion(
     destroyed: &mut DestroyedInstances,
     instance: DestroyedInstance,
-    mark: Option<MutationMark>,
-    complete: impl FnOnce() -> Result<(), DeleteScheduleError>,
+    complete: impl FnOnce() -> Result<Option<MutationMark>, DeleteScheduleError>,
 ) -> Result<(), DeleteScheduleError> {
-    destroyed.record(instance, mark);
-    complete()
+    destroyed.snapshot.instances.push(instance);
+    let completed = complete();
+    if let Ok(Some(mark)) = &completed {
+        destroyed.snapshot.mark = Some(mark.clone());
+    }
+    // ponytail: this clones the cumulative destroyed-instance list once
+    // per completion; use delta checkpoints if very large plans make that
+    // remaining ceiling material.
+    destroyed
+        .publisher
+        .send_replace(Some(Arc::new(destroyed.snapshot.clone())));
+    completed.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,7 +746,7 @@ validated_config.provider_plan())
             |state, _| Ok(state),
         );
         let scoped =
-            IncrementalStateSaver::scope(writes, provider.mutation_log(), &cancel, |_handle| async { Vec::new() }).await;
+            IncrementalStateSaver::scope(writes, &cancel, |_handle| async { Vec::new() }).await;
         let (destroyed_instances, state_base) = scoped.into_parts();
         return Ok(DestroyAfterHeartbeat::Executed(Box::new(DestroyExecuted {
             state_base,
@@ -953,7 +949,7 @@ validated_config.provider_plan())
             Ok(state)
         },
     );
-    let scoped = IncrementalStateSaver::scope(writes, provider.mutation_log(), &cancel, |handle| async {
+    let scoped = IncrementalStateSaver::scope(writes, &cancel, |handle| async {
     let mut destroyed_instances = DestroyedInstances::new(handle.into_publisher());
     let mut cancelled = false;
 
@@ -1212,8 +1208,10 @@ validated_config.provider_plan())
                 };
                 record_destroyed_before_completion(
                     &mut destroyed_instances, destroyed,
-                    in_flight.is_empty().then(|| provider.mutation_log().mark()),
-                    || delete_scheduler.complete(completion),
+                    || {
+                        delete_scheduler.complete(completion)?;
+                        Ok(delete_scheduler.settled_mark(&provider))
+                    },
                 )?;
             }
             Err(e) => {
@@ -1314,7 +1312,7 @@ validated_config.provider_plan())
 
     // A final failure also settles a provider call, even though it publishes
     // no successful deletion. Never include abandoned calls in this mark.
-    let settled = in_flight.is_empty().then(|| provider.mutation_log().mark());
+    let settled = delete_scheduler.settled_mark(&provider);
     // Cleanup-priority abandonment can exit before the normal cancellation
     // drain gets another loop iteration. Finish both active spinners and
     // never-dispatched resources before their backend is dropped.
@@ -1526,6 +1524,7 @@ async fn run_destroy_locked(
     let backend = carina_state::PublishedBackend::for_test(backend, &cancel);
     run_with_state_lock(
         color_mode,
+        runtime.mutation_log().clone(),
         FinalizationContext::new(&backend, &base_dir.source_label()),
         lock,
         async |lock| {
@@ -1574,6 +1573,7 @@ pub(crate) async fn run_destroy_locked_with_ctx(
     let color_mode = validated_config.context().runtime().color_mode();
     run_with_state_lock(
         color_mode,
+        validated_config.context().runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, &base_dir.source_label()),
         lock,
         async |lock| {
@@ -2561,11 +2561,8 @@ mod tests {
                 Ok(state)
             },
         );
-        let scoped = IncrementalStateSaver::scope(
-            writes,
-            &carina_core::executor::MutationLog::default(),
-            &ShutdownToken::running(),
-            |handle| async {
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |handle| async {
                 let mut destroyed = DestroyedInstances::new(handle.into_publisher());
                 let error = record_destroyed_before_completion(
                     &mut destroyed,
@@ -2578,13 +2575,11 @@ mod tests {
                         ),
                         generation: EffectGeneration::Current,
                     },
-                    None,
                     || Err(DeleteScheduleError::ForeignCompletion),
                 );
                 (destroyed.into_instances(), error)
-            },
-        )
-        .await;
+            })
+            .await;
         let ((destroyed, schedule_result), state_base) = scoped.into_parts();
         assert!(matches!(
             schedule_result,
@@ -2633,12 +2628,12 @@ mod tests {
         let (publisher, receiver) = tokio::sync::watch::channel(None);
         let mut completed = DestroyedInstances::new(publisher);
 
-        completed.record(first.clone(), None);
+        record_destroyed_before_completion(&mut completed, first.clone(), || Ok(None)).unwrap();
         let checkpoint = receiver
             .borrow()
             .clone()
             .expect("recording a destroy must publish its checkpoint");
-        completed.record(second.clone(), None);
+        record_destroyed_before_completion(&mut completed, second.clone(), || Ok(None)).unwrap();
 
         assert_eq!(checkpoint.instances.len(), 1);
         assert_eq!(checkpoint.instances[0].id, first.id);
@@ -2647,150 +2642,6 @@ mod tests {
         assert_eq!(final_instances.len(), 2);
         assert_eq!(final_instances[0].id, first.id);
         assert_eq!(final_instances[1].id, second.id);
-    }
-
-    async fn final_destroy_write_confirms_only_settled_calls(abandon_last: bool) {
-        use carina_core::provider::AppliedIdentifier;
-        use carina_core::schema::SchemaRegistry;
-        use carina_provider_mock::{
-            ConfiguredBuiltinMock, MockBehavior, MockScope, ResourceSelector, SelectedDelay,
-        };
-
-        let directory = tempfile::tempdir().unwrap();
-        let backend = crate::commands::local_backend_for_test(directory.path().join("state.json"));
-        let provider = ConfiguredBuiltinMock::new(
-            MockBehavior {
-                delete_fail_for: (!abandon_last)
-                    .then(|| ResourceSelector::Address("test.resource.kept".into())),
-                delete_delay: abandon_last.then(|| SelectedDelay {
-                    address: "test.resource.kept".into(),
-                    duration: Duration::from_secs(60),
-                }),
-                ..Default::default()
-            },
-            MockScope::memory(),
-        )
-        .create_provider()
-        .into_inner_for_test();
-        let provider = crate::provider_text_fixtures::boundary(Box::new(provider));
-        let log = provider.mutation_log();
-        let instances = ["deleted", "kept"].map(|name| DestroyedInstance {
-            id: ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None),
-            generation: EffectGeneration::Current,
-        });
-        let mut state = StateFile::new();
-        let mut plan = Plan::new();
-        for instance in &instances {
-            state
-                .upsert_resource(
-                    carina_state::ResourceState::try_applied(
-                        "test.resource",
-                        instance.id.identity().clone(),
-                        "mock",
-                        instance.id.identity_str(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            plan.add(Effect::Delete {
-                id: instance.id.clone(),
-                identifier: AppliedIdentifier::new(instance.id.identity_str()).unwrap(),
-                generation: instance.generation.clone(),
-                directives: Default::default(),
-                binding: None,
-                dependencies: Default::default(),
-                explicit_dependencies: Default::default(),
-                blocked_by_updates: Default::default(),
-            });
-        }
-        let schemas = SchemaRegistry::new();
-        let plan = plan.admit(&schemas).unwrap();
-        let mut scheduler = DeleteScheduler::for_test(&plan, &[], &Default::default()).unwrap();
-        let (publisher, _receiver) = tokio::sync::watch::channel(None);
-        let mut destroyed = DestroyedInstances::new(publisher);
-        let mut in_flight = FuturesUnordered::new();
-        let Some(DeleteRelease::Ready(first)) = scheduler.release(0).unwrap() else {
-            panic!("first delete must be ready");
-        };
-        in_flight.push(first.dispatch(&provider, &schemas));
-        let (result, completion) = in_flight.next().await.unwrap();
-        result.unwrap();
-        record_destroyed_before_completion(
-            &mut destroyed,
-            instances[0].clone(),
-            in_flight.is_empty().then(|| log.mark()),
-            || scheduler.complete(completion),
-        )
-        .unwrap();
-
-        let Some(DeleteRelease::Ready(last)) = scheduler.release(1).unwrap() else {
-            panic!("last delete must be ready");
-        };
-        in_flight.push(last.dispatch(&provider, &schemas));
-        if abandon_last {
-            assert!(futures::poll!(in_flight.next()).is_pending());
-        } else {
-            let (result, completion) = in_flight.next().await.unwrap();
-            assert!(result.is_err(), "last settled delete must fail");
-            scheduler.complete(completion).unwrap();
-        }
-        assert_eq!(log.unsaved().len(), 2);
-        assert_eq!(log.unsaved()[1].answered, !abandon_last);
-        let snapshot = destroyed.finish(in_flight.is_empty().then(|| log.mark()));
-        drop(in_flight);
-        let lock = StateLock::disabled_for_test();
-        finalize_destroy(
-            crate::output_style::ColorMode::Plain,
-            FinalizeDestroyInput {
-                backend: backend.as_ref(),
-                lock: lock.as_ref(),
-                state_base: FinalStateBase::for_test(Some(state)),
-                mark: snapshot.mark,
-                destroyed_instances: &snapshot.instances,
-                planned: PlannedDeletes::for_test(instances.clone()),
-                shutdown: &ShutdownToken::running(),
-            },
-            StatePersistence::Normal,
-            directory.path(),
-        )
-        .await
-        .unwrap();
-        let saved = backend.read_state().await.unwrap().unwrap();
-        assert!(
-            saved
-                .find_resource("mock", "test.resource", "deleted")
-                .is_none()
-        );
-        assert!(
-            saved
-                .find_resource("mock", "test.resource", "kept")
-                .is_some()
-        );
-        let unsaved = log.unsaved();
-        if abandon_last {
-            assert_eq!(unsaved.len(), 1);
-            assert_eq!(unsaved[0].id, instances[1].id);
-            assert_eq!(
-                unsaved[0].operation,
-                carina_core::executor::MutationOperation::Delete
-            );
-            assert!(!unsaved[0].answered, "abandoned delete must remain unsaved");
-        } else {
-            assert!(
-                unsaved.is_empty(),
-                "a successful final write covers the failed delete"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn final_destroy_write_confirms_a_last_failed_delete() {
-        final_destroy_write_confirms_only_settled_calls(false).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn final_destroy_write_does_not_confirm_an_abandoned_delete() {
-        final_destroy_write_confirms_only_settled_calls(true).await;
     }
 
     fn expect_valid_destroy_effects(result: (Vec<Effect>, Vec<PlanError>)) -> Vec<Effect> {

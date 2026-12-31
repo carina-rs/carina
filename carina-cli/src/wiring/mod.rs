@@ -5708,7 +5708,7 @@ async fn build_provider_router<C: ProviderConfigurations>(
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
     let color_mode = ctx.runtime().color_mode();
-    let mut router = ProviderRouter::new();
+    let mut router = ProviderRouter::with_mutation_log(ctx.runtime().mutation_log().clone());
 
     // Two-pass build so named instances can reuse the kind's factory.
     // Pass 1 handles every default instance (top-level `provider <kind>`

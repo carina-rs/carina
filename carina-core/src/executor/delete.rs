@@ -14,9 +14,9 @@ use crate::replacement::ScheduledPlan;
 use crate::resource::ModuleSource;
 use crate::schema::SchemaRegistry;
 
-use super::DeletePermit;
 use super::input_discharge::ExecutionInputChecks;
 use super::scheduler::{FailureView, ScheduledBasicEffect, release_ready_effect};
+use super::{DeletePermit, MutationMark};
 
 /// Dispatch consumes the permit; raw ids, identifiers, and requests cannot
 /// authorize a provider delete.
@@ -69,6 +69,7 @@ pub struct DeleteScheduler<'plan, S = ModuleSource> {
     completed: HashSet<usize>,
     failed: HashSet<usize>,
     released: HashSet<usize>,
+    unsettled: HashSet<usize>,
     run: Arc<()>,
 }
 
@@ -161,6 +162,7 @@ impl<'plan, S: Clone> DeleteScheduler<'plan, S> {
             completed: HashSet::new(),
             failed: HashSet::new(),
             released: HashSet::new(),
+            unsettled: HashSet::new(),
             run: Arc::new(()),
         })
     }
@@ -171,6 +173,14 @@ impl<'plan, S: Clone> DeleteScheduler<'plan, S> {
 
     pub fn dependencies(&self) -> &HashMap<usize, BTreeSet<usize>> {
         &self.dependencies
+    }
+
+    /// Mark only calls completed through their receipts, including failures.
+    /// A released delete waiting for retry remains unsettled.
+    pub fn settled_mark<P: HostProvider + ?Sized>(&self, provider: &P) -> Option<MutationMark> {
+        self.unsettled
+            .is_empty()
+            .then(|| provider.mutation_log().mark())
     }
 
     /// Release one dispatch pass with a single failure index, including skips
@@ -226,6 +236,7 @@ impl<'plan, S: Clone> DeleteScheduler<'plan, S> {
                 };
                 let permit = self.checks.authorize_delete(index, &ready)?;
                 self.released.insert(index);
+                self.unsettled.insert(index);
                 Ok(Some(DeleteRelease::Ready(ScheduledDelete {
                     permit,
                     completion: DeleteCompletion {
@@ -255,6 +266,7 @@ impl<'plan, S: Clone> DeleteScheduler<'plan, S> {
 
     pub fn complete(&mut self, completion: DeleteCompletion) -> Result<(), DeleteScheduleError> {
         self.consume_completion(&completion)?;
+        self.unsettled.remove(&completion.index);
         self.completed.insert(completion.index);
         if completion.failed {
             self.failed.insert(completion.index);

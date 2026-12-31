@@ -47,7 +47,7 @@ pub(super) struct MutationCall {
 }
 
 impl MutationLog {
-    pub fn mark(&self) -> MutationMark {
+    pub(crate) fn mark(&self) -> MutationMark {
         let length = self
             .entries
             .lock()

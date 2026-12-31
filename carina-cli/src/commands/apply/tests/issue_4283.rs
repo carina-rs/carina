@@ -375,6 +375,7 @@ async fn apply_saved(fixture: &ApplyCancellationFixture, cloud: &Cloud, saved_pl
         carina_state::PublishedBackend::for_test(fixture.backend_handle(), &fixture.cancel_token());
     run_with_state_lock(
         fixture.runtime().color_mode(),
+        fixture.runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, fixture.config_path()),
         StateLock::disabled_for_test(),
         async |lock| {

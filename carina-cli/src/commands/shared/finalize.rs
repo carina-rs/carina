@@ -89,7 +89,7 @@ pub(crate) async fn finish_lock_command<T>(
     run: &mut LockRun,
     result: Result<T, AppError>,
 ) -> Result<T, AppError> {
-    if let Some(lost) = run.take_loss() {
+    if let Some(lost) = run.loss() {
         return match result {
             Err(error) => Err(error),
             Ok(_) => Err(lost),

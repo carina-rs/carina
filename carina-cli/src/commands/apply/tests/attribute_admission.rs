@@ -153,6 +153,7 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
         );
         let result = run_with_state_lock(
             fixture.runtime().color_mode(),
+            fixture.runtime().mutation_log().clone(),
             FinalizationContext::new(&backend, fixture.config_path()),
             StateLock::disabled_for_test(),
             async |lock| {

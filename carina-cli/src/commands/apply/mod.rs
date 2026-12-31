@@ -270,7 +270,6 @@ async fn with_apply_state_saver<
     state_file: Option<StateFile>,
     writer: MidRunStateWriter,
     state_save_inputs: Arc<ApplyStateSaveInputs<S>>,
-    log: &carina_core::executor::MutationLog,
     shutdown: &ShutdownToken,
     execute: impl FnOnce(carina_core::executor::ExecutionCheckpointSink<S>) -> Fut,
 ) -> crate::commands::shared::incremental_state_saver::ScopedState<T> {
@@ -278,7 +277,6 @@ async fn with_apply_state_saver<
         ApplyCheckpointWriter, StateSaverWrites, write_apply_checkpoint,
     };
     let base = state_file.unwrap_or_default();
-    let owner = writer.clone();
     let fixed = Arc::new(ApplyCheckpointWriter::new(
         base.clone(),
         writer,
@@ -286,7 +284,6 @@ async fn with_apply_state_saver<
     ));
     let writes = StateSaverWrites::new(
         base,
-        &owner,
         move |checkpoint: Arc<ExecutionCheckpoint<S>>, serial| {
             let fixed = Arc::clone(&fixed);
             Box::pin(async move {
@@ -294,10 +291,7 @@ async fn with_apply_state_saver<
             })
         },
     );
-    IncrementalStateSaver::scope(writes, log, shutdown, |handle| {
-        execute(handle.checkpoint_sink())
-    })
-    .await
+    IncrementalStateSaver::scope(writes, shutdown, |handle| execute(handle.checkpoint_sink())).await
 }
 
 fn finalize_module_constraints(
@@ -1775,10 +1769,9 @@ async fn run_apply_using(
 
     // Must stay before acquire_lock and before operation providers are built.
     let preparation = prepare_apply_storage(runtime, backend.as_ref(), &cancel).await?;
-    let color_mode = runtime.color_mode();
 
     let timing = with_state_lock(
-        color_mode,
+        runtime,
         &backend,
         path,
         lock,
@@ -2478,7 +2471,6 @@ async fn run_apply_locked_owned(
                 state_file.into_file(),
                 mid_run_writer,
                 Arc::clone(&state_save_inputs),
-                provider.mutation_log(),
                 &cancel,
                 |checkpoint_sink| async {
                     let outcome = execute_effects_with_observer(
@@ -2727,6 +2719,7 @@ async fn run_apply_locked_canonical(
     let color_mode = validated_config.context().runtime().color_mode();
     run_with_state_lock(
         color_mode,
+        validated_config.context().runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, project_dir),
         lock,
         async |lock| {
@@ -3483,7 +3476,7 @@ async fn run_apply_from_plan_using(
     let section = cancel.enter_cleanup_section()?;
 
     let timing = with_state_lock(
-        color_mode,
+        runtime,
         &backend,
         &source_path,
         lock,
@@ -3982,7 +3975,7 @@ async fn run_apply_from_plan_locked_owned(
                 &cancel,
             ).await?;
             let scoped = with_apply_state_saver(
-                state_file, mid_run_writer, Arc::clone(&state_save_inputs), provider.mutation_log(), &cancel,
+                state_file, mid_run_writer, Arc::clone(&state_save_inputs), &cancel,
                 |checkpoint_sink| async {
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
@@ -4136,6 +4129,7 @@ async fn run_apply_from_plan_locked(
     let color_mode = runtime.color_mode();
     run_with_state_lock(
         color_mode,
+        runtime.mutation_log().clone(),
         FinalizationContext::new(&backend, apply_target.source_dir()),
         lock,
         async |lock| {

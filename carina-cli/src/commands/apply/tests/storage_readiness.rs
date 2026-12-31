@@ -192,7 +192,7 @@ async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_confi
         "bootstrap must not seed state"
     );
     with_state_lock(
-        runtime.color_mode(),
+        &runtime,
         &backend,
         temp.path(),
         true,

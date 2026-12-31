@@ -8910,8 +8910,12 @@ impl ProviderRouter {
     }
 
     pub fn new() -> Self {
+        Self::with_mutation_log(crate::executor::MutationLog::default())
+    }
+
+    pub fn with_mutation_log(mutation_log: crate::executor::MutationLog) -> Self {
         Self {
-            mutation_log: crate::executor::MutationLog::default(),
+            mutation_log,
             providers: HashMap::new(),
             normalizers: NormalizerRouter::new(),
         }

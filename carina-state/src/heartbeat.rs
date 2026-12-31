@@ -15,8 +15,8 @@ pub struct LockHeartbeat;
 ///
 /// Use [`HeartbeatGuard::writer`] for state checkpoints while renewals are
 /// active. Call [`HeartbeatGuard::stop`] before the final raw state save or
-/// lock release. Dropping the guard aborts the task, which is appropriate for
-/// unwind paths where the lock capability cannot be recovered.
+/// lock release, including after catching an execution panic. Dropping the
+/// guard aborts the task without returning the lock capability.
 pub struct HeartbeatGuard {
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Result<(), BackendError>>>,

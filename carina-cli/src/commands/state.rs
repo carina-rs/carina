@@ -526,7 +526,6 @@ pub async fn run_state_forget(
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
 ) -> Result<(), AppError> {
-    let color_mode = runtime.color_mode();
     let address = state_forget_address(namespaced_type, identity)?;
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| AppError::Config(error.to_string()))?;
@@ -556,7 +555,7 @@ pub async fn run_state_forget(
 
     let section = cancel.enter_cleanup_section()?;
     with_state_lock(
-        color_mode,
+        runtime,
         &backend,
         path,
         true,
@@ -1381,7 +1380,6 @@ pub async fn run_state_refresh(
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
-    let color_mode = runtime.color_mode();
     let (providers, loaded) = ProviderLoad::load_configuration(
         runtime,
         base_dir,
@@ -1418,7 +1416,7 @@ pub async fn run_state_refresh(
     let section = cancel.enter_cleanup_section()?;
 
     with_state_lock(
-        color_mode,
+        runtime,
         &backend,
         path,
         lock,

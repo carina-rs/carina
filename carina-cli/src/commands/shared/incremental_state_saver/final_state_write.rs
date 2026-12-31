@@ -16,9 +16,7 @@ use crate::output_style::{ColorMode, Colorize};
 /// Final state and every failure retained until the consuming write completes.
 pub(crate) struct FinalStateWrite {
     state: AssembledState,
-    mark: Option<MutationMark>,
     saver_error: Option<AppError>,
-    skipped_retirements: Vec<SkippedRetirement>,
 }
 
 impl FinalStateWrite {
@@ -27,21 +25,16 @@ impl FinalStateWrite {
         inputs: &ApplyStateSaveInputs<S>,
         result: &CheckpointResult<S>,
     ) -> Self {
-        let (state, skipped_retirements) = inputs.assemble_state(base.state, result);
         Self {
-            state,
-            mark: result.mutation_mark().cloned(),
+            state: inputs.assemble_state(base.state, result),
             saver_error: base.error,
-            skipped_retirements,
         }
     }
 
     pub(crate) fn from_base(base: FinalStateBase, mark: Option<MutationMark>) -> Self {
         Self {
-            state: AssembledState::without_failures(base.state),
-            mark,
+            state: AssembledState::without_failures(base.state, mark),
             saver_error: base.error,
-            skipped_retirements: Vec::new(),
         }
     }
 
@@ -54,7 +47,7 @@ impl FinalStateWrite {
     }
 
     pub(in crate::commands::shared) fn skipped_retirements(&self) -> &[SkippedRetirement] {
-        &self.skipped_retirements
+        self.state.skipped_retirements()
     }
 
     pub(crate) async fn write(
@@ -74,13 +67,10 @@ impl FinalStateWrite {
             persistence,
         )
         .await;
-        if !self.state.has_failures()
-            && self.skipped_retirements.is_empty()
-            && let (Ok(written), Some(mark)) = (&saved, &self.mark)
-        {
+        if let (Ok(written), Some(mark)) = (&saved, self.state.covered_mutations()) {
             mark.confirm(written);
         }
-        for skipped in &self.skipped_retirements {
+        for skipped in self.state.skipped_retirements() {
             log::warn!("{skipped}");
         }
         if saved.is_ok() {

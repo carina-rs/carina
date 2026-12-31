@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 
 use crate::commands::shared::lock_heartbeat::{StateWrites, UnlockedStateLock};
 use crate::error::AppError;
-use carina_core::executor::{MutationLog, MutationMark};
+use carina_core::executor::MutationMark;
 
 mod final_state_write;
 pub(crate) use final_state_write::FinalStateWrite;
@@ -236,31 +236,16 @@ type CheckpointWrite<S> =
 pub(crate) struct StateSaverWrites<S> {
     base: StateFile,
     write: CheckpointWrite<S>,
-    owner: StateWrites,
 }
 
 impl<S: Send + Sync + 'static> StateSaverWrites<S> {
     pub(crate) fn new(
         base: StateFile,
-        writer: &MidRunStateWriter,
         write: impl Fn(Arc<S>, StateWriteSerial) -> CheckpointWriteFuture + Send + Sync + 'static,
     ) -> Self {
         Self {
             base,
             write: Box::new(write),
-            owner: writer.writes.clone(),
-        }
-    }
-
-    #[cfg(test)]
-    fn for_test(
-        base: StateFile,
-        write: impl Fn(Arc<S>, StateWriteSerial) -> CheckpointWriteFuture + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            base,
-            write: Box::new(write),
-            owner: StateWrites::default(),
         }
     }
 
@@ -273,7 +258,6 @@ impl<S: Send + Sync + 'static> StateSaverWrites<S> {
         let snapshot_base = base.clone();
         let build = Arc::new(build);
         let mark = Arc::new(mark);
-        let owner = writer.writes.clone();
         let write = move |snapshot: Arc<S>, serial: StateWriteSerial| {
             let base = snapshot_base.clone();
             let build = Arc::clone(&build);
@@ -294,7 +278,6 @@ impl<S: Send + Sync + 'static> StateSaverWrites<S> {
         };
         Self {
             base,
-            owner,
             write: Box::new(write),
         }
     }
@@ -319,11 +302,9 @@ pub(crate) struct IncrementalStateSaver<S> {
 impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
     pub(crate) async fn scope<T, Fut: std::future::Future<Output = T>>(
         writes: StateSaverWrites<S>,
-        log: &MutationLog,
         shutdown: &ShutdownToken,
         execute: impl FnOnce(StateSaverHandle<S>) -> Fut,
     ) -> ScopedState<T> {
-        writes.owner.adopt(log);
         Self::start_with_write(writes.base, writes.write)
             .run(shutdown, execute)
             .await
@@ -510,21 +491,17 @@ mod tests {
     }
 
     async fn panicked_base(state: StateFile) -> super::FinalStateBase {
-        let writes = super::StateSaverWrites::for_test(state, |_snapshot: Arc<u64>, _serial| {
+        let writes = super::StateSaverWrites::new(state, |_snapshot: Arc<u64>, _serial| {
             Box::pin(async { panic!("injected saver panic") })
         });
-        let scoped = IncrementalStateSaver::scope(
-            writes,
-            &carina_core::executor::MutationLog::default(),
-            &ShutdownToken::running(),
-            |handle| async move {
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |handle| async move {
                 handle.publisher().send_replace(Some(Arc::new(1)));
                 while handle.accepting() {
                     tokio::task::yield_now().await;
                 }
-            },
-        )
-        .await;
+            })
+            .await;
         let ((), base) = scoped.into_parts();
         base
     }
@@ -827,21 +804,17 @@ mod tests {
     #[tokio::test]
     async fn early_closure_error_still_returns_the_stopped_base() {
         let writes =
-            super::StateSaverWrites::for_test(StateFile::new(), |_snapshot: Arc<u64>, _serial| {
+            super::StateSaverWrites::new(StateFile::new(), |_snapshot: Arc<u64>, _serial| {
                 Box::pin(async { Ok(()) })
             });
-        let scoped = IncrementalStateSaver::scope(
-            writes,
-            &carina_core::executor::MutationLog::default(),
-            &ShutdownToken::running(),
-            |_handle| async {
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |_handle| async {
                 Err::<(), _>(crate::error::AppError::Validation(
                     "execution failed".into(),
                 ))?;
                 Ok::<_, crate::error::AppError>(())
-            },
-        )
-        .await;
+            })
+            .await;
         let (execution, base) = scoped.into_parts();
         assert!(execution.is_err());
         let (_, saver_error) = base.into_parts();
@@ -853,10 +826,9 @@ mod tests {
         let mut base = StateFile::new();
         base.serial = 41;
         let scoped = IncrementalStateSaver::scope(
-            super::StateSaverWrites::for_test(base, |_snapshot: Arc<u64>, _serial| {
+            super::StateSaverWrites::new(base, |_snapshot: Arc<u64>, _serial| {
                 Box::pin(async { panic!("injected saver panic") })
             }),
-            &carina_core::executor::MutationLog::default(),
             &ShutdownToken::running(),
             |handle| async move {
                 handle.publisher().send_replace(Some(Arc::new(1)));

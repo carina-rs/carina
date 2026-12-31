@@ -350,6 +350,34 @@ fn delete_panic_retains_lock_and_advertises_working_force_unlock() {
 }
 
 #[test]
+fn parallel_delete_panic_keeps_lock_after_another_delete_is_checkpointed() {
+    let scenario = Scenario::new(&format!(
+        "{A_OLD}let b = mock.test.resource {{ name = 'b' }}\n"
+    ));
+    scenario.success(APPLY);
+
+    let output = scenario
+        .command(&["destroy", "--auto-approve", "--parallelism", "2", "."])
+        .env("CARINA_MOCK_PANIC_FOR", format!("delete:{B}"))
+        .env("CARINA_MOCK_DELETE_DELAY_MS_FOR", B)
+        .env("CARINA_MOCK_DELETE_DELAY_MS", "1500")
+        .output()
+        .expect("run parallel destroy with a delayed delete panic");
+
+    assert_panic(&output, "delete", B);
+    let state = read_json(&scenario.state);
+    assert!(
+        state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["identity"] != "a"),
+        "a's completion must be checkpointed while b is in flight:\n{state:#}"
+    );
+    scenario.assert_unsaved_and_force_unlock(&output, "delete", B);
+}
+
+#[test]
 fn dependent_create_panic_preserves_saved_update_and_releases_lock() {
     let scenario = Scenario::seeded();
     scenario.write_main(&format!("{A_NEW}{DEPENDENT_B}"));
