@@ -1549,24 +1549,28 @@ mod tests {
             format(source, &FormatConfig::default()).unwrap();
         }
         let error = format("require n == 2\n", &FormatConfig::default()).unwrap_err();
-        assert!(error.message.starts_with("expected"), "{error}");
+        assert!(
+            error.message.starts_with("Syntax error: expected"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn misplaced_require_with_other_syntax_error_keeps_formatter_position() {
-        let error = format("require true, 'a'\nlet x = \n", &FormatConfig::default()).unwrap_err();
+    fn misplaced_require_with_other_syntax_error_keeps_its_own_position() {
+        let source = "require true, 'a'\nlet x = \n";
+        let error = format(source, &FormatConfig::default()).unwrap_err();
         assert_eq!((error.line, error.column), (3, 1));
-        let expected: std::collections::BTreeSet<_> = error
-            .message
-            .strip_prefix("expected ")
-            .expect("ordinary formatter syntax error")
-            .split([',', ' '])
-            .filter(|rule| !rule.is_empty() && *rule != "or")
-            .collect();
-        assert_eq!(
-            expected,
-            std::collections::BTreeSet::from(["trivia", "identifier", "primary", "kw_use"])
-        );
+        let canonical_error = crate::parser::preprocess_file(source)
+            .and_then(|file| file.parse().map(|_| ()))
+            .expect_err("the canonical parser must reject the regression fixture");
+        let message = canonical_error
+            .diagnostics(None, crate::parser::ParseDiagnosticStyle::Machine)
+            .into_iter()
+            .next()
+            .expect("one syntax diagnostic")
+            .message()
+            .to_owned();
+        assert_eq!(error.message, message);
     }
 
     #[test]

@@ -135,6 +135,13 @@ impl RootScope {
     }
 }
 
+pub(crate) fn map_absolute_binding_string(
+    binding: &str,
+    map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+) -> String {
+    map(&RootScope::new().resolve(RelativeBindingName::new(binding))).to_string()
+}
+
 #[derive(Clone, Copy)]
 pub struct EnumAttr<'a> {
     api_value: &'a str,
@@ -8880,19 +8887,17 @@ impl ModuleInstanceScope {
         AbsoluteBindingAddress::from_scope(spelling)
     }
 
-    pub(crate) fn remap_prefix(&self, from: &str, to: &str) -> Self {
-        let key = if self.key == from {
-            to.to_string()
-        } else if let Some(rest) = self.key.strip_prefix(&format!("{from}.")) {
-            format!("{to}.{rest}")
-        } else {
-            self.key.clone()
-        };
-        Self {
+    pub(crate) fn map_absolute_bindings(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
             key,
-            display: self.display.clone(),
-            configured_unbound_outer_instance: self.configured_unbound_outer_instance.clone(),
-        }
+            display: _display,
+            // Keep the configuration-computed prefix for moved-block suggestions (#4902).
+            configured_unbound_outer_instance: _configured_unbound_outer_instance,
+        } = self;
+        *key = map_absolute_binding_string(key, map);
     }
 
     pub(crate) fn binding_identity(&self) -> AbsoluteBindingAddress {
@@ -9167,10 +9172,14 @@ impl ModuleSource {
             Self::Root => {}
             Self::Module(ModuleCallSource {
                 name: _name,
-                instance: _instance,
-                scope: _scope,
+                instance,
+                scope,
                 call_path,
-            }) => call_path.map_absolute_bindings(map),
+            }) => {
+                *instance = map_absolute_binding_string(instance, map);
+                scope.map_absolute_bindings(map);
+                call_path.map_absolute_bindings(map);
+            }
         }
     }
 
@@ -9727,7 +9736,7 @@ impl<P: ValueKind> Resource<ModuleSource, P, AbsoluteBindingAddress> {
         map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
     ) {
         let Self {
-            id: _id,
+            id,
             attributes,
             directives,
             resolved_ignore_changes: _resolved_ignore_changes,
@@ -9736,11 +9745,16 @@ impl<P: ValueKind> Resource<ModuleSource, P, AbsoluteBindingAddress> {
             dependencies,
             module_source,
             default_tag_keys: _default_tag_keys,
-            loop_provenance: _loop_provenance,
+            loop_provenance,
             quoted_string_attrs: _quoted_string_attrs,
-            authored_slots: _authored_slots,
+            authored_slots,
             declaration: _declaration,
         } = self;
+        if let Some(identity) = id.identity_str() {
+            id.set_identity(ResourceIdentity::new(map_absolute_binding_string(
+                identity, map,
+            )));
+        }
         for value in attributes.values_mut() {
             value.map_absolute_bindings(map);
         }
@@ -9752,6 +9766,8 @@ impl<P: ValueKind> Resource<ModuleSource, P, AbsoluteBindingAddress> {
         if let Some(source) = module_source {
             source.map_absolute_bindings(map);
         }
+        loop_provenance.map_absolute_bindings(map);
+        authored_slots.map_absolute_read_inputs(map);
     }
 }
 
