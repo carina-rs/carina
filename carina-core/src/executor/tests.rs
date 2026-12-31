@@ -661,6 +661,58 @@ fn delete_schedule_chain() -> crate::plan::AdmittedPlan {
 }
 
 #[tokio::test]
+async fn scheduler_delete_marks_only_calls_completed_through_their_receipts() {
+    let schemas = crate::schema::SchemaRegistry::new();
+    let plan = delete_schedule_chain();
+    let mut scheduler = DeleteScheduler::for_test(&plan, &[], &Default::default()).unwrap();
+    let provider = MockProvider::new();
+    provider.push_delete(Err(ProviderError::api_error("retry this delete")));
+    provider.push_delete(Ok(()));
+    provider.push_delete(Err(ProviderError::api_error("final delete failure")));
+    let provider = crate::provider::ProviderBoundary::fixture(&provider);
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(0).unwrap() else {
+        panic!("leaf ready");
+    };
+    assert!(scheduler.settled_mark(&provider).is_none());
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    assert!(result.is_err());
+    assert!(scheduler.settled_mark(&provider).is_none());
+    scheduler.retry(completion).unwrap();
+    assert!(
+        scheduler.settled_mark(&provider).is_none(),
+        "a pending retry has not completed its released delete"
+    );
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(0).unwrap() else {
+        panic!("retry ready");
+    };
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    result.unwrap();
+    assert!(scheduler.settled_mark(&provider).is_none());
+    scheduler.complete(completion).unwrap();
+    let covered = scheduler.settled_mark(&provider).unwrap();
+    assert_eq!(provider.mutation_log().unsaved().len(), 2);
+    covered.confirm(&crate::state_document::StateWritten);
+    assert!(provider.mutation_log().unsaved().is_empty());
+
+    let Some(DeleteRelease::Ready(delete)) = scheduler.release(1).unwrap() else {
+        panic!("middle ready");
+    };
+    let (result, completion) = delete.dispatch(&provider, &schemas).await;
+    assert!(result.is_err());
+    assert!(scheduler.settled_mark(&provider).is_none());
+    covered.confirm(&crate::state_document::StateWritten);
+    assert_eq!(provider.mutation_log().unsaved().len(), 1);
+    scheduler.complete(completion).unwrap();
+    scheduler
+        .settled_mark(&provider)
+        .expect("every released delete completed, including the failed attempt")
+        .confirm(&crate::state_document::StateWritten);
+    assert!(provider.mutation_log().unsaved().is_empty());
+}
+
+#[tokio::test]
 async fn scheduler_delete_retry_keeps_ancestors_blocked() {
     let schemas = crate::schema::SchemaRegistry::new();
     let plan = delete_schedule_chain();
@@ -7439,6 +7491,101 @@ async fn execute_plan_cleanup_priority_abandons_a_pending_failure_refresh() {
     .expect("cleanup priority did not abandon the pending failure refresh");
 
     assert!(matches!(outcome, ExecutionOutcome::Cancelled(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_update_with_pending_recovery_is_not_settled_by_the_next_checkpoint() {
+    let mut desired = make_resource("target", &[]);
+    desired.set_attr("value", Value::Concrete(ConcreteValue::Int(2)));
+    let id = desired.id.clone();
+    let current = State::existing(
+        id,
+        crate::test_support::snapshot_attributes(HashMap::from([(
+            "value".to_string(),
+            Value::Concrete(ConcreteValue::Int(1)),
+        )])),
+    )
+    .with_identifier("target-id");
+    let mut plan = Plan::new();
+    plan.add(Effect::Update {
+        identifier: crate::effect::fixture_applied_identifier("target-id"),
+        from: Box::new(current),
+        to: resolved(desired),
+        changed_attributes: vec!["value".to_string()],
+    });
+    let checked = checked_fixture_plan(&plan);
+    let mut provider = crate::provider::ProviderBoundary::fixture(PendingRefreshProvider);
+    provider.set_fixture_session(
+        checked
+            .provider_plan()
+            .test_session("pending-refresh", None, None),
+        &TEST_SCHEMAS,
+    );
+    let log = provider.mutation_log().clone();
+    let checkpoint_log = log.clone();
+    let checkpoints = Arc::new(AtomicUsize::new(0));
+    let observed_checkpoints = Arc::clone(&checkpoints);
+    let (trigger, shutdown) = shutdown_channel();
+    let observer = PrioritizeCleanupOnRefresh { trigger };
+    let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
+        provider_context: crate::parser::ProviderContext::clone(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+        ),
+        plan: &checked,
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings: ResolvedBindings::default(),
+        managed_current: HashMap::new(),
+        data_source_values: ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: &crate::test_utils::resolved_provider_configs(&[]),
+        factories: &[],
+        schemas: &TEST_SCHEMAS,
+        parallelism: NonZeroUsize::new(1).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink: ExecutionCheckpointSink::new(move |checkpoint| {
+            crate::test_utils::acknowledge_checkpoint(&checkpoint).unwrap();
+            if checkpoint.failure_count() == 0 {
+                return;
+            }
+            checkpoint
+                .mutation_mark()
+                .expect("initial settled mark")
+                .confirm(&crate::state_document::StateWritten);
+            let unsaved = checkpoint_log.unsaved();
+            assert_eq!(
+                unsaved.len(),
+                1,
+                "a pending recovery read cannot confirm the update"
+            );
+            assert_eq!(unsaved[0].operation, MutationOperation::Update);
+            assert!(unsaved[0].answered);
+            observed_checkpoints.fetch_add(1, Ordering::SeqCst);
+        }),
+    };
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        execute_live_plan_for_test(&provider, input, &observer, shutdown),
+    )
+    .await
+    .expect("cleanup priority did not abandon the pending failure refresh");
+
+    let ExecutionOutcome::Cancelled(owner) = outcome else {
+        panic!("recovery read must be abandoned")
+    };
+    let final_checkpoint = owner.finish();
+    assert!(checkpoints.load(Ordering::SeqCst) > 0);
+    final_checkpoint
+        .mutation_mark()
+        .unwrap()
+        .confirm(&crate::state_document::StateWritten);
+    assert_eq!(
+        log.unsaved().len(),
+        1,
+        "final writeback must retain the unsettled update"
+    );
 }
 
 #[tokio::test]

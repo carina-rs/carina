@@ -191,26 +191,27 @@ async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_confi
         backend.read_state().await.unwrap().is_none(),
         "bootstrap must not seed state"
     );
-    let lock = preparation
-        .acquire(backend.as_ref(), "apply")
-        .await
-        .unwrap();
-    let outcome = run_apply_locked_owned(
-        validated,
+    with_state_lock(
+        &runtime,
+        &backend,
+        temp.path(),
         true,
-        backend.clone(),
-        StateLock::held(lock),
-        &project,
-        &context,
-        shutdown,
-        &cli_observer_factory,
-        NonZeroUsize::new(1).unwrap(),
-    )
-    .await;
-    finish_lock_command(
-        runtime.color_mode(),
-        FinalizationContext::new(&backend, temp.path()),
-        outcome,
+        "apply",
+        preparation,
+        async |lock| {
+            Box::pin(run_apply_locked_owned(
+                validated,
+                true,
+                backend.clone(),
+                lock,
+                &project,
+                &context,
+                shutdown,
+                &cli_observer_factory,
+                NonZeroUsize::new(1).unwrap(),
+            ))
+            .await
+        },
     )
     .await
     .unwrap();

@@ -576,9 +576,10 @@ pub fn prepare(
 /// Neither a ready map nor an independently selected session can initialize a provider.
 ///
 /// ```compile_fail
+/// use carina_core::executor::MutationLog;
 /// use carina_core::provider::{ProviderBoundary, ProviderSession};
 /// async fn bypass(session: &ProviderSession) {
-///     let _ = ProviderBoundary::initialize(session).await; // forbidden: initialization requires ProviderConstruction
+///     let _ = ProviderBoundary::initialize(session, &MutationLog::default()).await; // forbidden: initialization requires ProviderConstruction
 /// }
 /// ```
 /// ```
@@ -587,10 +588,11 @@ pub fn prepare(
 /// # }
 /// ```
 /// ```
+/// use carina_core::executor::MutationLog;
 /// use carina_core::provider::ProviderBoundary;
 /// use carina_core::validation::admission::configuration::provider::ProviderConstruction;
 /// async fn initialize(construction: &ProviderConstruction<'_>) {
-///     let _ = ProviderBoundary::initialize(construction).await.unwrap();
+///     let _ = ProviderBoundary::initialize(construction, &MutationLog::default()).await.unwrap();
 /// }
 /// ```
 /// A normalizer hook also requires the boundary's initialization capability.

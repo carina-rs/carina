@@ -6951,9 +6951,12 @@ pub(super) mod tests {
                 .attributes()
                 .is_empty()
         );
-        carina_core::provider::ProviderBoundary::initialize(&construction)
-            .await
-            .unwrap();
+        carina_core::provider::ProviderBoundary::initialize(
+            &construction,
+            &carina_core::executor::MutationLog::default(),
+        )
+        .await
+        .unwrap();
         carina_core::provider::ProviderBoundary::initialize_normalizer(&construction)
             .await
             .unwrap();

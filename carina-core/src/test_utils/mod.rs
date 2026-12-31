@@ -81,7 +81,7 @@ pub fn acknowledge_checkpoint<S>(
     use futures::FutureExt;
     let document = CreateRecordTestDocument::from_checkpoint(checkpoint);
     checkpoint
-        .commit(&document, |_| {
+        .commit(&document, None, |_| {
             std::future::ready(Ok::<_, std::convert::Infallible>(
                 crate::state_document::StateWritten,
             ))

@@ -140,28 +140,31 @@ async fn exercise(deferred: bool) {
     let backend = carina_state::PublishedBackend::for_test(fixture.backend_handle(), &cancel);
     let section = cancel.enter_cleanup_section().unwrap();
     let lock = StateLock::held(backend.acquire_lock("apply", section).await.unwrap());
-    let outcome = run_apply_from_plan_locked_owned(
+    let error = run_with_state_lock(
         fixture.runtime().color_mode(),
-        fixture.runtime().hooks(),
-        bound,
-        &context,
-        true,
-        backend.clone(),
-        lock,
-        ApplyTarget::SavedPlan {
-            plan_file: &plan_path,
-            source_dir: directory,
-        },
-        &source,
-        cancel,
-        &cli_observer_factory,
-        NonZeroUsize::new(1).unwrap(),
-    )
-    .await;
-    let error = finish_lock_command(
-        fixture.runtime().color_mode(),
+        fixture.runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, directory),
-        outcome,
+        lock,
+        async |lock| {
+            Box::pin(run_apply_from_plan_locked_owned(
+                fixture.runtime().color_mode(),
+                fixture.runtime().hooks(),
+                bound,
+                &context,
+                true,
+                backend.clone(),
+                lock,
+                ApplyTarget::SavedPlan {
+                    plan_file: &plan_path,
+                    source_dir: directory,
+                },
+                &source,
+                cancel,
+                &cli_observer_factory,
+                NonZeroUsize::new(1).unwrap(),
+            ))
+            .await
+        },
     )
     .await
     .expect_err("mock emits events then fails");
