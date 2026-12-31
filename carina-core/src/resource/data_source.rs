@@ -20,6 +20,7 @@ use super::{
     ResolvedDependencies, ResolvedDependencyReads, ResolvedResourceId, ResourceId,
     ResourceIdentity, ResourceIdentityState, SameContent, SavedModuleSource,
     StateDestroyDependencies, UnexpandedDependencyFields, Value, ValueKind,
+    map_absolute_binding_string,
 };
 
 /// A read-only resource (data source).
@@ -516,16 +517,21 @@ impl<P: ValueKind> DataSource<ModuleSource, P, AbsoluteBindingAddress> {
         map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
     ) {
         let Self {
-            id: _id,
+            id,
             attributes,
             directives,
             binding,
             dependencies,
             module_source,
             quoted_string_attrs: _quoted_string_attrs,
-            authored_slots: _authored_slots,
+            authored_slots,
             declaration: _declaration,
         } = self;
+        if let Some(identity) = id.identity_str() {
+            id.set_identity(ResourceIdentity::new(map_absolute_binding_string(
+                identity, map,
+            )));
+        }
         for value in attributes.values_mut() {
             value.map_absolute_bindings(map);
         }
@@ -537,6 +543,7 @@ impl<P: ValueKind> DataSource<ModuleSource, P, AbsoluteBindingAddress> {
         if let Some(source) = module_source {
             source.map_absolute_bindings(map);
         }
+        authored_slots.map_absolute_read_inputs(map);
     }
 }
 
