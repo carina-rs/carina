@@ -1,47 +1,32 @@
 use super::*;
 
-fn context() -> WiringContext {
+fn context(schema_default: bool) -> WiringContext {
+    use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema};
     WiringContext::new_for_test_with_additional_schemas(
         &crate::test_support::TestCommandRuntime::new(),
         Vec::new(),
         &[] as &[ExpandedProviderConfig],
-        [
-            (
-                "mock".to_owned(),
-                carina_core::schema::ResourceSchema::new("test.identity")
-                    .attribute(
-                        carina_core::schema::AttributeSchema::required(
-                            "name",
-                            carina_core::schema::AttributeType::string(),
-                        )
-                        .create_only()
-                        .identity()
-                        .build(),
-                    )
-                    .validate()
-                    .unwrap(),
-            ),
-            (
-                "mock".to_owned(),
-                carina_core::schema::ResourceSchema::new("test.resource")
-                    .attribute(
-                        carina_core::schema::AttributeSchema::required(
-                            "name",
-                            carina_core::schema::AttributeType::string(),
-                        )
-                        .create_only()
-                        .build(),
-                    )
-                    .validate()
-                    .unwrap(),
-            ),
-        ],
+        [("test.identity", true), ("test.resource", false)].map(|(name, identity)| {
+            let mut attribute =
+                AttributeSchema::required("name", AttributeType::string()).create_only();
+            if identity {
+                attribute = attribute.identity();
+            }
+            let mut schema = ResourceSchema::new(name).attribute(attribute.build());
+            if schema_default {
+                schema = schema.default_prevent_destroy();
+            }
+            ("mock".to_owned(), schema.validate().unwrap())
+        }),
     )
 }
 
 fn desired(resource_type: &str, name: &'static str, value: Value) -> Resource {
-    Resource::with_provider("mock", resource_type, name, Some("east".to_owned()))
-        .with_attribute("name", value)
+    let mut resource =
+        Resource::with_provider("mock", resource_type, name, Some("east".to_owned()))
+            .with_attribute("name", value);
+    resource.directives.set_prevent_destroy(true);
+    resource
 }
 
 fn row(resource_type: &str, name: &str, value: &str) -> ResourceState {
@@ -61,7 +46,7 @@ fn string(value: &str) -> Value {
 
 #[test]
 fn undecidable_identity_matches_do_not_hide_another_resources_protection() {
-    let ctx = context();
+    let ctx = context(false);
     for failure in ["ambiguous", "unresolved", "override"] {
         for bad_first in [false, true] {
             let mut state = StateFile::new();
@@ -136,7 +121,7 @@ fn undecidable_identity_matches_do_not_hide_another_resources_protection() {
 
 #[test]
 fn evidence_respects_real_moves_state_block_claims_and_all_desired_names() {
-    let ctx = context();
+    let ctx = context(false);
     let resource = desired(
         "test.resource",
         "test_resource_1111111111111111",
@@ -198,28 +183,38 @@ fn evidence_respects_real_moves_state_block_claims_and_all_desired_names() {
 }
 
 #[test]
-fn evidence_propagates_provider_comparison_errors() {
-    let ctx = context();
-    let resources = [desired(
-        "test.resource",
-        "test_resource_1111111111111111",
-        string("a"),
-    )];
-    let mut state = StateFile::new();
-    state
-        .upsert_resource(row("test.resource", "old", "a"))
-        .unwrap();
-    let state = loaded_state_for_test(&state);
-    assert!(
-        matches!(detect_other_instance_matches(AnonymousMoveDetectionInputs {
-            ctx: &ctx,
-            comparison: &ProviderRouter::new(),
-            resources: &resources,
-            data_sources: &[],
-            providers: &[],
-            state_file: Some(&state),
-            moved_pairs: &resolved_move_pairs_for_test([]),
-            state_block_claims: &StateBlockClaims::empty(),
-        }), Err(AppError::AnonymousIdentifierReconciliation(error)) if matches!(*error, identifier::AnonymousIdentifierReconciliationError::Comparison(_)))
-    );
+fn only_protected_declarations_run_matching_and_propagate_comparison_errors() {
+    for schema_default in [false, true] {
+        let ctx = context(schema_default);
+        for setting in [None, Some(false), Some(true)] {
+            let mut resource = desired("test.resource", "new", string("a"));
+            resource.directives = Directives::default();
+            if let Some(setting) = setting {
+                resource.directives.set_prevent_destroy(setting);
+            }
+            let resources = [resource];
+            let mut state = StateFile::new();
+            state
+                .upsert_resource(row("test.resource", "old", "a"))
+                .unwrap();
+            let state = loaded_state_for_test(&state);
+            let result = detect_other_instance_matches(AnonymousMoveDetectionInputs {
+                ctx: &ctx,
+                comparison: &ProviderRouter::new(),
+                resources: &resources,
+                data_sources: &[],
+                providers: &[],
+                state_file: Some(&state),
+                moved_pairs: &resolved_move_pairs_for_test([]),
+                state_block_claims: &StateBlockClaims::empty(),
+            });
+            if setting.unwrap_or(schema_default) {
+                assert!(
+                    matches!(result, Err(AppError::AnonymousIdentifierReconciliation(error)) if matches!(*error, identifier::AnonymousIdentifierReconciliationError::Comparison(_)))
+                );
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+        }
+    }
 }

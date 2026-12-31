@@ -458,9 +458,12 @@ is on:
   `let`, if the row is the one an automatic move would have picked without the
   instance change. The matching is the one automatic moves use, run once more
   with the instance ignored; its result is evidence for this judgement only and
-  never becomes a move. When it finds no single row, because two rows match
-  equally well or the same edit changes an attribute the matching reads, the
-  row is not protected and is deleted as before;
+  never becomes a move. A match can be partial, so a row the user removed on
+  purpose can be stopped for when a new declaration shares an attribute with it.
+  When the matching picks no row for the declaration, the row is not protected
+  and is deleted as before: two rows match equally well, the edit changes the
+  attributes the matching reads, the type gives it nothing to compare when `let`
+  is removed, or a state block already names the new address;
 - any declaration above at an address of a group connected by moves, including a
   `for` child that a `moved` block names as `to`.
 

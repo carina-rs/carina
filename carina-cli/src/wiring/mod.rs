@@ -4442,7 +4442,7 @@ fn reconcile_anonymous_identifiers_with_ctx(
     state_view: &AnonymousReconciliationStateView,
     claims: &StateBlockClaims,
     instance_matching: identifier::InstanceMatching,
-) -> Result<identifier::AnonymousIdentifierMatches, AppError> {
+) -> Result<Vec<ResolvedMove>, AppError> {
     Ok(identifier::reconcile_anonymous_identifiers(
         resources,
         data_sources,
@@ -4546,6 +4546,22 @@ pub(crate) fn detect_other_instance_matches(
     let Some(state_file) = state_file else {
         return Ok(identifier::OtherInstanceMatches::empty());
     };
+    let mut protected = resources
+        .iter()
+        .filter(|resource| {
+            ctx.schemas()
+                .resolve_directives(
+                    &resource.id,
+                    carina_core::schema::SchemaKind::Resource,
+                    &resource.directives,
+                )
+                .prevent_destroy_source()
+                .is_some()
+        })
+        .peekable();
+    if protected.peek().is_none() {
+        return Ok(identifier::OtherInstanceMatches::empty());
+    }
     let mut state_view = AnonymousReconciliationStateView::new(
         ctx,
         state_file,
@@ -4574,7 +4590,7 @@ pub(crate) fn detect_other_instance_matches(
         })
         .map(|entry| entry.origin_id().clone())
         .collect();
-    identifier::OtherInstanceMatches::detect(resources, |resource| {
+    identifier::OtherInstanceMatches::detect(protected, |resource| {
         let detected = if resource.binding.is_none() {
             reconcile_anonymous_identifiers_with_ctx(
                 ctx,
@@ -4587,9 +4603,7 @@ pub(crate) fn detect_other_instance_matches(
             )
         } else {
             let eligible = HashSet::from([resource.id.clone()]);
-            // Evidence never supplies projected bindings or earlier-pass
-            // ownership. Independent matches on one origin are discarded
-            // together by OtherInstanceMatches rather than creating moves.
+            // Evidence never supplies projected bindings or earlier-pass ownership.
             let claimed = identifier::AnonymousToNamedClaimedOrigins::default();
             detect_anonymous_to_named_moves_with_ctx(
                 ctx,
@@ -4606,7 +4620,7 @@ pub(crate) fn detect_other_instance_matches(
             Err(AppError::AnonymousIdentifierReconciliation(error)) => match *error {
                 identifier::AnonymousIdentifierReconciliationError::AmbiguousDeclaredIdentity(_)
                 | identifier::AnonymousIdentifierReconciliationError::UnresolvedDeclaredIdentity(_)
-                | identifier::AnonymousIdentifierReconciliationError::UnknownIdentityOverrideOrigin(_) => Ok(identifier::AnonymousIdentifierMatches::empty()),
+                | identifier::AnonymousIdentifierReconciliationError::UnknownIdentityOverrideOrigin(_) => Ok(Vec::new()),
                 error => Err(AppError::AnonymousIdentifierReconciliation(Box::new(error))),
             },
             result => result,
@@ -11472,18 +11486,15 @@ fn detect_anonymous_moves(
             data_sources: inputs.data_sources,
         },
     )?;
-    moves.extend(
-        reconcile_anonymous_identifiers_with_ctx(
-            inputs.ctx,
-            inputs.comparison,
-            inputs.resources,
-            inputs.data_sources,
-            &state_view,
-            inputs.state_block_claims,
-            carina_core::identifier::InstanceMatching::Same,
-        )?
-        .into_moves(),
-    );
+    moves.extend(reconcile_anonymous_identifiers_with_ctx(
+        inputs.ctx,
+        inputs.comparison,
+        inputs.resources,
+        inputs.data_sources,
+        &state_view,
+        inputs.state_block_claims,
+        carina_core::identifier::InstanceMatching::Same,
+    )?);
     let projected_pairs = with_detected_moves(inputs.moved_pairs, &moves)?;
     moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
         inputs.ctx,

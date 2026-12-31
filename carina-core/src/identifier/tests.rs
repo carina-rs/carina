@@ -424,7 +424,6 @@ fn try_reconcile_anonymous_identifiers(
         find_state_by_binding,
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
 }
 
 fn resolved_move_identity_pairs(moves: &[ResolvedMove]) -> Vec<(String, String)> {
@@ -4648,7 +4647,6 @@ fn reconcile_complete_declared_identity_rejects_multiple_legacy_state_matches() 
         &|_binding| Vec::new(),
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect_err("multiple complete declared-identity matches must be rejected");
 
     let AnonymousIdentifierReconciliationError::AmbiguousDeclaredIdentity(ambiguous) = &error
@@ -5403,7 +5401,6 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
         &|_| Vec::new(),
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect("SimHash comparison fixture must resolve");
     assert!(
         simhash_renames.is_empty(),
@@ -5474,7 +5471,6 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
         },
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
     assert!(create_only_renames.is_empty());
     assert_eq!(
@@ -5547,7 +5543,6 @@ fn test_reconcile_skips_desired_name_claimed_by_moved_to() {
         },
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert_eq!(
@@ -8338,7 +8333,6 @@ fn test_reconcile_skips_state_entry_claimed_by_removed_from() {
         },
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert_eq!(
@@ -8412,7 +8406,6 @@ fn test_reconcile_existing_removed_from_identity_does_not_repoint_to_orphan() {
         &|_| Vec::new(),
         &claims,
     )
-    .map(AnonymousIdentifierMatches::into_moves)
     .expect("create-only comparison fixture must resolve");
 
     assert!(renames.is_empty());

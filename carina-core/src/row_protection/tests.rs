@@ -198,7 +198,7 @@ fn other_instance_adds_protection_without_claiming_the_row() {
 }
 
 fn renamed_instance_judgement(
-    setting: Option<bool>,
+    settings: &[Option<bool>],
     schema_default: bool,
     exact: Option<bool>,
 ) -> (DeclaredProtections, SchemaRegistry, ResolvedResourceId) {
@@ -217,21 +217,21 @@ fn renamed_instance_judgement(
     let mut schemas = SchemaRegistry::new();
     schemas.insert("mock", schema.validate().unwrap());
     let row = id("old", None);
-    let mut declaration = resource("test_resource_1111111111111111", Some("east"), setting);
-    declaration.set_attr(
-        "name",
-        Value::Concrete(crate::resource::ConcreteValue::String("a".into())),
-    );
-    let mut resources = vec![declaration];
+    let name = Value::Concrete(crate::resource::ConcreteValue::String("a".into()));
+    let mut resources: Vec<_> = settings
+        .iter()
+        .enumerate()
+        .map(|(index, setting)| {
+            let address = format!("test_resource_{index:016x}");
+            resource(&address, Some("east"), *setting).with_attribute("name", name.clone())
+        })
+        .collect();
     if let Some(setting) = exact {
         resources.push(resource("old", None, Some(setting)));
     }
     let moves = moves(&[]);
     let state_row = crate::state_document::StateRowId::for_test(row.clone());
-    let attributes: BTreeMap<String, Value> = BTreeMap::from([(
-        "name".to_owned(),
-        Value::Concrete(crate::resource::ConcreteValue::String("a".into())),
-    )]);
+    let attributes = BTreeMap::from([("name".to_owned(), name)]);
     let entry = identifier::AnonymousIdStateInfo::try_from_state_row(
         &state_row,
         &moves,
@@ -246,7 +246,7 @@ fn renamed_instance_judgement(
     let claims = StateBlockClaims::empty();
     let (_, comparison) =
         crate::provider::comparison_fixture_for_test(&schemas, resources.iter().map(|r| &r.id));
-    let evidence = OtherInstanceMatches::detect(&resources[..1], |resource| {
+    let evidence = OtherInstanceMatches::detect(&resources[..settings.len()], |resource| {
         identifier::reconcile_anonymous_identifiers(
             std::slice::from_ref(resource),
             &[],
@@ -286,11 +286,23 @@ fn renamed_instance_judgement(
 }
 
 #[test]
-fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations() {
+fn renamed_other_instance_evidence_is_additive_and_prefers_explicit_then_declaration_order() {
     for schema_default in [false, true] {
-        for setting in [None, Some(false), Some(true)] {
+        for (settings, expected) in [
+            (&[None][..], schema_default.then_some(0)),
+            (&[Some(false)], None),
+            (&[Some(true)], Some(0)),
+            (&[Some(true), Some(false)], Some(0)),
+            (&[Some(false), Some(true)], Some(1)),
+            (&[None, Some(true)], Some(1)),
+            (&[Some(true), None], Some(0)),
+            (&[None, Some(false)], schema_default.then_some(0)),
+            (&[Some(false), None], schema_default.then_some(1)),
+            (&[None, None], schema_default.then_some(0)),
+            (&[Some(true), Some(true)], Some(0)),
+        ] {
             let (judgement, schemas, row) =
-                renamed_instance_judgement(setting, schema_default, None);
+                renamed_instance_judgement(settings, schema_default, None);
             assert!(
                 judgement
                     .claims(&StateRowAddress::from_resolved(row.clone()))
@@ -304,8 +316,8 @@ fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations
                 ),
                 &schemas,
             );
-            assert_eq!(result.is_err(), setting.unwrap_or(schema_default));
-            if !setting.unwrap_or(schema_default) {
+            assert_eq!(result.is_err(), expected.is_some());
+            if expected.is_none() {
                 assert_eq!(
                     judgement
                         .deletion_permit(
@@ -320,14 +332,19 @@ fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations
                     RowDeletionProtection::Existing(PreventDestroySource::ExplicitDirective),
                 );
             }
-            if let Err(RowDeletionProtection::Declared(protection)) = result {
-                assert!(matches!(
+            if let Some(expected) = expected {
+                let Err(RowDeletionProtection::Declared(protection)) = result else {
+                    panic!("expected protection from a matching declaration");
+                };
+                assert_eq!(
                     protection.reason,
-                    DeclaredProtectionReason::OtherNameAndInstance { .. }
-                ));
+                    DeclaredProtectionReason::OtherNameAndInstance {
+                        declared: id(&format!("test_resource_{expected:016x}"), Some("east")),
+                    }
+                );
                 assert_eq!(
                     protection.source,
-                    if setting == Some(true) {
+                    if settings[expected] == Some(true) {
                         PreventDestroySource::ExplicitDirective
                     } else {
                         PreventDestroySource::SchemaDefault
@@ -336,18 +353,12 @@ fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations
             }
         }
     }
-    let (judgement, schemas, row) = renamed_instance_judgement(Some(true), false, Some(false));
+    let (judgement, schemas, row) = renamed_instance_judgement(&[Some(true)], false, Some(false));
     assert!(judgement.for_row(&row, None).is_none());
+    let recorded = PersistedDirectives::default().with_prevent_destroy(true);
     assert!(
         judgement
-            .deletion_permit(
-                &orphan(
-                    &row,
-                    None,
-                    &PersistedDirectives::default().with_prevent_destroy(true)
-                ),
-                &schemas
-            )
+            .deletion_permit(&orphan(&row, None, &recorded), &schemas)
             .is_ok()
     );
 }
@@ -356,7 +367,7 @@ fn a_renamed_other_instance_adds_only_protection_and_respects_exact_declarations
 fn renamed_other_instance_messages_have_true_ways_out_for_recorded_and_default_protection() {
     for schema_default in [false, true] {
         let (judgement, schemas, row) = renamed_instance_judgement(
-            if schema_default { None } else { Some(true) },
+            &[if schema_default { None } else { Some(true) }],
             schema_default,
             None,
         );
@@ -373,8 +384,8 @@ fn renamed_other_instance_messages_have_true_ways_out_for_recorded_and_default_p
             };
             for context in [ProtectionContext::Plan, ProtectionContext::Destroy] {
                 let text = protection.message(context, Path::new("."));
-                assert!(text.contains("matches this existing resource, but both its name and its provider instance (`east`, was `default`) changed"), "{text}");
-                assert!(text.contains("To keep it: change the provider instance back to `default` and apply; carina then moves it to the new name."), "{text}");
+                assert!(text.contains("looks like the same resource under a new name and another provider instance (`east`, was `default`)"), "{text}");
+                assert!(text.contains("To keep it: change the provider instance back to `default`, undo any other change that would replace it, and apply; carina then moves it to the new name."), "{text}");
                 let opt_out = if schema_default {
                     "set prevent_destroy = false"
                 } else {
@@ -395,7 +406,7 @@ fn renamed_other_instance_messages_have_true_ways_out_for_recorded_and_default_p
                     )
                 };
                 assert!(
-                    text.ends_with(&format!("To move it on purpose: {remedy}")),
+                    text.ends_with(&format!("To delete it, because you want to move it or because it is a different resource: {remedy}")),
                     "{text}"
                 );
                 assert_eq!(

@@ -277,7 +277,7 @@ impl DeclaredProtection {
                     DeclaredProtectionReason::OtherNameAndInstance { .. }
                 ) {
                     return format!(
-                        "Cannot delete {row}: {} and matches this existing resource, but both its name and its provider instance (`{new}`, was `{old}`) changed, so continuing would delete the existing resource. To keep it: change the provider instance back to `{old}` and apply; carina then moves it to the new name. To move it on purpose: {remedy}.",
+                        "Cannot delete {row}: {} and looks like the same resource under a new name and another provider instance (`{new}`, was `{old}`), so continuing would delete the existing resource. To keep it: change the provider instance back to `{old}`, undo any other change that would replace it, and apply; carina then moves it to the new name. To delete it, because you want to move it or because it is a different resource: {remedy}.",
                         declared_policy(declared),
                     );
                 }
@@ -766,7 +766,12 @@ impl DeclaredProtections {
             && let Some(declaration) = self
                 .declarations
                 .iter()
-                .find(|declaration| &declaration.id == matched && declaration.source.is_some())
+                .filter(|declaration| {
+                    matched.contains(&declaration.id) && declaration.source.is_some()
+                })
+                .min_by_key(|declaration| {
+                    declaration.source != Some(PreventDestroySource::ExplicitDirective)
+                })
         {
             return Some(protect(
                 declaration.source.unwrap(),

@@ -116,9 +116,10 @@ fn any_instance_uses_both_automatic_matching_directions_without_changing_the_rou
             InstanceMatching::Any,
         )
         .unwrap();
+        let declared = ResolvedResourceId::try_new(resource.id).unwrap();
         assert_eq!(
             evidence.get(row.origin_id()),
-            ResolvedResourceId::try_new(resource.id).as_ref()
+            Some(std::slice::from_ref(&declared))
         );
         assert_eq!(row.origin_id().provider_instance(), None);
     }
@@ -171,7 +172,7 @@ fn any_instance_does_not_choose_between_two_equal_candidates() {
 }
 
 #[test]
-fn two_declarations_matching_one_row_produce_no_protection_evidence() {
+fn two_declarations_matching_one_row_retain_all_other_instance_evidence() {
     for first_bound in [false, true] {
         for second_bound in [false, true] {
             for second_instance in [None, Some("east")] {
@@ -186,15 +187,18 @@ fn two_declarations_matching_one_row_produce_no_protection_evidence() {
                 if second_bound {
                     second.binding = Some(absolute_binding("another"));
                 }
-                assert!(
-                    matches(
-                        &[first, second],
-                        &[entry(false, None, "a")],
-                        InstanceMatching::Any
-                    )
-                    .unwrap()
-                    .is_empty()
-                );
+                let mut expected = vec![ResolvedResourceId::try_new(first.id.clone()).unwrap()];
+                if second_instance.is_some() {
+                    expected.push(ResolvedResourceId::try_new(second.id.clone()).unwrap());
+                }
+                let row = entry(false, None, "a");
+                let evidence = matches(
+                    &[first, second],
+                    std::slice::from_ref(&row),
+                    InstanceMatching::Any,
+                )
+                .unwrap();
+                assert_eq!(evidence.get(row.origin_id()), Some(expected.as_slice()));
             }
         }
     }

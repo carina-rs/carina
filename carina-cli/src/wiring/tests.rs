@@ -888,7 +888,6 @@ fn reconcile_anonymous_identifiers_with_ctx(
         carina_core::identifier::InstanceMatching::Same,
     )
     .expect("anonymous reconciliation comparison fixture must resolve")
-    .into_moves()
 }
 
 fn detect_legacy_loop_moves_with_ctx(

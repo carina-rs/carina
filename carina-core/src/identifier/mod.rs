@@ -60,11 +60,11 @@ pub enum InstanceMatching {
     Any,
 }
 
-/// Uniquely matched persisted rows and their declarations on other instances.
+/// Persisted rows and their matching declarations on other instances.
 /// These are protection evidence, never address projections or move claims.
 #[derive(Debug, Clone, Default)]
 pub struct OtherInstanceMatches {
-    declarations: BTreeMap<ResolvedResourceId, ResolvedResourceId>,
+    declarations: BTreeMap<ResolvedResourceId, Vec<ResolvedResourceId>>,
 }
 
 impl OtherInstanceMatches {
@@ -72,43 +72,33 @@ impl OtherInstanceMatches {
         Self::default()
     }
 
-    /// Detect each declaration independently, retaining only uncontested rows.
+    /// Detect each declaration independently, retaining every matched pair.
     /// The callback runs the existing automatic matcher without applying moves.
     /// It must keep all desired addresses reserved and exclude real move origins.
-    pub fn detect<E>(
-        resources: &[Resource],
-        mut detect: impl FnMut(&Resource) -> Result<AnonymousIdentifierMatches, E>,
+    pub fn detect<'r, E>(
+        resources: impl IntoIterator<Item = &'r Resource>,
+        mut detect: impl FnMut(&Resource) -> Result<Vec<ResolvedMove>, E>,
     ) -> Result<Self, E> {
-        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        let mut declarations = BTreeMap::<_, Vec<_>>::new();
         for resource in resources {
             let Some(declared) = ResolvedResourceId::try_new(resource.id.clone()) else {
                 continue;
             };
-            for (row, matched_declaration) in detect(resource)?.declarations {
-                if matched_declaration == declared {
-                    candidates.entry(row).or_default().push(matched_declaration);
+            for matched in detect(resource)? {
+                let row = matched.from();
+                if row.provider_instance() != declared.provider_instance() {
+                    declarations
+                        .entry(row.clone())
+                        .or_default()
+                        .push(declared.clone());
                 }
             }
         }
-        Ok(Self::retain_unique(candidates))
+        Ok(Self { declarations })
     }
 
-    fn retain_unique(candidates: BTreeMap<ResolvedResourceId, Vec<ResolvedResourceId>>) -> Self {
-        let declarations = candidates
-            .into_iter()
-            .filter_map(|(row, declarations)| {
-                let [declared] = declarations.as_slice() else {
-                    return None;
-                };
-                (row.provider_instance() != declared.provider_instance())
-                    .then(|| (row, declared.clone()))
-            })
-            .collect();
-        Self { declarations }
-    }
-
-    pub fn get(&self, row: &ResolvedResourceId) -> Option<&ResolvedResourceId> {
-        self.declarations.get(row)
+    pub fn get(&self, row: &ResolvedResourceId) -> Option<&[ResolvedResourceId]> {
+        self.declarations.get(row).map(Vec::as_slice)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -4922,7 +4912,7 @@ pub fn reconcile_anonymous_identifiers(
     find_state_by_type: &dyn Fn(&str, &str) -> ScreenedStateEntries<AnonymousIdStateInfo>,
     find_state_by_binding: &dyn Fn(&str) -> Vec<AnonymousIdBindingStateInfo>,
     claims: &StateBlockClaims,
-) -> Result<AnonymousIdentifierMatches, AnonymousIdentifierReconciliationError> {
+) -> Result<Vec<ResolvedMove>, AnonymousIdentifierReconciliationError> {
     let IdentityEvaluationContext {
         schemas: registry,
         provider_context,
@@ -5190,63 +5180,7 @@ pub fn reconcile_anonymous_identifiers(
                 .insert(matched_entry.name().to_string());
         }
     }
-    Ok(AnonymousIdentifierMatches::from_detection(resources, moves))
-}
-
-/// Automatic matches with separate exits for real moves and protection evidence.
-#[derive(Debug)]
-pub struct AnonymousIdentifierMatches {
-    moves: Vec<ResolvedMove>,
-    declarations: Vec<(ResolvedResourceId, ResolvedResourceId)>,
-}
-
-impl AnonymousIdentifierMatches {
-    pub fn empty() -> Self {
-        Self {
-            moves: Vec::new(),
-            declarations: Vec::new(),
-        }
-    }
-
-    // Only the matching routines can associate a row with its declaration.
-    fn from_detection(resources: &[Resource], moves: Vec<ResolvedMove>) -> Self {
-        if moves.is_empty() {
-            return Self::empty();
-        }
-        let address = |id: &ResolvedResourceId| {
-            (
-                id.provider().to_owned(),
-                id.resource_type().to_owned(),
-                id.identity().clone(),
-            )
-        };
-        let mut by_destination = HashMap::<_, Vec<_>>::new();
-        for resource in resources {
-            if let Some(declared) = ResolvedResourceId::try_new(resource.id.clone()) {
-                by_destination
-                    .entry(address(&declared))
-                    .or_default()
-                    .push(declared);
-            }
-        }
-        let declarations = moves
-            .iter()
-            .filter_map(|matched| {
-                let [declared] = by_destination.get(&address(matched.to()))?.as_slice() else {
-                    return None;
-                };
-                Some((matched.from().clone(), declared.clone()))
-            })
-            .collect();
-        Self {
-            moves,
-            declarations,
-        }
-    }
-
-    pub fn into_moves(self) -> Vec<ResolvedMove> {
-        self.moves
-    }
+    Ok(moves)
 }
 
 /// Full desired-resource context plus the subset still eligible and the
@@ -5331,21 +5265,21 @@ impl AnonymousToNamedCrossPassContest {
 
 /// Moves accepted in one detection pass plus contests against earlier passes.
 pub struct AnonymousToNamedRenameDetection {
-    matches: AnonymousIdentifierMatches,
+    moves: Vec<ResolvedMove>,
     cross_pass_contests: Vec<AnonymousToNamedCrossPassContest>,
 }
 
 impl AnonymousToNamedRenameDetection {
     /// Separate accepted moves from contests against earlier passes.
     pub fn into_parts(self) -> (Vec<ResolvedMove>, Vec<AnonymousToNamedCrossPassContest>) {
-        (self.matches.into_moves(), self.cross_pass_contests)
+        (self.moves, self.cross_pass_contests)
     }
 
-    pub fn into_protection_candidates(self) -> AnonymousIdentifierMatches {
+    pub fn into_protection_candidates(self) -> Vec<ResolvedMove> {
         if self.cross_pass_contests.is_empty() {
-            self.matches
+            self.moves
         } else {
-            AnonymousIdentifierMatches::empty()
+            Vec::new()
         }
     }
 }
@@ -5588,7 +5522,7 @@ pub fn detect_anonymous_to_named_renames(
     });
 
     Ok(AnonymousToNamedRenameDetection {
-        matches: AnonymousIdentifierMatches::from_detection(candidates.resources, renames),
+        moves: renames,
         cross_pass_contests,
     })
 }

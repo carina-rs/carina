@@ -147,12 +147,16 @@ If `prevent_destroy` was already applied, first change the provider instance
 back, remove `prevent_destroy` and apply. Then follow the two steps above.
 
 This also holds when the same change adds or removes `let`. Carina looks for the
-existing resource in the same way as when only `let` changes, and stops if it
-finds exactly one. To keep the resource, change the provider instance back and
-apply: Carina then moves the resource to its new name. If two resources match
-equally well, or the change also edits an attribute the match depends on, Carina
-finds none and deletes the old resource. Change `let` and the provider instance
-in separate applies to avoid this.
+existing resource in the same way as when only `let` changes, by comparing
+attributes, and stops if it finds one. To keep the resource, change the provider
+instance back and apply: Carina then moves the resource to its new name. If the
+resource is a different one that you removed on purpose, remove
+`prevent_destroy`, apply, and add it again.
+
+Carina cannot always find the existing resource. If two resources match equally
+well, or the change also edits the attributes that identify it, the old resource
+is deleted. To avoid this, change `let` and the provider instance in separate
+applies.
 
 ### Inside a `for` whose list is not known
 
