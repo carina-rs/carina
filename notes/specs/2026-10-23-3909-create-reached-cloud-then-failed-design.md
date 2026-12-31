@@ -653,9 +653,14 @@ saying what was recorded:
 - for an unobserved identifier, report the provider, identifier and read-back
   reason, then say it was "recorded in state so the next plan re-checks it";
 - "unfinished create recorded in state; the next apply tries to resume it. If
-  the error above says it cannot be resumed, follow the steps in that error"
-  (carina#4887: a provider can keep the row after deciding that the create can
-  no longer be resumed, so the note makes no promise).
+  the error above says it cannot be resumed: ..." followed by the recovery
+  steps (carina#4887: a provider can keep the row after deciding that the
+  create can no longer be resumed, so the note makes no promise). The steps are
+  written only here (carina#4947); a provider's error says that the create
+  cannot be resumed and names the guide. They move the definition to a new
+  address and forget the old one, because replacing the definition with a
+  `removed` block would also take out, and so delete, the resources that read
+  it.
 
 Bindings and `wait` targets are not published for either, because their
 dependents do not run.
@@ -789,14 +794,19 @@ Each consumer handles an in-flight row explicitly:
   `removed` blocks are processed, a remaining in-flight orphan is a plan error
   of a new kind, `PlanErrorKind::CreateInFlightOrphan`. The create cannot be
   resumed without a request, and deleting it needs an identifier that is not
-  known yet. The message tells the user to restore the resource and apply, or
-  to forget the row with a `removed` block, knowing that the cloud resource
-  may then remain. `removed` suppresses this error the way it suppresses
+  known yet. The message tells the user to restore the resource and apply to
+  try to resume it, or, if the provider can no longer resume it, to forget the
+  row with a `removed` block, knowing that the cloud resource may then remain,
+  and to bring the resource back afterwards, with an `import` block if it
+  exists (carina#4947: core cannot tell whether a create is still resumable,
+  so no message promises it). `removed` suppresses this error the way it suppresses
   `MissingProviderIdentifier`, and it keeps deposed generations as it does
   today.
 - **destroy**: a plan error naming the in-flight addresses, telling the user to
-  run `apply` first. A delete needs an identifier when the plan is built, and
-  none exists yet.
+  run `apply` first to try to resume the create, or, if it cannot be resumed,
+  to delete the cloud resource by hand and forget the row with a `removed`
+  block, which `destroy` applies itself. A delete needs an identifier when the
+  plan is built, and none exists yet.
 - **state refresh / list / lookup / export / remote_state**: the row is
   reported as in flight. It has no attributes, so references to it stay
   unresolved, as they do for a resource that has not been created.

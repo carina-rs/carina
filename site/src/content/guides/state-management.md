@@ -611,6 +611,88 @@ This removes the resource from Carina's state but leaves the actual cloud resour
 
 `carina destroy` and `carina state refresh` treat the resource the same way: they drop it from state without reading it from the provider or deleting it in the cloud.
 
+## Recovering from an unfinished create
+
+When a create stops before the provider reports its result, state keeps the
+unfinished create, and the next `carina apply` tries to resume it. Some creates
+can no longer be resumed, for example because the request is too old. The
+provider's error then says so, and every later apply fails the same way.
+
+First check whether the cloud resource that this create requested exists. If the
+create was part of a replacement, the old resource exists too; do not mistake it
+for the new one. Then give the resource a new name and forget the old address.
+In this example, the create of `cert` cannot be resumed, and `app` reads it.
+
+Before:
+
+```crn
+let cert = mock.test.resource {
+  name = 'cert'
+}
+
+let app = mock.test.resource {
+  name    = 'app'
+  comment = cert.identifier
+}
+```
+
+After:
+
+```crn
+let new_cert = mock.test.resource {
+  name = 'cert'
+}
+
+let app = mock.test.resource {
+  name    = 'app'
+  comment = new_cert.identifier
+}
+
+removed {
+  from = mock.test.resource 'cert'
+}
+
+# Only if the requested cloud resource exists
+import {
+  to = mock.test.resource 'new_cert'
+  id = '<provider identifier>'
+}
+```
+
+Run `carina plan` and check that it deletes nothing you still need. Then run
+`carina apply`.
+
+- Without the `import` block, the resource is created again.
+- With the `import` block, a resource that reads the imported one can fail in
+  the first apply, because the import runs after it. Run `carina apply` again.
+- If the unfinished create was part of a replacement, state still holds the old
+  generation, and the `removed` block also deletes it. The resources that read
+  the new address are updated first. The plan marks the old generation as
+  `deposed`. Never import that identifier, and do not write it into the resources
+  that read it: the same plan deletes the object.
+
+If a `moved` block still points to the old name, delete it. After the apply,
+delete the `removed` and `import` blocks. To return to the old name after that,
+rename the resource again with a [`moved` block](#moving-resources-in-state).
+
+Do not take the definition out of the configuration instead. The resources that
+read it would have to go too, and the plan would delete the ones that already
+exist.
+
+Renaming a `for` loop changes the address of every child, and renaming a
+resource inside a module changes it in every call of that module. The plan then
+also deletes and creates the siblings of the unfinished resource. Do not apply
+such a plan. Add a `moved` block for each sibling first; `carina plan` prints
+the ones it can match.
+
+If you no longer want the resource, replace its definition with the `removed`
+block, after changing the resources you want to keep so that they no longer read
+it. The unfinished cloud resource, if there is one, stays in place. An old
+generation left by an unfinished replacement is deleted.
+
+If you want to destroy everything, delete that cloud resource yourself, add the
+`removed` block, and run `carina destroy`. The definition can stay.
+
 ## Referencing upstream state
 
 To read outputs from another Carina project's state, use `upstream_state`. The upstream project publishes values with an `exports` block:
