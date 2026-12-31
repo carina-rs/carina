@@ -1,5 +1,5 @@
 //! Deferred-for child takeover (#4575, #4671), removed collisions (#4674),
-//! and convergence after apply-time expansion (#3563).
+//! convergence after apply-time expansion (#3563), and unfinished-create recovery (#4947).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -837,7 +837,7 @@ fn module_deferred_children_are_noop_on_second_plan() {
 const UNUSABLE_MOVE_SOURCES: [(&str, &str); 3] = [
     (
         "create_in_flight",
-        r#"Error: mock.test.resource.old: saved state contains a create still in progress, which cannot be resumed through the `moved` block to mock.test.resource "TO"; to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; to forget it (the cloud resource may remain): delete the `moved` block and add removed { from = mock.test.resource "old" }"#,
+        r#"Error: mock.test.resource.old: saved state contains an unfinished create, which cannot be resumed through the `moved` block to mock.test.resource "TO"; to try to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; if it cannot be resumed, or to forget it (the cloud resource may remain): delete the `moved` block and add removed { from = mock.test.resource "old" }, which also deletes any old generation left by an unfinished replacement, and, if the cloud resource that the create requested exists (never use the old generation), import { to = mock.test.resource "TO" id = "…" }"#,
     ),
     (
         "create_outcome_unknown",
@@ -1048,8 +1048,15 @@ fn moved_to_known_loop_child_rejects_unusable_sources_and_resumes_in_flight() {
 
 #[test]
 fn unusable_move_source_printed_import_recovery_preserves_existing_object() {
-    for kind in ["create_outcome_unknown", "missing_identifier"] {
+    for (kind, _) in UNUSABLE_MOVE_SOURCES {
         for destination in DESTINATIONS {
+            if kind == "create_in_flight"
+                && matches!(destination, Destination::KnownChild | Destination::Named)
+            {
+                // Statically known destinations take over and resume the in-flight row,
+                // so no unusable-move-source error is printed.
+                continue;
+            }
             let scenario = move_with_unusable_source(kind, destination);
             let objects_before = scenario.objects();
             assert_eq!(objects_before.len(), 1);
@@ -1130,23 +1137,24 @@ fn unknown_move_source_printed_forget_command_works_with_moved_block_present() {
 
 #[test]
 fn in_flight_move_source_printed_removed_block_recovers() {
-    let destination = Destination::DeferredChild;
-    let scenario = move_with_unusable_source("create_in_flight", destination);
-    let error = assert_unusable_move_source_fails(&scenario, "create_in_flight", destination);
-    fs::remove_file(scenario.project.join("moved.crn")).unwrap();
-    scenario.write("recovery.crn", printed_block(&error, "removed {"));
+    for destination in [Destination::DeferredChild, Destination::DeferredModuleChild] {
+        let scenario = move_with_unusable_source("create_in_flight", destination);
+        let error = assert_unusable_move_source_fails(&scenario, "create_in_flight", destination);
+        fs::remove_file(scenario.project.join("moved.crn")).unwrap();
+        scenario.write("recovery.crn", printed_block(&error, "removed {"));
 
-    assert_success(
-        "plan printed in-flight forget recovery",
-        &scenario.carina(&["plan", "."]),
-    );
-    assert_success(
-        "apply printed in-flight forget recovery",
-        &scenario.carina(&["apply", ".", "--auto-approve"]),
-    );
-    let state = scenario.state();
-    assert!(find_row(&state, "old").is_none(), "{state:#}");
-    assert_no_changes(&scenario);
+        assert_success(
+            "plan printed in-flight forget recovery",
+            &scenario.carina(&["plan", "."]),
+        );
+        assert_success(
+            "apply printed in-flight forget recovery",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let state = scenario.state();
+        assert!(find_row(&state, "old").is_none(), "{state:#}");
+        assert_no_changes(&scenario);
+    }
 }
 
 #[test]
@@ -1176,4 +1184,519 @@ fn in_flight_move_source_can_resume_before_moving_to_deferred_child() {
     assert!(find_row(&state, "old").is_none(), "{state:#}");
     assert_eq!(identifier(row(&state, "rs[0]")), "issued-id");
     assert_no_changes(&scenario);
+}
+
+const UNRESUMABLE_ORPHAN: &str = "Error: mock.test.resource.a: saved state contains an unfinished create, but the resource is absent from configuration; to try to resume it: restore the resource and apply; if it cannot be resumed, or to forget it (its cloud resource may remain): add a `removed` block, which also deletes any old generation left by an unfinished replacement, check that plan deletes nothing you still need, and apply; to manage the resource again: if you gave it a new name, keep that definition next to the `removed` block, otherwise put the definition back after that apply, without the `removed` block; in both cases, if the cloud resource that the create requested exists, add an `import` block for it, never for the old generation";
+const UNRESUMABLE_DESTROY: &str = "Error: mock.test.resource.a: saved state contains an unfinished create, which destroy cannot delete; to try to resume it: run apply, then destroy again; if it cannot be resumed: delete the cloud resource yourself if it exists, add a `removed` block for it (the definition can stay), and run destroy again";
+const RECOVERY_RESOURCE: &str = "let a = mock.test.resource { name = 'a' }\n";
+
+fn unresumable_carina(scenario: &Scenario, args: &[&str]) -> std::process::Output {
+    scenario.carina_with_modes(args, "success", "unchanged")
+}
+
+fn assert_recovery_failure(output: &std::process::Output) -> String {
+    let text = output_text(output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    text
+}
+
+fn assert_exact_recovery_error(output: &std::process::Output, expected: &str) {
+    let text = assert_recovery_failure(output);
+    assert!(text.lines().any(|line| line == expected), "{text}");
+}
+
+fn leave_create_in_flight(scenario: &Scenario, address: &str) -> String {
+    let output =
+        scenario.carina_with_modes(&["apply", ".", "--auto-approve"], "pending", "unchanged");
+    let text = assert_recovery_failure(&output);
+    assert_eq!(
+        row(&scenario.state(), address)["current"]["kind"],
+        "create_in_flight"
+    );
+    assert!(
+        text.contains("unfinished create recorded in state;"),
+        "{text}"
+    );
+    text
+}
+
+fn assert_unresumable_no_changes(scenario: &Scenario) {
+    let text = assert_success(
+        "plan after unfinished-create recovery",
+        &unresumable_carina(scenario, &["plan", "."]),
+    );
+    assert_line_ends_with(&text, "No changes. Infrastructure is up-to-date.");
+}
+
+fn assert_unresumable_orphan_recovery(cloud_object_exists: bool) {
+    let scenario = Scenario::new();
+    scenario.write("main.crn", RECOVERY_RESOURCE);
+    leave_create_in_flight(&scenario, "a");
+    let pending = row(&scenario.state(), "a")["current"].clone();
+    assert_recovery_failure(&unresumable_carina(
+        &scenario,
+        &["apply", ".", "--auto-approve"],
+    ));
+    assert_eq!(row(&scenario.state(), "a")["current"], pending);
+    let imported = cloud_object_exists.then(|| scenario.prepare_external_object("a"));
+
+    scenario.write("main.crn", "");
+    assert_exact_recovery_error(
+        &unresumable_carina(&scenario, &["plan", "."]),
+        UNRESUMABLE_ORPHAN,
+    );
+    scenario.write(
+        "recovery.crn",
+        "removed { from = mock.test.resource 'a' }\n",
+    );
+    assert_success(
+        "forget unresumable orphan",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    assert!(rows(&scenario.state()).is_empty());
+    if let Some(imported) = &imported {
+        assert!(scenario.objects().contains_key(imported));
+    }
+
+    scenario.write("main.crn", RECOVERY_RESOURCE);
+    scenario.write(
+        "recovery.crn",
+        &imported.as_ref().map_or_else(String::new, |id| {
+            format!("import {{ to = mock.test.resource 'a' id = '{id}' }}\n")
+        }),
+    );
+    scenario.clear_operations();
+    assert_success(
+        "manage resource after forgetting unresumable orphan",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    assert_eq!(rows(&state).len(), 1);
+    let managed = row(&state, "a");
+    assert_eq!(managed["current"]["kind"], "applied");
+    let operations = scenario.operations();
+    if let Some(imported) = imported {
+        assert_eq!(identifier(managed), imported);
+        assert!(
+            operations.iter().all(|line| !line.starts_with("create ")),
+            "{operations:?}"
+        );
+    } else {
+        assert!(
+            operations
+                .iter()
+                .any(|line| line == "create test.resource.a"),
+            "{operations:?}"
+        );
+    }
+    assert_eq!(scenario.objects().len(), 1);
+    assert!(scenario.objects().contains_key(identifier(managed)));
+    assert_unresumable_no_changes(&scenario);
+}
+
+#[test]
+fn unresumable_create_orphan_recovery_imports_existing_object() {
+    assert_unresumable_orphan_recovery(true);
+}
+
+#[test]
+fn unresumable_create_orphan_recovery_creates_absent_object() {
+    assert_unresumable_orphan_recovery(false);
+}
+
+#[test]
+fn unresumable_create_rename_recovery_needs_only_removed_block() {
+    let scenario = Scenario::new();
+    scenario.write("main.crn", RECOVERY_RESOURCE);
+    let note = leave_create_in_flight(&scenario, "a");
+    scenario.write("main.crn", "let n = mock.test.resource { name = 'a' }\n");
+    assert_exact_recovery_error(
+        &unresumable_carina(&scenario, &["plan", "."]),
+        UNRESUMABLE_ORPHAN,
+    );
+    scenario.write("recovery.crn", printed_block(&note, "removed {"));
+    assert_success(
+        "recover renamed unfinished create with only a removed block",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+
+    let state = scenario.state();
+    assert_eq!(rows(&state).len(), 1);
+    let managed = row(&state, "n");
+    assert_eq!(managed["current"]["kind"], "applied");
+    let objects = scenario.objects();
+    assert_eq!(objects.len(), 1);
+    assert!(objects.contains_key(identifier(managed)));
+    assert_unresumable_no_changes(&scenario);
+}
+
+#[test]
+fn unresumable_create_destroy_recovery_forgets_row() {
+    let scenario = Scenario::new();
+    scenario.write("main.crn", RECOVERY_RESOURCE);
+    leave_create_in_flight(&scenario, "a");
+    let before = scenario.state();
+    assert_exact_recovery_error(
+        &unresumable_carina(&scenario, &["destroy", ".", "--auto-approve"]),
+        UNRESUMABLE_DESTROY,
+    );
+    assert_eq!(rows(&scenario.state()), rows(&before));
+    scenario.write(
+        "recovery.crn",
+        "removed { from = mock.test.resource 'a' }\n",
+    );
+    assert_success(
+        "destroy after forgetting unresumable create",
+        &unresumable_carina(&scenario, &["destroy", ".", "--auto-approve"]),
+    );
+    assert!(rows(&scenario.state()).is_empty());
+}
+
+#[test]
+fn unresumable_create_destroy_recovery_in_module_deletes_dependent_first() {
+    let scenario = Scenario::new();
+    scenario.write("mod/arguments.crn", "arguments { v: String }\n");
+    scenario.write(
+        "mod/main.crn",
+        "let a = mock.test.resource { name = v }\nlet d = mock.test.resource { name = 'd' comment = a.identifier }\n",
+    );
+    let config = "let m = use { source = './mod' }\nlet one = m { v = 'a' }\n";
+    scenario.write("main.crn", config);
+    assert_success(
+        "seed module replacement and dependent",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    let old = identifier(row(&scenario.state(), "one.a")).to_owned();
+    scenario.write("main.crn", &config.replace("v = 'a'", "v = 'a2'"));
+    leave_create_in_flight(&scenario, "one.a");
+    let before = scenario.state();
+    let deposed = row(&before, "one.a")["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1);
+    assert_eq!(deposed[0]["identifier"], old);
+    assert_eq!(row(&before, "one.d")["current"]["kind"], "applied");
+    assert_eq!(
+        row(&before, "one.d")["current"]["attributes"]["comment"],
+        "a-id"
+    );
+    assert_exact_recovery_error(
+        &unresumable_carina(&scenario, &["destroy", ".", "--auto-approve"]),
+        &UNRESUMABLE_DESTROY.replace("mock.test.resource.a:", "mock.test.resource.one.a:"),
+    );
+    assert_eq!(rows(&scenario.state()), rows(&before));
+    scenario.write(
+        "recovery.crn",
+        "removed { from = mock.test.resource 'one.a' }\n",
+    );
+    scenario.clear_operations();
+    assert_success(
+        "destroy module after forgetting unresumable replacement",
+        &unresumable_carina(&scenario, &["destroy", ".", "--auto-approve"]),
+    );
+    let operations = scenario.operations();
+    let deletes: Vec<_> = operations
+        .iter()
+        .filter(|line| line.starts_with("delete "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        deletes,
+        ["delete test.resource.one.d", "delete test.resource.one.a"],
+        "{operations:?}"
+    );
+    assert!(scenario.objects().is_empty());
+    assert!(rows(&scenario.state()).is_empty());
+}
+
+fn unresumable_replacement() -> (Scenario, String, String) {
+    let scenario = Scenario::new();
+    let config = "let a = mock.test.resource { name = 'a' }\nlet d = mock.test.resource { name = 'd' comment = a.identifier }\n";
+    scenario.write("main.crn", config);
+    assert_success(
+        "seed replacement and dependent",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    let old = identifier(row(&scenario.state(), "a")).to_owned();
+    scenario.write("main.crn", &config.replace("name = 'a'", "name = 'a2'"));
+    let note = leave_create_in_flight(&scenario, "a");
+    let state = scenario.state();
+    let deposed = row(&state, "a")["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1);
+    assert_eq!(deposed[0]["identifier"], old);
+    assert_eq!(row(&state, "d")["current"]["kind"], "applied");
+    assert_eq!(row(&state, "d")["current"]["attributes"]["comment"], "a-id");
+    assert!(scenario.objects().contains_key(&old));
+    (scenario, old, note)
+}
+
+fn assert_recovery_preserves_old_generation(
+    scenario: &Scenario,
+    old: &str,
+    output: &std::process::Output,
+) -> String {
+    let text = assert_recovery_failure(output);
+    assert!(scenario.objects().contains_key(old));
+    let state = scenario.state();
+    assert_eq!(row(&state, "d")["current"]["attributes"]["comment"], "a-id");
+    let deposed = row(&state, "a")["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1);
+    assert_eq!(deposed[0]["identifier"], old);
+    let operations = scenario.operations();
+    assert!(
+        operations.iter().all(|line| !line.starts_with("delete ")),
+        "{operations:?}"
+    );
+    text
+}
+
+fn assert_unresumable_rename_recovery(cloud_object_exists: bool) {
+    let (scenario, old, note) = unresumable_replacement();
+    let dependent = identifier(row(&scenario.state(), "d")).to_owned();
+    let imported = cloud_object_exists.then(|| scenario.prepare_external_object("a2"));
+    scenario.write(
+        "main.crn",
+        "let n = mock.test.resource { name = 'a2' }\nlet d = mock.test.resource { name = 'd' comment = n.identifier }\n",
+    );
+    // Run the blocks printed by core, filling only the documented placeholders.
+    let mut recovery = printed_block(&note, "removed {").to_owned();
+    if let Some(id) = &imported {
+        recovery.push('\n');
+        recovery.push_str(
+            &printed_block(&note, "import {")
+                .replace("<new address>", "n")
+                .replace('…', id),
+        );
+    }
+    scenario.write("recovery.crn", &recovery);
+    scenario.clear_operations();
+    let first = unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]);
+    if let Some(imported) = &imported {
+        // Imports currently publish their value after the dependent update's resolution.
+        let text = assert_recovery_preserves_old_generation(&scenario, &old, &first);
+        assert!(
+            text.contains(
+                "attribute `comment` references `n.identifier` which has not been published yet"
+            ),
+            "{text}"
+        );
+        let state = scenario.state();
+        assert_eq!(identifier(row(&state, "n")), imported);
+        assert_eq!(row(&state, "n")["current"]["kind"], "applied");
+        let operations = scenario.operations();
+        assert!(
+            operations.iter().all(|line| !line.starts_with("create ")),
+            "{operations:?}"
+        );
+        for _ in 0..2 {
+            scenario.clear_operations();
+            let output = scenario.carina_with_modes_and_env(
+                &["apply", ".", "--auto-approve"],
+                "success",
+                "unchanged",
+                &[("CARINA_MOCK_UPDATE_FAIL_FOR", "test.resource.d")],
+            );
+            let text = assert_recovery_preserves_old_generation(&scenario, &old, &output);
+            assert!(
+                text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested update failure"),
+                "{text}"
+            );
+        }
+        scenario.clear_operations();
+        assert_success(
+            "retry dependent update after import",
+            &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+        );
+    } else {
+        assert_success("recover renamed unfinished replacement", &first);
+    }
+
+    let operations = scenario.operations();
+    let position = |expected: &str| {
+        operations
+            .iter()
+            .position(|line| line == expected)
+            .unwrap_or_else(|| panic!("missing {expected}: {operations:?}"))
+    };
+    // Only the deposed generation of a has an identifier that can be deleted.
+    assert!(
+        position("update test.resource.d") < position("delete test.resource.a"),
+        "{operations:?}"
+    );
+    assert!(
+        operations
+            .iter()
+            .all(|line| line != "delete test.resource.d"),
+        "{operations:?}"
+    );
+    if imported.is_some() {
+        assert!(
+            operations.iter().all(|line| !line.starts_with("create ")),
+            "{operations:?}"
+        );
+    }
+    let state = scenario.state();
+    assert!(find_row(&state, "a").is_none(), "{state:#}");
+    assert_eq!(row(&state, "n")["current"]["kind"], "applied");
+    if let Some(imported) = imported {
+        assert_eq!(identifier(row(&state, "n")), imported);
+    }
+    assert_eq!(identifier(row(&state, "d")), dependent);
+    assert_eq!(
+        row(&state, "d")["current"]["attributes"]["comment"],
+        row(&state, "n")["current"]["attributes"]["identifier"]
+    );
+    let objects = scenario.objects();
+    assert!(!objects.contains_key(&old));
+    assert!(objects.contains_key(&dependent));
+    assert!(objects.contains_key(identifier(row(&state, "n"))));
+    assert_unresumable_no_changes(&scenario);
+}
+
+#[test]
+fn unresumable_create_rename_recovery_creates_before_deleting_old_generation() {
+    assert_unresumable_rename_recovery(false);
+}
+
+#[test]
+fn unresumable_create_rename_recovery_imports_before_deleting_old_generation() {
+    assert_unresumable_rename_recovery(true);
+}
+
+#[test]
+fn unresumable_create_rename_recovery_preserves_old_generation_when_create_fails() {
+    let (scenario, old, note) = unresumable_replacement();
+    scenario.write(
+        "main.crn",
+        "let n = mock.test.resource { name = 'a2' }\nlet d = mock.test.resource { name = 'd' comment = n.identifier }\n",
+    );
+    scenario.write("recovery.crn", printed_block(&note, "removed {"));
+    for _ in 0..2 {
+        scenario.clear_operations();
+        let output =
+            scenario.carina_with_modes(&["apply", ".", "--auto-approve"], "pending", "unchanged");
+        assert_recovery_preserves_old_generation(&scenario, &old, &output);
+        assert_eq!(
+            row(&scenario.state(), "n")["current"]["kind"],
+            "create_in_flight"
+        );
+    }
+}
+
+#[test]
+fn unresumable_create_rename_recovery_preserves_other_calls_of_same_module() {
+    let scenario = Scenario::new();
+    scenario.write("mod/arguments.crn", "arguments { v: String }\n");
+    let module = "let a = mock.test.resource { name = v }\nlet d = mock.test.resource { name = \"d-${v}\" comment = a.identifier }\n";
+    scenario.write("mod/main.crn", module);
+    let first_call = "let m = use { source = './mod' }\nlet one = m { v = 'x' }\n";
+    scenario.write("main.crn", first_call);
+    assert_success(
+        "seed first module call",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    let before = scenario.state();
+    let original = identifier(row(&before, "one.a")).to_owned();
+    let dependent = identifier(row(&before, "one.d")).to_owned();
+
+    scenario.write(
+        "main.crn",
+        &format!("{first_call}let two = m {{ v = 'y' }}\n"),
+    );
+    let note = leave_create_in_flight(&scenario, "two.a");
+    scenario.clear_operations();
+    scenario.write(
+        "mod/main.crn",
+        &module
+            .replace("let a =", "let n =")
+            .replace("comment = a.identifier", "comment = n.identifier"),
+    );
+    let removed = printed_block(&note, "removed {");
+    assert_eq!(
+        removed, r#"removed { from = mock.test.resource "two.a" }"#,
+        "{note}"
+    );
+    scenario.write("recovery.crn", removed);
+
+    let plan = assert_success(
+        "plan recovery before preserving the other module call",
+        &unresumable_carina(&scenario, &["plan", "."]),
+    );
+    assert_line_ends_with(&plan, "- mock.test.resource one.a");
+    let moved = printed_block(&plan, "moved {");
+    assert!(
+        moved.contains("from = mock.test.resource 'one.a'")
+            && moved.contains("to   = mock.test.resource 'one.n'"),
+        "{plan}"
+    );
+    scenario.write("moved.crn", moved);
+    let plan = assert_success(
+        "plan recovery preserving the other module call",
+        &unresumable_carina(&scenario, &["plan", "."]),
+    );
+    assert!(plan.contains("0 to destroy"), "{plan}");
+    assert_success(
+        "apply recovery preserving the other module call",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+
+    let state = scenario.state();
+    assert_eq!(rows(&state).len(), 4);
+    assert!(find_row(&state, "one.a").is_none(), "{state:#}");
+    assert!(find_row(&state, "two.a").is_none(), "{state:#}");
+    assert_eq!(identifier(row(&state, "one.n")), original);
+    assert_eq!(identifier(row(&state, "one.d")), dependent);
+    for call in ["one", "two"] {
+        assert_eq!(
+            row(&state, &format!("{call}.d"))["current"]["attributes"]["comment"],
+            row(&state, &format!("{call}.n"))["current"]["attributes"]["identifier"]
+        );
+    }
+    let operations = scenario.operations();
+    assert!(
+        operations.iter().all(|line| !line.starts_with("delete ")),
+        "{operations:?}"
+    );
+    assert_unresumable_no_changes(&scenario);
+}
+
+#[test]
+fn unresumable_create_orphan_recovery_deletes_old_replacement_generation() {
+    let (scenario, old, note) = unresumable_replacement();
+    let state = scenario.state();
+    let dependent = identifier(row(&state, "d")).to_owned();
+    let comment = row(&state, "d")["current"]["attributes"]["comment"]
+        .as_str()
+        .expect("dependent comment");
+    scenario.write(
+        "main.crn",
+        &format!("let d = mock.test.resource {{ name = 'd' comment = '{comment}' }}\n"),
+    );
+    assert_exact_recovery_error(
+        &unresumable_carina(&scenario, &["plan", "."]),
+        UNRESUMABLE_ORPHAN,
+    );
+    scenario.write("recovery.crn", printed_block(&note, "removed {"));
+    scenario.clear_operations();
+    assert_success(
+        "forget orphan and delete its old generation",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    assert!(find_row(&state, "a").is_none(), "{state:#}");
+    assert_eq!(identifier(row(&state, "d")), dependent);
+    let operations = scenario.operations();
+    assert!(
+        operations
+            .iter()
+            .any(|line| line == "delete test.resource.a"),
+        "{operations:?}"
+    );
+    assert!(
+        operations
+            .iter()
+            .all(|line| line != "delete test.resource.d"),
+        "{operations:?}"
+    );
+    assert!(!scenario.objects().contains_key(&old));
+    assert!(scenario.objects().contains_key(&dependent));
+    assert_unresumable_no_changes(&scenario);
 }

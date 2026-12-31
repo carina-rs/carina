@@ -374,7 +374,7 @@ pub enum PlanErrorKind {
     /// An unfinished create is no longer present in configuration and cannot
     /// be resumed or safely deleted without its request.
     CreateInFlightOrphan,
-    /// Destroy cannot identify an unfinished create yet; apply must resume it.
+    /// Destroy cannot delete an unfinished create; apply can try to resume it.
     DestroyCreateInFlight,
     /// The create may have reached the cloud or been recorded but never sent;
     /// its outcome is unknown.
@@ -533,7 +533,10 @@ impl CreateOutcomeUnknownAbsentResolution {
     }
 }
 
-fn create_outcome_unknown_address(resource: &ResourceId) -> String {
+pub(crate) const REMOVED_OLD_GENERATION_CLEANUP: &str =
+    "which also deletes any old generation left by an unfinished replacement";
+
+pub(crate) fn state_block_address(resource: &ResourceId) -> String {
     let identity =
         crate::parser::display_double_quoted_literal_part(&resource.identity_display().to_string());
     format!("{} \"{identity}\"", resource.display_type())
@@ -814,14 +817,15 @@ impl PlanErrorKind {
             Self::MissingProviderIdentifier => f.write_str(
                 "saved state has no provider identifier; add a `removed` block for this resource and apply it, then add an `import` block with the provider identifier to restore management",
             ),
-            Self::CreateInFlightOrphan => f.write_str(
-                "saved state contains a create still in progress, but the resource is absent from configuration; restore the resource and apply to resume it, or add a `removed` block to forget it (the cloud resource may remain)",
+            Self::CreateInFlightOrphan => write!(
+                f,
+                "saved state contains an unfinished create, but the resource is absent from configuration; to try to resume it: restore the resource and apply; if it cannot be resumed, or to forget it (its cloud resource may remain): add a `removed` block, {REMOVED_OLD_GENERATION_CLEANUP}, check that plan deletes nothing you still need, and apply; to manage the resource again: if you gave it a new name, keep that definition next to the `removed` block, otherwise put the definition back after that apply, without the `removed` block; in both cases, if the cloud resource that the create requested exists, add an `import` block for it, never for the old generation",
             ),
             Self::DestroyCreateInFlight => f.write_str(
-                "saved state contains a create still in progress; run apply first to resume it before destroying",
+                "saved state contains an unfinished create, which destroy cannot delete; to try to resume it: run apply, then destroy again; if it cannot be resumed: delete the cloud resource yourself if it exists, add a `removed` block for it (the definition can stay), and run destroy again",
             ),
             Self::CreateOutcomeUnknown(UnknownCreateRecovery { resource, issued_names }) => {
-                let address = create_outcome_unknown_address(resource);
+                let address = state_block_address(resource);
                 let absent =
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
                 f.write_str("the create may have reached the cloud or been recorded but never sent; its outcome is unknown")?;
@@ -829,8 +833,8 @@ impl PlanErrorKind {
                 write!(f, "; if it exists: import {{ to = {address} id = \"…\" }}; if it doesn't: {absent}")
             }
             Self::UnusableMoveSource(source) => {
-                let from = create_outcome_unknown_address(source.from());
-                let to = create_outcome_unknown_address(source.to());
+                let from = state_block_address(source.from());
+                let to = state_block_address(source.to());
                 match source.state() {
                     UnusableMoveSourceState::MissingIdentifier => write!(
                         f,
@@ -838,7 +842,7 @@ impl PlanErrorKind {
                     ),
                     UnusableMoveSourceState::CreateInFlight => write!(
                         f,
-                        "saved state contains a create still in progress, which cannot be resumed through the `moved` block to {to}; to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; to forget it (the cloud resource may remain): delete the `moved` block and add removed {{ from = {from} }}"
+                        "saved state contains an unfinished create, which cannot be resumed through the `moved` block to {to}; to try to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; if it cannot be resumed, or to forget it (the cloud resource may remain): delete the `moved` block and add removed {{ from = {from} }}, {REMOVED_OLD_GENERATION_CLEANUP}, and, if the cloud resource that the create requested exists (never use the old generation), import {{ to = {to} id = \"…\" }}"
                     ),
                     UnusableMoveSourceState::CreateOutcomeUnknown(recovery) => {
                         let absent = create_outcome_unknown_absent_resolution()

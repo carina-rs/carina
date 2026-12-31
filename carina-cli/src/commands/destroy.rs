@@ -3881,7 +3881,14 @@ mod tests {
                 .display_with_project_dir(std::path::Path::new("."))
                 .to_string();
             assert!(message.contains(&expected_id.to_string()), "{message}");
-            assert!(message.contains("run apply first"), "{message}");
+            assert!(
+                message.contains("to try to resume it: run apply, then destroy again"),
+                "{message}"
+            );
+            assert!(
+                message.contains("add a `removed` block for it (the definition can stay)"),
+                "{message}"
+            );
         }
     }
 
