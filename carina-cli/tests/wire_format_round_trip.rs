@@ -288,8 +288,12 @@ fn current_deferred_replacement_admission_requests_round_trip() {
                 .render()
                 .ends_with(".consumer")
         );
-        assert_eq!(payload.deletes.len(), 1);
-        assert!(payload.deletes[0].previous_attributes.contains_key("name"));
+        assert_eq!(payload.deletes().len(), 1);
+        assert!(
+            payload.deletes()[0]
+                .previous_attributes
+                .contains_key("name")
+        );
         assert_eq!(
             payload.display_glyph(),
             "~",
@@ -324,8 +328,8 @@ fn current_plans_accept_resolved_scalar_template_directives() {
         let mut templates = 0;
         for effect in plan.plan.effects() {
             let template = match effect {
-                UnresolvedSavedEffect::DeferredCreate(payload) => &payload.template,
-                UnresolvedSavedEffect::DeferredReplace(payload) => &payload.template,
+                UnresolvedSavedEffect::DeferredCreate(payload) => payload.template(),
+                UnresolvedSavedEffect::DeferredReplace(payload) => payload.template(),
                 UnresolvedSavedEffect::Read { .. }
                 | UnresolvedSavedEffect::Create(_)
                 | UnresolvedSavedEffect::ResumeCreate { .. }

@@ -395,7 +395,7 @@ impl<S, P: ValueKind, B: BindingAddress, D> DeferredForTemplateResource<S, P, B,
         &mut self.resource
     }
 
-    pub(crate) fn resolve_ignore_changes(
+    fn resolve_ignore_changes(
         &mut self,
         registry: &crate::schema::SchemaRegistry,
     ) -> Result<(), crate::resource::ResolvedResourceError> {
@@ -586,6 +586,13 @@ impl DiagnosticLocation {
 ///     expression.file = Some("unrelated.crn".into());
 /// }
 /// ```
+///
+/// Compiled templates must pass through schema resolution:
+///
+/// ```compile_fail,E0599
+/// use carina_core::parser::CompiledDeferredForExpression;
+/// let _ = CompiledDeferredForExpression::new;
+/// ```
 #[derive(Debug, Clone)]
 pub struct DeferredForExpression<
     S = ModuleSource,
@@ -658,18 +665,24 @@ impl<S, P: ValueKind, T: ValueKind, D> DeferredForExpression<S, P, T, AbsoluteBi
 }
 
 impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<S, P, T, B, D> {
-    pub(crate) fn with_value_stages<Q: ValueKind, U: ValueKind>(
+    pub(crate) fn with_value_stages<Q: ValueKind, U>(
         self,
         iterable: Value<Q, B>,
-        resource: Resource<S, U, B, D>,
-    ) -> DeferredForExpression<S, Q, U, B, D> {
+        attributes: IndexMap<String, Value<U, B>>,
+    ) -> DeferredForExpression<S, Q, U, B, D>
+    where
+        U: ValueKind<
+                DirectiveBool<B> = T::DirectiveBool<B>,
+                DirectivePreventDestroy<B> = T::DirectivePreventDestroy<B>,
+            >,
+    {
         let Self {
             location,
             header,
             target,
             iterable: _,
             binding,
-            template_resource: _,
+            template_resource,
             deferred_effect_id: _,
         } = self;
         DeferredForExpression::from_template_resource(
@@ -678,27 +691,10 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             target,
             iterable,
             binding,
-            DeferredForTemplateResource::new(resource),
-        )
-    }
-
-    pub fn new(
-        file: Option<String>,
-        line: usize,
-        header: String,
-        target: DeferredForTarget<B>,
-        iterable: Value<P, B>,
-        binding: ForBinding,
-        template_resource: Resource<S, T, B, D>,
-    ) -> Self {
-        let template_resource = DeferredForTemplateResource::new(template_resource);
-        Self::from_template_resource(
-            DiagnosticLocation::new(file, line),
-            header,
-            target,
-            iterable,
-            binding,
-            template_resource,
+            template_resource.map_resource(|resource| {
+                let directives = crate::resource::convert_directives(resource.directives.clone());
+                resource.with_value_stage(attributes, directives)
+            }),
         )
     }
 
@@ -721,6 +717,30 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
             template_resource,
             deferred_effect_id,
         }
+    }
+
+    fn resolve_ignore_changes(
+        mut self,
+        registry: &crate::schema::SchemaRegistry,
+    ) -> Result<DeferredForExpression<S, P, T, B, ()>, crate::resource::ResolvedResourceError> {
+        self.template_resource.resolve_ignore_changes(registry)?;
+        let Self {
+            location,
+            header,
+            target,
+            iterable,
+            binding,
+            template_resource,
+            deferred_effect_id: _,
+        } = self;
+        Ok(DeferredForExpression::from_template_resource(
+            location,
+            header,
+            target,
+            iterable,
+            binding,
+            template_resource.map_resource(|resource| resource.with_dependency_phase(())),
+        ))
     }
 
     pub fn location(&self) -> &DiagnosticLocation {
@@ -780,22 +800,6 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
         )
     }
 
-    pub(crate) fn template_attributes_mut(&mut self) -> &mut IndexMap<String, Value<T, B>> {
-        self.template_resource.attributes_mut()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn template_directives_mut(&mut self) -> &mut Directives<B, T> {
-        self.template_resource.directives_mut()
-    }
-
-    pub(crate) fn resolve_template_ignore_changes(
-        &mut self,
-        registry: &crate::schema::SchemaRegistry,
-    ) -> Result<(), crate::resource::ResolvedResourceError> {
-        self.template_resource.resolve_ignore_changes(registry)
-    }
-
     pub fn site(&self) -> DeferredForSite<'_, P, B> {
         DeferredForSite {
             file: self.file(),
@@ -815,24 +819,39 @@ impl<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> DeferredForExpression<
 }
 
 impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> DeferredForExpression<S, P, T, B> {
-    pub(crate) fn into_compiled(self) -> DeferredForExpression<S, P, T, B, ()> {
-        let Self {
-            location,
+    pub fn new(
+        file: Option<String>,
+        line: usize,
+        header: String,
+        target: DeferredForTarget<B>,
+        iterable: Value<P, B>,
+        binding: ForBinding,
+        template_resource: Resource<S, T, B>,
+    ) -> Self {
+        Self::from_template_resource(
+            DiagnosticLocation::new(file, line),
             header,
             target,
             iterable,
             binding,
-            template_resource,
-            deferred_effect_id: _,
-        } = self;
-        DeferredForExpression::from_template_resource(
-            location,
-            header,
-            target,
-            iterable,
-            binding,
-            template_resource.map_resource(|resource| resource.with_dependency_phase(())),
+            DeferredForTemplateResource::new(template_resource),
         )
+    }
+
+    pub(crate) fn template_attributes_mut(&mut self) -> &mut IndexMap<String, Value<T, B>> {
+        self.template_resource.attributes_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn template_directives_mut(&mut self) -> &mut Directives<B, T> {
+        self.template_resource.directives_mut()
+    }
+
+    pub(crate) fn into_compiled(
+        self,
+        registry: &crate::schema::SchemaRegistry,
+    ) -> Result<DeferredForExpression<S, P, T, B, ()>, crate::resource::ResolvedResourceError> {
+        self.resolve_ignore_changes(registry)
     }
 }
 
@@ -1491,6 +1510,105 @@ pub type SavedDeferredForExpression =
 pub type ExpandedDeferredForExpression =
     DeferredForExpression<ModuleSource, NoPlaceholder, LoopSlot, AbsoluteBindingAddress>;
 
+/// Saved dependency metadata lives in the payload's dependency template.
+/// Keep its phase distinct while retaining the compiled unit wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaUnresolvedDependencies;
+
+impl serde::Serialize for SchemaUnresolvedDependencies {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        serde::Serialize::serialize(&(), serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SchemaUnresolvedDependencies {
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        <() as serde::Deserialize>::deserialize(deserializer).map(|()| Self)
+    }
+}
+
+/// A saved template awaiting fingerprint-checked provider schemas.
+///
+/// Saved templates cannot re-enter dependency compilation:
+///
+/// ```compile_fail,E0308
+/// use carina_core::{parser::SchemaUnresolvedDeferredForExpression,
+///     resolved_graph::ExpandedBindingIndex, schema::SchemaRegistry};
+/// fn recompile(saved: &SchemaUnresolvedDeferredForExpression,
+///     graph: &ExpandedBindingIndex, schemas: &SchemaRegistry) {
+///     graph.compile_deferred_for(saved.as_expression().clone(), schemas);
+/// }
+/// ```
+///
+/// Their dependency metadata cannot be read as an empty unexpanded set:
+///
+/// ```compile_fail,E0599
+/// use carina_core::parser::SchemaUnresolvedDeferredForExpression;
+/// fn dependencies(saved: &SchemaUnresolvedDeferredForExpression) {
+///     saved.as_expression().template_resource().dependency_bindings();
+/// }
+/// ```
+pub type SchemaUnresolvedDeferredForExpression<
+    S = SavedModuleSource,
+    P = NoPlaceholder,
+    T = LoopSlot,
+    B = AbsoluteBindingAddress,
+> = DeferredForExpression<S, P, T, B, SchemaUnresolvedDependencies>;
+
+impl<S, P: ValueKind, T: ValueKind, B: BindingAddress>
+    SchemaUnresolvedDeferredForExpression<S, P, T, B>
+{
+    pub fn as_expression(&self) -> &Self {
+        self
+    }
+
+    pub fn resolve_with_schemas(
+        self,
+        registry: &crate::schema::SchemaRegistry,
+    ) -> Result<DeferredForExpression<S, P, T, B, ()>, crate::resource::ResolvedResourceError> {
+        self.resolve_ignore_changes(registry)
+    }
+
+    pub(crate) fn require_no_authored_ignore_changes<E: serde::de::Error>(&self) -> Result<(), E> {
+        if self
+            .template_resource
+            .directives()
+            .ignore_changes
+            .is_empty()
+        {
+            Ok(())
+        } else {
+            Err(E::custom("ignore_changes requires schema resolution"))
+        }
+    }
+}
+
+impl<S, P: ValueKind, T: ValueKind, B: BindingAddress> From<DeferredForExpression<S, P, T, B, ()>>
+    for SchemaUnresolvedDeferredForExpression<S, P, T, B>
+{
+    fn from(expression: DeferredForExpression<S, P, T, B, ()>) -> Self {
+        let DeferredForExpression {
+            location,
+            header,
+            target,
+            iterable,
+            binding,
+            template_resource,
+            deferred_effect_id: _,
+        } = expression;
+        Self::from_template_resource(
+            location,
+            header,
+            target,
+            iterable,
+            binding,
+            template_resource.map_resource(|resource| {
+                resource.with_dependency_phase(SchemaUnresolvedDependencies)
+            }),
+        )
+    }
+}
+
 impl<P: ValueKind, T: ValueKind, D>
     From<DeferredForExpression<ModuleSource, P, T, AbsoluteBindingAddress, D>>
     for DeferredForExpression<SavedModuleSource, P, T, AbsoluteBindingAddress, D>
@@ -1765,25 +1883,42 @@ where
     }
 }
 
-impl<'de, S, P, T, B, D> serde::Deserialize<'de> for DeferredForExpression<S, P, T, B, D>
+impl<'de, S, P, T, B> serde::Deserialize<'de> for DeferredForExpression<S, P, T, B, ()>
 where
     S: serde::de::DeserializeOwned,
     P: ValueKind + serde::de::DeserializeOwned,
     T: ValueKind + serde::de::DeserializeOwned,
     B: BindingAddress + serde::de::DeserializeOwned,
-    D: serde::de::DeserializeOwned + Default,
     Directives<B, T>: serde::Deserialize<'de>,
 {
     fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
     where
         De: serde::Deserializer<'de>,
     {
+        let unresolved =
+            SchemaUnresolvedDeferredForExpression::<S, P, T, B>::deserialize(deserializer)?;
+        unresolved.require_no_authored_ignore_changes::<De::Error>()?;
+        unresolved
+            .resolve_with_schemas(&crate::schema::SchemaRegistry::new())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<'de, S, P, T, B> serde::Deserialize<'de> for SchemaUnresolvedDeferredForExpression<S, P, T, B>
+where
+    S: serde::de::DeserializeOwned,
+    P: ValueKind + serde::de::DeserializeOwned,
+    T: ValueKind + serde::de::DeserializeOwned,
+    B: BindingAddress + serde::de::DeserializeOwned,
+    Directives<B, T>: serde::Deserialize<'de>,
+{
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         #[serde(bound(
-            deserialize = "S: serde::Deserialize<'de>, P: ValueKind + serde::Deserialize<'de>, T: ValueKind + serde::Deserialize<'de>, B: BindingAddress + serde::Deserialize<'de>, D: serde::Deserialize<'de> + Default, Directives<B, T>: serde::Deserialize<'de>"
+            deserialize = "S: serde::Deserialize<'de>, P: ValueKind + serde::Deserialize<'de>, T: ValueKind + serde::Deserialize<'de>, B: BindingAddress + serde::Deserialize<'de>, Directives<B, T>: serde::Deserialize<'de>"
         ))]
-        struct Wire<S, P: ValueKind, T: ValueKind, B: BindingAddress, D> {
+        struct Wire<S, P: ValueKind, T: ValueKind, B: BindingAddress> {
             #[serde(deserialize_with = "deserialize_relative_diagnostic_file")]
             file: Option<String>,
             line: usize,
@@ -1792,10 +1927,15 @@ where
             target: DeferredForTarget<B>,
             iterable: Value<P, B>,
             binding: ForBinding,
-            template_resource: deferred_template_resource_serde::DeserializableResource<S, T, B, D>,
+            template_resource: deferred_template_resource_serde::DeserializableResource<
+                S,
+                T,
+                B,
+                SchemaUnresolvedDependencies,
+            >,
         }
 
-        let wire = Wire::<S, P, T, B, D>::deserialize(deserializer)?;
+        let wire: Wire<S, P, T, B> = serde::Deserialize::deserialize(deserializer)?;
         let deferred_template_resource_serde::DeserializableResource {
             resource: template_resource,
             legacy_null_name,
@@ -1845,7 +1985,7 @@ where
         }
 
         let template_resource = DeferredForTemplateResource::new(template_resource);
-        Ok(Self::from_template_resource(
+        Ok(DeferredForExpression::from_template_resource(
             DiagnosticLocation::new(wire.file, wire.line),
             wire.header,
             wire.target,
@@ -11239,7 +11379,11 @@ mod substitute_placeholder_tests {
             Path::new("/project"),
             10,
         );
-        let saved = SavedDeferredForExpression::from(deferred.into_compiled());
+        let saved = SavedDeferredForExpression::from(
+            deferred
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        );
         let encoded = serde_json::to_value(&saved).unwrap();
         let restored: SavedDeferredForExpression = serde_json::from_value(encoded).unwrap();
         let error = crate::validation::deferred_types::with_session_for_test(
@@ -11482,8 +11626,13 @@ mod substitute_placeholder_tests {
             LoopResource::new("mock.Target", "children"),
         );
 
-        let json = serde_json::to_string(&deferred.clone().into_compiled())
-            .expect("serialize deferred for expression");
+        let json = serde_json::to_string(
+            &deferred
+                .clone()
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .expect("serialize deferred for expression");
         assert!(
             !json.contains("/abs/path.crn"),
             "saved-plan JSON must not contain machine-local source paths: {json}"
@@ -11509,8 +11658,13 @@ mod substitute_placeholder_tests {
             Resource::new("mock.Target", "children"),
         );
 
-        let json = serde_json::to_string(&deferred.clone().into_compiled())
-            .expect("serialize deferred for expression");
+        let json = serde_json::to_string(
+            &deferred
+                .clone()
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .expect("serialize deferred for expression");
         let decoded = serde_json::from_str::<SavedDeferredForExpression>(&json)
             .expect("deserialize deferred for expression");
 
@@ -11529,7 +11683,12 @@ mod substitute_placeholder_tests {
             ForBinding::Simple("opt".into()),
             Resource::new("mock.Target", "children"),
         );
-        let wire = serde_json::to_value(deferred.into_compiled()).unwrap();
+        let wire = serde_json::to_value(
+            deferred
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .unwrap();
         for field in ["file", "line"] {
             assert!(
                 wire.get(field).is_some(),
@@ -11555,7 +11714,12 @@ mod substitute_placeholder_tests {
             ForBinding::Simple("opt".into()),
             Resource::new("mock.Target", "children"),
         );
-        let mut wire = serde_json::to_value(deferred.into_compiled()).unwrap();
+        let mut wire = serde_json::to_value(
+            deferred
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .unwrap();
         wire["file"] = serde_json::json!("/machine/local/main.crn");
         assert!(
             serde_json::from_value::<SavedDeferredForExpression>(wire).is_err(),
@@ -11610,7 +11774,11 @@ mod substitute_placeholder_tests {
             message: "deferred".into(),
         };
         assert!(expression.location().matches_deferred_warning(&warning));
-        let saved = SavedDeferredForExpression::from(expression.into_compiled());
+        let saved = SavedDeferredForExpression::from(
+            expression
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        );
         let wire = serde_json::to_value(&saved).unwrap();
         assert_eq!(wire["file"], "modules/child/main.crn");
         assert_eq!(wire["line"], 17);
@@ -11639,8 +11807,13 @@ mod substitute_placeholder_tests {
             .expect("template must expand");
         let deferred = &parsed.deferred_for_expressions()[0];
 
-        let json = serde_json::to_value(deferred.clone().into_compiled())
-            .expect("serialize unbound deferred template");
+        let json = serde_json::to_value(
+            deferred
+                .clone()
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .expect("serialize unbound deferred template");
         assert!(json["template_resource"]["id"]["identity"].is_null());
         let decoded = serde_json::from_value::<SavedDeferredForExpression>(json)
             .expect("deserialize unbound deferred template through Resource serde");
@@ -11667,7 +11840,8 @@ mod substitute_placeholder_tests {
             ForBinding::Simple("child".to_string()),
             resource,
         )
-        .into_compiled()
+        .into_compiled(&crate::schema::SchemaRegistry::new())
+        .unwrap()
     }
 
     #[test]
@@ -12021,9 +12195,13 @@ mod substitute_placeholder_tests {
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )
         .expect("template must expand");
-        let mut json =
-            serde_json::to_value(parsed.deferred_for_expressions()[0].clone().into_compiled())
-                .expect("serialize unbound deferred template");
+        let mut json = serde_json::to_value(
+            parsed.deferred_for_expressions()[0]
+                .clone()
+                .into_compiled(&crate::schema::SchemaRegistry::new())
+                .unwrap(),
+        )
+        .expect("serialize unbound deferred template");
         let id = json["template_resource"]["id"]
             .as_object_mut()
             .expect("template resource id");
@@ -12150,7 +12328,8 @@ mod substitute_placeholder_tests {
             ForBinding::Simple("child".to_string()),
             resource,
         )
-        .into_compiled();
+        .into_compiled(&crate::schema::SchemaRegistry::new())
+        .unwrap();
         assert_eq!(
             expression.template_resource_id().identity_str(),
             Some("children[?]")

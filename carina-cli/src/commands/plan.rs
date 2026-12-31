@@ -1908,7 +1908,7 @@ impl UnresolvedPlanFileContents {
                 UnresolvedSavedEffect::DeferredCreate(payload) => {
                     insert(
                         &mut references,
-                        payload.template.template_resource_id(),
+                        payload.template().template_resource_id(),
                         SchemaKind::Resource,
                     );
                 }
@@ -1929,10 +1929,10 @@ impl UnresolvedPlanFileContents {
                 UnresolvedSavedEffect::DeferredReplace(payload) => {
                     insert(
                         &mut references,
-                        payload.template.template_resource_id(),
+                        payload.template().template_resource_id(),
                         SchemaKind::Resource,
                     );
-                    for delete in &payload.deletes {
+                    for delete in payload.deletes() {
                         insert(&mut references, &delete.id, SchemaKind::Resource);
                     }
                 }
@@ -1996,7 +1996,7 @@ impl UnresolvedPlanFileContents {
                 | UnresolvedSavedEffect::ReleaseListKeys { id, .. } => insert(&mut instances, id),
                 UnresolvedSavedEffect::DeferredCreate(payload) => {
                     insert(&mut instances, payload.id());
-                    insert(&mut instances, payload.template.template_resource_id());
+                    insert(&mut instances, payload.template().template_resource_id());
                 }
                 UnresolvedSavedEffect::Move(move_edge) => {
                     let from = move_edge.from();
@@ -2009,8 +2009,8 @@ impl UnresolvedPlanFileContents {
                     insert(&mut instances, target_id.id().as_inner());
                 }
                 UnresolvedSavedEffect::DeferredReplace(payload) => {
-                    insert(&mut instances, payload.template.template_resource_id());
-                    for delete in &payload.deletes {
+                    insert(&mut instances, payload.template().template_resource_id());
+                    for delete in payload.deletes() {
                         insert(&mut instances, &delete.id);
                     }
                 }
@@ -2374,8 +2374,8 @@ impl PlanFile {
         }
         for effect in self.plan.effects() {
             let template = match effect {
-                UnresolvedSavedEffect::DeferredCreate(payload) => &payload.template,
-                UnresolvedSavedEffect::DeferredReplace(payload) => &payload.template,
+                UnresolvedSavedEffect::DeferredCreate(payload) => payload.template(),
+                UnresolvedSavedEffect::DeferredReplace(payload) => payload.template(),
                 UnresolvedSavedEffect::Read { .. }
                 | UnresolvedSavedEffect::Create(_)
                 | UnresolvedSavedEffect::ResumeCreate { .. }
@@ -2568,7 +2568,7 @@ impl PlanFile {
                 }
                 UnresolvedSavedEffect::DeferredCreate(_) => {}
                 UnresolvedSavedEffect::DeferredReplace(payload) => {
-                    for (delete_index, delete) in payload.deletes.iter().enumerate() {
+                    for (delete_index, delete) in payload.deletes().iter().enumerate() {
                         require_identity(
                             &delete.id,
                             &format!("{location}.deletes[{delete_index}]"),

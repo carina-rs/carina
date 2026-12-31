@@ -1355,7 +1355,10 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
         .expect("the planner must emit the deferred target it used for CBD promotion");
     crate::assert_differ_eq!(
         deferred_replace.template.as_ref(),
-        &deferred.clone().into_compiled()
+        &deferred
+            .clone()
+            .into_compiled(&crate::schema::SchemaRegistry::new())
+            .unwrap()
     );
     assert_eq!(deferred_replace.deletes.len(), 1);
     assert_eq!(deferred_replace.deletes[0].id.as_inner(), &child_id);
@@ -1904,7 +1907,7 @@ fn resolve_cascade_targets(
     let graph = crate::resolved_graph::resolve_expanded_graph(configuration.into())
         .expect("cascade producer graph");
     targets
-        .resolve_graph(&graph)
+        .resolve_graph(&graph, &crate::schema::SchemaRegistry::new())
         .expect("cascade loop dependencies")
 }
 

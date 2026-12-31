@@ -110,7 +110,9 @@ fn direct_deferred_children_use_template_instance_including_modules() {
 #[test]
 fn deferred_destination_views_accept_both_dependency_phases() {
     let residual = bound_template("residual", Some("first"));
-    let compiled = bound_template("compiled", Some("second")).into_compiled();
+    let compiled = bound_template("compiled", Some("second"))
+        .into_compiled(&crate::schema::SchemaRegistry::new())
+        .unwrap();
     let templates = [
         DeferredDestinationTemplate::from(&residual),
         DeferredDestinationTemplate::from(&compiled),

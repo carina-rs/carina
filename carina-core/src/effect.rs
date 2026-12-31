@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::non_empty::NonEmptyVec;
 use crate::parser::{
     CompiledDeferredForExpression as DeferredForExpression, DeclarationLocation, MovedAddresses,
-    StateBlock, StateBlockAddress,
+    SchemaUnresolvedDeferredForExpression, StateBlock, StateBlockAddress,
 };
 use crate::provider::AppliedIdentifier;
 #[cfg(test)]
@@ -548,62 +548,146 @@ impl<S, V: PlanValueKind> DeferredCreatePayload<S, V> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "S: serde::de::DeserializeOwned, V: PlanValueKind"))]
+struct DeferredCreatePayloadWire<S, V: PlanValueKind> {
+    id: ResolvedResourceId,
+    template: Box<SchemaUnresolvedDeferredForExpression<S, V, V::Template>>,
+    dependency_template: crate::resource::DeferredDependencyTemplate,
+    #[serde(default)]
+    takeovers: Vec<DeferredChildOp<V>>,
+}
+
+/// Saved deferred creation awaiting provider schemas.
+#[derive(Debug, Clone)]
+pub struct SchemaUnresolvedDeferredCreatePayload<
+    S = SavedModuleSource,
+    V: PlanValueKind = SnapshotLeaf,
+> {
+    template: Box<SchemaUnresolvedDeferredForExpression<S, V, V::Template>>,
+    dependency_template: crate::resource::DeferredDependencyTemplate,
+    takeovers: Vec<DeferredChildOp<V>>,
+}
+
+impl<S, V: PlanValueKind> SchemaUnresolvedDeferredCreatePayload<S, V> {
+    pub fn template(&self) -> &SchemaUnresolvedDeferredForExpression<S, V, V::Template> {
+        self.template.as_expression()
+    }
+
+    pub fn id(&self) -> &ResolvedResourceId {
+        self.template().deferred_effect_id()
+    }
+
+    pub fn takeovers(&self) -> &[DeferredChildOp<V>] {
+        &self.takeovers
+    }
+
+    pub fn resolve_with_schemas(
+        self,
+        schemas: &crate::schema::SchemaRegistry,
+    ) -> Result<DeferredCreatePayload<S, V>, crate::resource::ResolvedResourceError> {
+        Ok(DeferredCreatePayload {
+            template: Box::new(self.template.resolve_with_schemas(schemas)?),
+            dependency_template: self.dependency_template,
+            takeovers: self.takeovers,
+        })
+    }
+}
+
+impl<S, V: PlanValueKind> From<DeferredCreatePayload<S, V>>
+    for SchemaUnresolvedDeferredCreatePayload<S, V>
+{
+    fn from(payload: DeferredCreatePayload<S, V>) -> Self {
+        let DeferredCreatePayload {
+            template,
+            dependency_template,
+            takeovers,
+        } = payload;
+        Self {
+            template: Box::new((*template).into()),
+            dependency_template,
+            takeovers,
+        }
+    }
+}
+
+fn serialize_deferred_create_payload<Ser: serde::Serializer, T: Serialize, V: PlanValueKind>(
+    serializer: Ser,
+    id: &ResourceId,
+    template: &T,
+    dependency_template: &crate::resource::DeferredDependencyTemplate,
+    takeovers: &[DeferredChildOp<V>],
+) -> Result<Ser::Ok, Ser::Error> {
+    let mut state = serializer.serialize_struct(
+        "DeferredCreatePayload",
+        3 + usize::from(!takeovers.is_empty()),
+    )?;
+    state.serialize_field("id", id)?;
+    state.serialize_field("template", template)?;
+    state.serialize_field("dependency_template", dependency_template)?;
+    if !takeovers.is_empty() {
+        state.serialize_field("takeovers", takeovers)?;
+    }
+    state.end()
+}
+
+impl<S: Serialize, V: PlanValueKind> Serialize for SchemaUnresolvedDeferredCreatePayload<S, V> {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        serialize_deferred_create_payload(
+            serializer,
+            &self.template().deferred_effect_wire_id(),
+            &self.template,
+            &self.dependency_template,
+            &self.takeovers,
+        )
+    }
+}
+
+impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
+    for SchemaUnresolvedDeferredCreatePayload<S, V>
+{
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        let DeferredCreatePayloadWire {
+            id,
+            template,
+            dependency_template,
+            takeovers,
+        } = DeferredCreatePayloadWire::<S, V>::deserialize(deserializer)?;
+        validate_deferred_payload::<De::Error, S, V, _>(&id, template.as_expression(), &takeovers)?;
+        Ok(Self {
+            template,
+            dependency_template,
+            takeovers,
+        })
+    }
+}
+
 impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredCreatePayload<S, V> {
     fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
     where
         Ser: serde::Serializer,
     {
-        let mut state = serializer.serialize_struct(
-            "DeferredCreatePayload",
-            3 + usize::from(!self.takeovers.is_empty()),
-        )?;
-        state.serialize_field("id", &self.template.deferred_effect_wire_id())?;
-        state.serialize_field("template", &self.template)?;
-        state.serialize_field("dependency_template", &self.dependency_template)?;
-        if !self.takeovers.is_empty() {
-            state.serialize_field("takeovers", &self.takeovers)?;
-        }
-        state.end()
+        serialize_deferred_create_payload(
+            serializer,
+            &self.template.deferred_effect_wire_id(),
+            &self.template,
+            &self.dependency_template,
+            &self.takeovers,
+        )
     }
 }
 
 impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
     for DeferredCreatePayload<S, V>
 {
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(bound(deserialize = "S: serde::de::DeserializeOwned, V: PlanValueKind"))]
-        struct Wire<S, V: PlanValueKind> {
-            id: ResolvedResourceId,
-            template: Box<DeferredForExpression<S, V, V::Template>>,
-            dependency_template: crate::resource::DeferredDependencyTemplate,
-            #[serde(default)]
-            takeovers: Vec<DeferredChildOp<V>>,
-        }
-
-        let Wire {
-            id,
-            template,
-            dependency_template,
-            takeovers,
-        } = Wire::deserialize(deserializer)?;
-        validate_deferred_effect_id::<De::Error, S, V>(&id, &template)?;
-        if takeovers
-            .iter()
-            .any(|operation| !template.contains_managed_member(operation.target()))
-        {
-            return Err(serde::de::Error::custom(
-                "Invalid saved plan: deferred takeover target is not a managed member of its template",
-            ));
-        }
-        Ok(Self {
-            template,
-            dependency_template,
-            takeovers,
-        })
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        let unresolved = SchemaUnresolvedDeferredCreatePayload::<S, V>::deserialize(deserializer)?;
+        unresolved
+            .template
+            .require_no_authored_ignore_changes::<De::Error>()?;
+        unresolved
+            .resolve_with_schemas(&crate::schema::SchemaRegistry::new())
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -878,57 +962,156 @@ impl<S, V: PlanValueKind> std::ops::Deref for DeferredReplacePayload<S, V> {
     }
 }
 
-impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredReplacePayload<S, V> {
-    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "S: serde::de::DeserializeOwned, V: PlanValueKind"))]
+struct DeferredReplacePayloadWire<S, V: PlanValueKind> {
+    deletes: NonEmptyDeletes,
+    #[serde(default)]
+    required_by: Option<crate::replacement::Dependents>,
+    #[serde(default)]
+    required_children: Vec<(ResolvedResourceId, crate::replacement::Dependents)>,
+    id: ResolvedResourceId,
+    template: Box<SchemaUnresolvedDeferredForExpression<S, V, V::Template>>,
+    dependency_template: crate::resource::DeferredDependencyTemplate,
+    #[serde(default)]
+    takeovers: Vec<DeferredChildOp<V>>,
+}
+
+/// Saved deferred replacement awaiting provider schemas and admission.
+#[derive(Debug, Clone)]
+pub struct SchemaUnresolvedDeferredReplacePayload<
+    S = SavedModuleSource,
+    V: PlanValueKind = SnapshotLeaf,
+> {
+    request: crate::replacement::ReplacementRequest<
+        Box<SchemaUnresolvedDeferredForExpression<S, V, V::Template>>,
+    >,
+    dependency_template: crate::resource::DeferredDependencyTemplate,
+    required_children: Vec<(ResolvedResourceId, crate::replacement::Dependents)>,
+    takeovers: Vec<DeferredChildOp<V>>,
+}
+
+impl<S, V: PlanValueKind> SchemaUnresolvedDeferredReplacePayload<S, V> {
+    pub fn template(&self) -> &SchemaUnresolvedDeferredForExpression<S, V, V::Template> {
+        self.request.template.as_expression()
+    }
+
+    pub fn id(&self) -> &ResolvedResourceId {
+        self.template().deferred_effect_id()
+    }
+
+    pub fn deletes(&self) -> &NonEmptyDeletes {
+        &self.request.deletes
+    }
+
+    pub fn required_by(&self) -> Option<&crate::replacement::Dependents> {
+        self.request.required_by()
+    }
+
+    pub fn display_glyph(&self) -> &'static str {
+        "~"
+    }
+
+    pub fn takeovers(&self) -> &[DeferredChildOp<V>] {
+        &self.takeovers
+    }
+
+    pub fn resolve_with_schemas(
+        self,
+        schemas: &crate::schema::SchemaRegistry,
+    ) -> Result<DeferredReplacePayload<S, V>, crate::resource::ResolvedResourceError>
     where
-        Ser: serde::Serializer,
+        S: Clone,
     {
-        let mut state = serializer.serialize_struct(
-            "DeferredReplacePayload",
-            4 + usize::from(self.request.required_by().is_some())
-                + usize::from(!self.required_children.is_empty())
-                + usize::from(!self.takeovers.is_empty()),
-        )?;
-        state.serialize_field("deletes", &self.deletes)?;
-        if !self.required_children.is_empty() {
-            state.serialize_field("required_children", &self.required_children)?;
+        let Self {
+            request,
+            dependency_template,
+            required_children,
+            takeovers,
+        } = self;
+        let mut payload = DeferredReplacePayload {
+            request: request
+                .try_map_target(|template| template.resolve_with_schemas(schemas).map(Box::new))?,
+            dependency_template,
+            required_children,
+            preview: None,
+            takeovers,
+        };
+        payload
+            .preflight(schemas)
+            .map_err(crate::resource::ResolvedResourceError::Replacement)?;
+        Ok(payload)
+    }
+}
+
+impl<S, V: PlanValueKind> From<DeferredReplacePayload<S, V>>
+    for SchemaUnresolvedDeferredReplacePayload<S, V>
+{
+    fn from(payload: DeferredReplacePayload<S, V>) -> Self {
+        let DeferredReplacePayload {
+            request,
+            dependency_template,
+            required_children,
+            preview: _,
+            takeovers,
+        } = payload;
+        Self {
+            request: request.map_target(|template| Box::new((*template).into())),
+            dependency_template,
+            required_children,
+            takeovers,
         }
-        if let Some(dependent) = self.request.required_by() {
-            state.serialize_field("required_by", dependent)?;
-        }
-        state.serialize_field("id", &self.template.deferred_effect_wire_id())?;
-        state.serialize_field("template", &self.template)?;
-        state.serialize_field("dependency_template", &self.dependency_template)?;
-        if !self.takeovers.is_empty() {
-            state.serialize_field("takeovers", &self.takeovers)?;
-        }
-        state.end()
+    }
+}
+
+fn serialize_deferred_replace_payload<Ser: serde::Serializer, T: Serialize, V: PlanValueKind>(
+    serializer: Ser,
+    request: &crate::replacement::ReplacementRequest<T>,
+    required_children: &[(ResolvedResourceId, crate::replacement::Dependents)],
+    id: &ResourceId,
+    dependency_template: &crate::resource::DeferredDependencyTemplate,
+    takeovers: &[DeferredChildOp<V>],
+) -> Result<Ser::Ok, Ser::Error> {
+    let mut state = serializer.serialize_struct(
+        "DeferredReplacePayload",
+        4 + usize::from(request.required_by().is_some())
+            + usize::from(!required_children.is_empty())
+            + usize::from(!takeovers.is_empty()),
+    )?;
+    state.serialize_field("deletes", &request.deletes)?;
+    if !required_children.is_empty() {
+        state.serialize_field("required_children", required_children)?;
+    }
+    if let Some(dependent) = request.required_by() {
+        state.serialize_field("required_by", dependent)?;
+    }
+    state.serialize_field("id", id)?;
+    state.serialize_field("template", &request.template)?;
+    state.serialize_field("dependency_template", dependency_template)?;
+    if !takeovers.is_empty() {
+        state.serialize_field("takeovers", takeovers)?;
+    }
+    state.end()
+}
+
+impl<S: Serialize, V: PlanValueKind> Serialize for SchemaUnresolvedDeferredReplacePayload<S, V> {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        serialize_deferred_replace_payload(
+            serializer,
+            &self.request,
+            &self.required_children,
+            &self.template().deferred_effect_wire_id(),
+            &self.dependency_template,
+            &self.takeovers,
+        )
     }
 }
 
 impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
-    for DeferredReplacePayload<S, V>
+    for SchemaUnresolvedDeferredReplacePayload<S, V>
 {
-    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
-    where
-        De: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(bound(deserialize = "S: serde::de::DeserializeOwned, V: PlanValueKind"))]
-        struct Wire<S, V: PlanValueKind> {
-            deletes: NonEmptyDeletes,
-            #[serde(default)]
-            required_by: Option<crate::replacement::Dependents>,
-            #[serde(default)]
-            required_children: Vec<(ResolvedResourceId, crate::replacement::Dependents)>,
-            id: ResolvedResourceId,
-            template: Box<DeferredForExpression<S, V, V::Template>>,
-            dependency_template: crate::resource::DeferredDependencyTemplate,
-            #[serde(default)]
-            takeovers: Vec<DeferredChildOp<V>>,
-        }
-
-        let Wire {
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        let DeferredReplacePayloadWire {
             deletes,
             required_by,
             required_children,
@@ -936,16 +1119,8 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             template,
             dependency_template,
             takeovers,
-        } = Wire::deserialize(deserializer)?;
-        validate_deferred_effect_id::<De::Error, S, V>(&id, &template)?;
-        if takeovers
-            .iter()
-            .any(|operation| !template.contains_managed_member(operation.target()))
-        {
-            return Err(serde::de::Error::custom(
-                "Invalid saved plan: deferred takeover target is not a managed member of its template",
-            ));
-        }
+        } = DeferredReplacePayloadWire::<S, V>::deserialize(deserializer)?;
+        validate_deferred_payload::<De::Error, S, V, _>(&id, template.as_expression(), &takeovers)?;
         let mut request = crate::replacement::ReplacementRequest::new(template, deletes);
         if let Some(dependent) = required_by {
             request = request.require_create_first(dependent);
@@ -954,15 +1129,60 @@ impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
             request,
             dependency_template,
             required_children,
+            takeovers,
+        })
+    }
+}
+
+impl<S: Serialize + Clone, V: PlanValueKind> Serialize for DeferredReplacePayload<S, V> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serialize_deferred_replace_payload(
+            serializer,
+            &self.request,
+            &self.required_children,
+            &self.template.deferred_effect_wire_id(),
+            &self.dependency_template,
+            &self.takeovers,
+        )
+    }
+}
+
+impl<'de, S: serde::de::DeserializeOwned, V: PlanValueKind> Deserialize<'de>
+    for DeferredReplacePayload<S, V>
+{
+    fn deserialize<De: serde::Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        let SchemaUnresolvedDeferredReplacePayload {
+            request,
+            dependency_template,
+            required_children,
+            takeovers,
+        } = SchemaUnresolvedDeferredReplacePayload::<S, V>::deserialize(deserializer)?;
+        request
+            .template
+            .require_no_authored_ignore_changes::<De::Error>()?;
+        Ok(Self {
+            request: request
+                .try_map_target(|template| {
+                    template
+                        .resolve_with_schemas(&crate::schema::SchemaRegistry::new())
+                        .map(Box::new)
+                })
+                .map_err(serde::de::Error::custom)?,
+            dependency_template,
+            required_children,
             preview: None,
             takeovers,
         })
     }
 }
 
-fn validate_deferred_effect_id<E: serde::de::Error, S, V: PlanValueKind>(
+fn validate_deferred_payload<E: serde::de::Error, S, V: PlanValueKind, D>(
     id: &ResolvedResourceId,
-    template: &DeferredForExpression<S, V, V::Template>,
+    template: &crate::parser::DeferredForExpression<S, V, V::Template, AbsoluteBindingAddress, D>,
+    takeovers: &[DeferredChildOp<V>],
 ) -> Result<(), E> {
     let expected = template.deferred_effect_id();
     if id.provider() != expected.provider() {
@@ -985,6 +1205,14 @@ fn validate_deferred_effect_id<E: serde::de::Error, S, V: PlanValueKind>(
             "Invalid saved plan: deferred effect id does not match deferred target scheduler key `{}`",
             template.target().scheduler_key()
         )));
+    }
+    if takeovers
+        .iter()
+        .any(|operation| !template.contains_managed_member(operation.target()))
+    {
+        return Err(E::custom(
+            "Invalid saved plan: deferred takeover target is not a managed member of its template",
+        ));
     }
     Ok(())
 }
@@ -2088,8 +2316,8 @@ pub enum UnresolvedSavedEffect {
         #[serde(default)]
         explicit_dependencies: ResolvedDependencies,
     },
-    DeferredCreate(DeferredCreatePayload<SavedModuleSource, SnapshotLeaf>),
-    DeferredReplace(Box<DeferredReplacePayload<SavedModuleSource, SnapshotLeaf>>),
+    DeferredCreate(SchemaUnresolvedDeferredCreatePayload),
+    DeferredReplace(Box<SchemaUnresolvedDeferredReplacePayload>),
 }
 
 impl From<SavedEffect> for UnresolvedSavedEffect {
@@ -2165,8 +2393,8 @@ impl From<SavedEffect> for UnresolvedSavedEffect {
                 interval,
                 explicit_dependencies,
             },
-            Effect::DeferredCreate(payload) => Self::DeferredCreate(payload),
-            Effect::DeferredReplace(payload) => Self::DeferredReplace(payload),
+            Effect::DeferredCreate(payload) => Self::DeferredCreate(payload.into()),
+            Effect::DeferredReplace(payload) => Self::DeferredReplace(Box::new((*payload).into())),
         }
     }
 }
@@ -2174,8 +2402,8 @@ impl From<SavedEffect> for UnresolvedSavedEffect {
 impl UnresolvedSavedEffect {
     pub fn deferred_child_ops(&self) -> &[DeferredChildOp<SnapshotLeaf>] {
         match self {
-            Self::DeferredCreate(payload) => &payload.takeovers,
-            Self::DeferredReplace(payload) => &payload.takeovers,
+            Self::DeferredCreate(payload) => payload.takeovers(),
+            Self::DeferredReplace(payload) => payload.takeovers(),
             _ => &[],
         }
     }
@@ -2316,20 +2544,11 @@ impl UnresolvedSavedEffect {
                 interval,
                 explicit_dependencies,
             },
-            Self::DeferredCreate(mut payload) => {
-                payload.template.resolve_template_ignore_changes(schemas)?;
-                Effect::DeferredCreate(payload)
+            Self::DeferredCreate(payload) => {
+                Effect::DeferredCreate(payload.resolve_with_schemas(schemas)?)
             }
-            Self::DeferredReplace(mut payload) => {
-                payload.preview = None;
-                payload
-                    .request
-                    .template
-                    .resolve_template_ignore_changes(schemas)?;
-                payload
-                    .preflight(schemas)
-                    .map_err(crate::resource::ResolvedResourceError::Replacement)?;
-                Effect::DeferredReplace(payload)
+            Self::DeferredReplace(payload) => {
+                Effect::DeferredReplace(Box::new(payload.resolve_with_schemas(schemas)?))
             }
         })
     }
@@ -4303,6 +4522,165 @@ mod tests {
     }
 
     #[test]
+    fn deferred_replace_preflight_preserves_compiled_ignore_changes() {
+        let mut template = deferred_for_template();
+        template.template_directives_mut().ignore_changes =
+            vec![crate::resource::ParsedIgnorePath::new(vec![
+                crate::resource::ParsedIgnorePathSegment::Attribute("comment".into()),
+            ])];
+        let mut schemas = crate::schema::SchemaRegistry::new();
+        schemas.insert(
+            "",
+            PatternResourceSchema::new("route53.Record")
+                .attribute(
+                    crate::schema::PatternAttributeSchema::optional(
+                        "comment",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedParsedFile {
+                resources: vec![deferred_for_producer()],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let (compiled, dependencies) = graph.compile_deferred_for(template, &schemas).unwrap();
+        let Effect::DeferredReplace(original) = deferred_replace_effect() else {
+            unreachable!()
+        };
+        let payload =
+            DeferredReplacePayload::new(original.deletes.clone(), Box::new(compiled), dependencies);
+        let requests = payload.preflight_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target().ignore_changes().iter().len(), 1);
+    }
+
+    #[test]
+    fn deferred_ignore_changes_require_schemas_and_preserve_wire_bytes() {
+        let mut template = deferred_for_template();
+        template.template_directives_mut().ignore_changes =
+            vec![crate::resource::ParsedIgnorePath::new(vec![
+                crate::resource::ParsedIgnorePathSegment::Attribute("comment".into()),
+            ])];
+        let mut schemas = crate::schema::SchemaRegistry::new();
+        schemas.insert(
+            "",
+            PatternResourceSchema::new("route53.Record")
+                .attribute(
+                    crate::schema::PatternAttributeSchema::optional(
+                        "comment",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let compiled = template.into_compiled(&schemas).unwrap();
+        let template_json = serde_json::to_string(&compiled).unwrap();
+        let error =
+            serde_json::from_str::<crate::parser::SavedDeferredForExpression>(&template_json)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ignore_changes requires schema resolution")
+        );
+        let unresolved: SchemaUnresolvedDeferredForExpression =
+            serde_json::from_str(&template_json).unwrap();
+        assert_eq!(serde_json::to_string(&unresolved).unwrap(), template_json);
+        let restored = unresolved.resolve_with_schemas(&schemas).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), template_json);
+
+        let Effect::DeferredReplace(original) = deferred_replace_effect() else {
+            unreachable!()
+        };
+        let dependencies = original.dependency_template().clone();
+        for effect in [
+            Effect::DeferredCreate(DeferredCreatePayload::new(
+                Box::new(compiled.clone()),
+                dependencies.clone(),
+            )),
+            Effect::DeferredReplace(Box::new(DeferredReplacePayload::new(
+                original.deletes.clone(),
+                Box::new(compiled),
+                dependencies,
+            ))),
+        ] {
+            let saved = SavedEffect::from(crate::test_support::snapshot_effect(&effect));
+            let json = serde_json::to_string(&saved).unwrap();
+            let error = serde_json::from_str::<SavedEffect>(&json).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("ignore_changes requires schema resolution")
+            );
+            let unresolved: UnresolvedSavedEffect = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&unresolved).unwrap(), json);
+            let restored = unresolved.resolve_with_schemas(&schemas).unwrap();
+            assert_eq!(serde_json::to_string(&restored).unwrap(), json);
+            match restored {
+                Effect::DeferredCreate(payload) => assert_eq!(
+                    payload
+                        .template
+                        .template_resource()
+                        .as_resource()
+                        .resolved_ignore_changes
+                        .iter()
+                        .len(),
+                    1,
+                ),
+                Effect::DeferredReplace(payload) => assert_eq!(
+                    payload.preflight_requests()[0]
+                        .target()
+                        .ignore_changes()
+                        .iter()
+                        .len(),
+                    1,
+                ),
+                other => panic!("expected a deferred effect, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn compile_deferred_for_rejects_unknown_ignore_changes_attribute() {
+        let mut template = deferred_for_template();
+        template.template_directives_mut().ignore_changes =
+            vec![crate::resource::ParsedIgnorePath::new(vec![
+                crate::resource::ParsedIgnorePathSegment::Attribute("missing".into()),
+            ])];
+        let mut schemas = crate::schema::SchemaRegistry::new();
+        schemas.insert(
+            "",
+            PatternResourceSchema::new("route53.Record")
+                .validate()
+                .unwrap(),
+        );
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedParsedFile {
+                resources: vec![deferred_for_producer()],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let error = graph.compile_deferred_for(template, &schemas).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::resolved_graph::ExpandedGraphResolutionError::Resource(
+                crate::resource::ResolvedResourceError::InvalidIgnoreChanges { .. }
+            )
+        ));
+    }
+
+    #[test]
     fn deferred_replace_preflight_preserves_dependencies_and_references() {
         let mut template = deferred_for_template();
         template.template_attributes_mut().insert(
@@ -4419,11 +4797,11 @@ mod tests {
         let Effect::DeferredReplace(mut payload) = deferred_replace_effect() else {
             unreachable!();
         };
-        payload
-            .unadmitted_request_mut()
-            .template
-            .template_directives_mut()
-            .create_before_destroy = crate::resource::LoopDirective::Resolved(true);
+        let mut template = deferred_for_template_at(None, 0);
+        template.template_directives_mut().create_before_destroy =
+            crate::resource::LoopDirective::Resolved(true);
+        payload.unadmitted_request_mut().template =
+            compiled_deferred_for_template(template).template;
         let mut schemas = crate::schema::SchemaRegistry::new();
         schemas.insert(
             "",
@@ -4447,21 +4825,19 @@ mod tests {
         decoded.preflight(&schemas).unwrap();
         assert_eq!(decoded.display_glyph(), "+/-");
 
-        let mut changed =
-            compiled_deferred_for_template(crate::parser::DeferredForExpression::new(
-                None,
-                0,
-                "for (_, opt) in cert.domain_validation_options".to_owned(),
-                crate::parser::DeferredForTarget::bound(absolute_binding("validation_records"))
-                    .unwrap(),
-                Value::root_resource_ref("cert", "domain_validation_options", Vec::new()),
-                crate::parser::ForBinding::Indexed("_".into(), "opt".to_owned()),
-                Resource::new("test.Conflicting", "validation_records"),
-            ));
-        changed
-            .template
-            .template_directives_mut()
-            .create_before_destroy = crate::resource::LoopDirective::Resolved(true);
+        let mut changed = crate::parser::DeferredForExpression::new(
+            None,
+            0,
+            "for (_, opt) in cert.domain_validation_options".to_owned(),
+            crate::parser::DeferredForTarget::bound(absolute_binding("validation_records"))
+                .unwrap(),
+            Value::root_resource_ref("cert", "domain_validation_options", Vec::new()),
+            crate::parser::ForBinding::Indexed("_".into(), "opt".to_owned()),
+            Resource::new("test.Conflicting", "validation_records"),
+        );
+        changed.template_directives_mut().create_before_destroy =
+            crate::resource::LoopDirective::Resolved(true);
+        let changed = compiled_deferred_for_template(changed);
         // Public requests are read-only; internal edits discard their preview.
         payload.unadmitted_request_mut().template = changed.template;
         assert_eq!(
@@ -4534,10 +4910,9 @@ mod tests {
             per_element,
             crate::resource::LoopDirective::PerElement(_)
         ));
-        base.unadmitted_request_mut()
-            .template
-            .template_directives_mut()
-            .create_before_destroy = per_element;
+        let mut template = deferred_for_template_at(None, 0);
+        template.template_directives_mut().create_before_destroy = per_element;
+        base.unadmitted_request_mut().template = compiled_deferred_for_template(template).template;
         let mut unrequired = base.clone();
         assert!(
             unrequired
@@ -4663,16 +5038,14 @@ mod tests {
     fn deferred_ignore_changes_error_reports_materialized_template_address() {
         use crate::resource::{ParsedIgnorePath, ParsedIgnorePathSegment};
 
-        let mut effect = deferred_create_effect();
-        let Effect::DeferredCreate(payload) = &mut effect else {
-            unreachable!("fixture constructs DeferredCreate")
-        };
-        payload.template.template_directives_mut().ignore_changes =
-            vec![ParsedIgnorePath::new(vec![
+        let mut wire = serde_json::to_value(deferred_create_effect()).expect("serialize");
+        wire["DeferredCreate"]["template"]["template_resource"]["directives"]["ignore_changes"] =
+            serde_json::to_value(vec![ParsedIgnorePath::new(vec![
                 ParsedIgnorePathSegment::Attribute("missing".to_string()),
-            ])];
+            ])])
+            .unwrap();
 
-        let json = serde_json::to_string(&effect).expect("serialize");
+        let json = serde_json::to_string(&wire).expect("serialize");
         let saved = serde_json::from_str::<UnresolvedSavedEffect>(&json)
             .expect("deserialize unresolved saved effect");
         let mut schemas = crate::schema::SchemaRegistry::new();
