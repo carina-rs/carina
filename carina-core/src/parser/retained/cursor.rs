@@ -9,7 +9,8 @@ use super::{
 use crate::resource::SameContent;
 use crate::resource::knowledge::{Apply, Knowledge, PlanResolved};
 use crate::resource::{
-    BindingAddress, ParserPlaceholder, PlaceholderKind, RelativeBindingName, Value,
+    AbsoluteBindingAddress, BindingAddress, ParserPlaceholder, PlaceholderKind,
+    RelativeBindingName, Value,
 };
 use std::sync::{
     Arc,
@@ -1952,6 +1953,28 @@ impl<B: BindingAddress> AuthoredSlots<B> {
         }
     }
 }
+impl AuthoredSlots<AbsoluteBindingAddress> {
+    pub(crate) fn map_absolute_read_inputs(
+        &mut self,
+        map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
+    ) {
+        let Self {
+            // Judged slots are evidence keyed to the expansion environment, not addresses.
+            slots: _slots,
+            aliases: _aliases,
+            synthetic: _synthetic,
+            declaration: _declaration,
+            input_origin: _input_origin,
+            read_inputs,
+        } = self;
+        if let ReadInputs::Captured(inputs) = read_inputs {
+            for value in inputs.values_mut() {
+                value.map_absolute_bindings(map);
+            }
+        }
+    }
+}
+
 impl AuthoredSlots {
     pub(in crate::parser) fn insert(
         &mut self,
