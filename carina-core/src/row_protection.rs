@@ -13,9 +13,9 @@ use crate::parser::{DeferredForExpression, DeferredForTarget};
 use crate::provider::AppliedIdentifier;
 use crate::resource::{
     AbsoluteBindingAddress, Directives, LoopDirective, LoopSlot, ModuleSource, NoPlaceholder,
-    PersistedDestroyDependencies, PersistedDirectives, PreventDestroy, PreventDestroySource,
-    ProviderDirectiveSchema, ResolvedDependencies, ResolvedResourceId, Resource, SnapshotValue,
-    StateDestroyDependencies, decompose_binding_address,
+    PersistedDestroyDependencies, PreventDestroy, PreventDestroySource, ProviderDirectiveSchema,
+    ResolvedDependencies, ResolvedResourceId, Resource, SnapshotValue, StateDestroyDependencies,
+    decompose_binding_address,
 };
 use crate::schema::{SchemaKind, SchemaRegistry};
 use crate::state_row_configuration::{StateRowAddress, StateRowClaim};
@@ -172,6 +172,8 @@ pub struct DeclaredProtection {
     pub reason: DeclaredProtectionReason,
     row: ResolvedResourceId,
     recorded_protection: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternative_loops: Vec<ForDeclaration>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -348,7 +350,7 @@ impl DeclaredProtection {
         } else {
             explanation
         };
-        let remedy = if declaration.unknown_setting {
+        let mut remedy = if declaration.unknown_setting {
             unknown_remedy(declaration)
         } else {
             match context {
@@ -371,6 +373,21 @@ impl DeclaredProtection {
                 ProtectionContext::Destroy => format!("{opt_out} in the for body"),
             }
         };
+        if matches!(context, ProtectionContext::Destroy)
+            && matches!(
+                &self.reason,
+                DeclaredProtectionReason::PossibleLoopChild { .. }
+                    | DeclaredProtectionReason::FormerlyUnboundLoopChild { .. }
+            )
+        {
+            for alternative in &self.alternative_loops {
+                remedy.push_str(&format!(
+                    "; if the for at {}:{} created it instead, put `let` on that for and apply",
+                    alternative.file.as_deref().unwrap_or("<configuration>"),
+                    alternative.line,
+                ));
+            }
+        }
         format!(
             "Cannot delete {row}: {}: {explanation}. To continue: {remedy}.",
             declaration.description()
@@ -462,7 +479,7 @@ impl DeletableRow {
 pub struct DeclaredProtections {
     claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
     declarations: Vec<Declaration>,
-    moves: BTreeSet<ResolvedResourceId>,
+    represented_moves: BTreeSet<ResolvedResourceId>,
     // Keep alternatives: a recorded false only opts out of unknown settings.
     connected: BTreeMap<ResolvedResourceId, Vec<Declaration>>,
     loops: Vec<(ForDeclaration, Option<PreventDestroySource>)>,
@@ -602,13 +619,34 @@ impl DeclaredProtections {
                 }
             }
         }
+        // A move only stands for a row when its connected group reaches a
+        // declaration. A misspelled destination must not hide a possible child.
+        let mut pending: BTreeSet<_> = moves
+            .iter()
+            .flat_map(|edge| [edge.from().clone(), edge.to().clone()])
+            .collect();
+        let mut represented_moves = BTreeSet::new();
+        while let Some(address) = pending.pop_first() {
+            let group = connected_addresses(&address, moves);
+            let represented = group.iter().any(|address| {
+                declarations
+                    .iter()
+                    .any(|declaration| same_address(&declaration.id, address))
+                    || loops
+                        .iter()
+                        .any(|(declaration, _)| declaration.contains(address))
+            });
+            for address in group {
+                pending.remove(&address);
+                if represented {
+                    represented_moves.insert(address);
+                }
+            }
+        }
         Self {
             claims,
             declarations,
-            moves: moves
-                .iter()
-                .flat_map(|edge| [edge.from().clone(), edge.to().clone()])
-                .collect(),
+            represented_moves,
             connected,
             loops,
         }
@@ -630,7 +668,8 @@ impl DeclaredProtections {
     /// recorded binding, never the spelling of its identity.
     /// This describes declarations without state; `deletion_permit` also
     /// consults recorded per-element settings.
-    pub fn for_row(
+    #[cfg(test)]
+    pub(crate) fn for_row(
         &self,
         row: &ResolvedResourceId,
         binding: Option<&AbsoluteBindingAddress>,
@@ -649,6 +688,7 @@ impl DeclaredProtections {
             reason,
             row: row.clone(),
             recorded_protection: false,
+            alternative_loops: Vec::new(),
         };
         let exact = self
             .declarations
@@ -711,7 +751,10 @@ impl DeclaredProtections {
             .declarations
             .iter()
             .any(|declaration| same_address(&declaration.id, row))
-            || self.moves.iter().any(|address| same_address(address, row))
+            || self
+                .represented_moves
+                .iter()
+                .any(|address| same_address(address, row))
             || self
                 .loops
                 .iter()
@@ -737,19 +780,32 @@ impl DeclaredProtections {
                 }
                 DeferredForTarget::Bound(_) => continue,
             };
-            return Some(protect(*source, reason));
+            let mut protection = protect(*source, reason);
+            protection.alternative_loops = self
+                .loops
+                .iter()
+                .filter(|(candidate, source)| {
+                    source.is_none()
+                        && matches!(&candidate.target, DeferredForTarget::Unbound { .. })
+                        && candidate.same_kind(row)
+                        && candidate.same_module(row, binding)
+                })
+                .map(|(candidate, _)| candidate.clone())
+                .collect();
+            return Some(protection);
         }
         None
     }
 
     pub fn deletion_permit(
         &self,
-        row: &ResolvedResourceId,
-        binding: Option<&AbsoluteBindingAddress>,
-        recorded: &PersistedDirectives,
+        orphan: &Orphan,
         schemas: &SchemaRegistry,
     ) -> Result<DeletableRow, RowDeletionProtection> {
-        let claims = self.claims(&StateRowAddress::from_resolved(row.clone()));
+        let address = StateRowAddress::from_refresh_row(orphan);
+        let row = address.as_resolved();
+        let recorded = orphan.directives();
+        let claims = self.claims(&address);
         if let Some(source) = StateRowClaim::preferred(claims).and_then(StateRowClaim::protection) {
             return Err(RowDeletionProtection::Existing(source));
         }
@@ -760,9 +816,11 @@ impl DeclaredProtections {
                 &Directives::from(recorded),
             )
             .prevent_destroy_source();
-        if let Some(mut protection) =
-            self.for_row_with_recorded_setting(row, binding, recorded.prevent_destroy_setting())
-        {
+        if let Some(mut protection) = self.for_row_with_recorded_setting(
+            row,
+            orphan.binding_address(),
+            recorded.prevent_destroy_setting(),
+        ) {
             if let Some(source) = recorded_source
                 && !matches!(
                     &protection.reason,

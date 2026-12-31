@@ -2,7 +2,7 @@ use super::*;
 use crate::parser::{ForBinding, SourceSpan};
 use crate::resource::{
     CompositionCallPath, LegacyLoopAddress, LoopKind, LoopSource, ModuleInstanceScope,
-    UnboundLoopTemplate, Value, absolute_binding_address_for_test as binding,
+    PersistedDirectives, UnboundLoopTemplate, Value, absolute_binding_address_for_test as binding,
 };
 use std::path::Path;
 
@@ -39,12 +39,23 @@ fn template(
     instance: Option<&str>,
     setting: Option<bool>,
 ) -> DeferredForExpression {
+    template_at(bound, module, instance, setting, "main.crn", 7)
+}
+
+fn template_at(
+    bound: Option<&str>,
+    module: Option<&str>,
+    instance: Option<&str>,
+    setting: Option<bool>,
+    file: &str,
+    line: usize,
+) -> DeferredForExpression {
     let target = match bound {
         Some(name) => DeferredForTarget::bound(binding(name)).unwrap(),
         None => DeferredForTarget::Unbound {
             template: UnboundLoopTemplate::new(
                 LoopSource::authored(
-                    Path::new("main.crn"),
+                    Path::new(file),
                     SourceSpan::dummy(),
                     "for x in g.generated_strings",
                     LoopKind::For,
@@ -80,8 +91,8 @@ fn template(
         }
     });
     DeferredForExpression::new(
-        Some("main.crn".to_owned()),
-        7,
+        Some(file.to_owned()),
+        line,
         "for x in g.generated_strings".to_owned(),
         target,
         Value::root_resource_ref("g", "generated_strings", Vec::new()),
@@ -143,7 +154,20 @@ fn permit(
     recorded_binding: Option<&AbsoluteBindingAddress>,
     recorded: PersistedDirectives,
 ) -> Result<DeletableRow, RowDeletionProtection> {
-    protections.deletion_permit(row, recorded_binding, &recorded, &SchemaRegistry::new())
+    protections.deletion_permit(
+        &orphan(row, recorded_binding, &recorded),
+        &SchemaRegistry::new(),
+    )
+}
+
+fn orphan(
+    row: &ResolvedResourceId,
+    recorded_binding: Option<&AbsoluteBindingAddress>,
+    recorded: &PersistedDirectives,
+) -> Orphan {
+    let state = crate::resource::State::<NoPlaceholder>::existing(row.as_inner().clone(), [])
+        .with_identifier("stored-id");
+    Orphan::from_state(state, recorded_binding.cloned(), recorded.clone())
 }
 
 #[test]
@@ -272,7 +296,10 @@ fn recorded_protection_takes_precedence_over_all_loop_and_move_reasons() {
             ));
             assert_eq!(
                 judgement
-                    .deletion_permit(&row, recorded_binding.as_ref(), &recorded, &schemas)
+                    .deletion_permit(
+                        &orphan(&row, recorded_binding.as_ref(), &recorded),
+                        &schemas
+                    )
                     .unwrap_err(),
                 RowDeletionProtection::Existing(recorded_source),
             );
@@ -295,7 +322,7 @@ fn recorded_protection_takes_precedence_over_all_loop_and_move_reasons() {
             ));
             assert_eq!(
                 judgement
-                    .deletion_permit(&row, None, &recorded, &schemas)
+                    .deletion_permit(&orphan(&row, None, &recorded), &schemas)
                     .unwrap_err(),
                 RowDeletionProtection::Existing(recorded_source),
             );
@@ -626,9 +653,11 @@ fn deferred_move_destinations_resolve_defaults_and_explicit_opt_out() {
             &schemas,
         );
         let result = judgement.deletion_permit(
-            &id("old", None),
-            Some(&binding("old")),
-            &PersistedDirectives::default().with_prevent_destroy(false),
+            &orphan(
+                &id("old", None),
+                Some(&binding("old")),
+                &PersistedDirectives::default().with_prevent_destroy(false),
+            ),
             &schemas,
         );
         if setting.is_none() {
@@ -732,14 +761,6 @@ fn any_other_declaration_stands_for_the_row_even_without_protection() {
         );
         assert!(judgement.for_row(&id("old", None), None).is_none());
     }
-    let judgement = protections(
-        &[],
-        &[template(None, None, None, Some(true))],
-        &moves(&[("old", "new")]),
-        &SchemaRegistry::new(),
-    );
-    assert!(judgement.for_row(&id("old", Some("east")), None).is_none());
-    assert!(judgement.for_row(&id("new", Some("east")), None).is_none());
     let judgement = judge_configuration(
         &[],
         &[
@@ -748,6 +769,211 @@ fn any_other_declaration_stands_for_the_row_even_without_protection() {
         ],
     );
     assert!(judgement.for_row(&id("cs[0]", None), None).is_none());
+}
+
+#[test]
+fn an_undeclared_move_destination_does_not_hide_a_possible_loop_child() {
+    for (bound, destination) in [(Some("cs"), "cz[0]"), (None, "nothing")] {
+        let judgement = protections(
+            &[],
+            &[template(bound, None, None, Some(true))],
+            &moves(&[("old", destination)]),
+            &SchemaRegistry::new(),
+        );
+        for instance in [None, Some("east")] {
+            let row = id("old", instance);
+            let Err(RowDeletionProtection::Declared(protection)) =
+                permit(&judgement, &row, None, PersistedDirectives::default())
+            else {
+                panic!("an undeclared destination must not exempt {row} from loop protection");
+            };
+            assert!(matches!(
+                (bound, &protection.reason),
+                (None, DeclaredProtectionReason::PossibleLoopChild { .. })
+                    | (
+                        Some(_),
+                        DeclaredProtectionReason::FormerlyUnboundLoopChild { .. }
+                    )
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_move_chain_with_a_declared_end_represents_every_endpoint() {
+    for expanded in [false, true] {
+        for protected in [false, true] {
+            let resources = if expanded {
+                vec![resource("cs[0]", Some("east"), Some(protected))]
+            } else {
+                Vec::new()
+            };
+            let mut templates = vec![template(None, None, None, Some(true))];
+            if !expanded {
+                templates.push(template(Some("cs"), None, Some("east"), Some(protected)));
+            }
+            let judgement = protections(
+                &resources,
+                &templates,
+                &moves(&[("old", "middle"), ("middle", "cs[0]")]),
+                &SchemaRegistry::new(),
+            );
+            for name in ["old", "middle", "cs[0]"] {
+                let result = permit(
+                    &judgement,
+                    &id(name, None),
+                    None,
+                    PersistedDirectives::default(),
+                );
+                if protected {
+                    let Err(RowDeletionProtection::Declared(protection)) = result else {
+                        panic!("the declared end must protect {name}");
+                    };
+                    assert!(matches!(
+                        protection.reason,
+                        DeclaredProtectionReason::MoveConnected { .. }
+                    ));
+                } else {
+                    assert!(result.is_ok(), "{name}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_move_chain_without_any_declared_address_does_not_represent_its_rows() {
+    for bound in [None, Some("cs")] {
+        let judgement = protections(
+            &[resource("declared", None, Some(false))],
+            &[template(bound, None, None, Some(true))],
+            &moves(&[
+                ("old", "middle"),
+                ("middle", "nothing"),
+                ("other", "declared"),
+            ]),
+            &SchemaRegistry::new(),
+        );
+        for name in ["old", "middle", "nothing"] {
+            let Err(RowDeletionProtection::Declared(protection)) = permit(
+                &judgement,
+                &id(name, None),
+                None,
+                PersistedDirectives::default(),
+            ) else {
+                panic!("an unrelated declared group must not exempt {name}");
+            };
+            assert!(matches!(
+                (bound, &protection.reason),
+                (None, DeclaredProtectionReason::PossibleLoopChild { .. })
+                    | (
+                        Some(_),
+                        DeclaredProtectionReason::FormerlyUnboundLoopChild { .. }
+                    )
+            ));
+        }
+        assert!(
+            permit(
+                &judgement,
+                &id("other", None),
+                None,
+                PersistedDirectives::default()
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn an_unprotected_declared_move_destination_still_represents_the_source() {
+    let judgement = protections(
+        &[resource("new", None, Some(false))],
+        &[template(None, None, None, Some(true))],
+        &moves(&[("old", "new")]),
+        &SchemaRegistry::new(),
+    );
+    for name in ["old", "new"] {
+        assert!(judgement.for_row(&id(name, None), None).is_none());
+        assert!(
+            permit(
+                &judgement,
+                &id(name, None),
+                None,
+                PersistedDirectives::default()
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn deletion_permit_uses_the_orphans_recorded_binding_and_directives() {
+    let judgement = judge_configuration(&[], &[template(Some("cs"), None, None, Some(true))]);
+    let schemas = SchemaRegistry::new();
+    for (recorded_binding, recorded, expected) in [
+        (Some(binding("old")), PersistedDirectives::default(), None),
+        (
+            None,
+            PersistedDirectives::default(),
+            Some(PreventDestroySource::ExplicitDirective),
+        ),
+        (
+            Some(binding("old")),
+            PersistedDirectives::default().with_prevent_destroy(true),
+            Some(PreventDestroySource::ExplicitDirective),
+        ),
+    ] {
+        let state = crate::resource::State::<NoPlaceholder>::existing(
+            id("old", Some("east")).into_inner(),
+            [],
+        )
+        .with_identifier("old-id");
+        let orphan = Orphan::from_state(state, recorded_binding, recorded);
+        let result = judgement.deletion_permit(&orphan, &schemas);
+        match expected {
+            Some(source) => assert_eq!(result.unwrap_err().source(), source),
+            None => assert_eq!(result.unwrap().as_resolved(), &id("old", Some("east"))),
+        }
+    }
+}
+
+#[test]
+fn ambiguous_destroy_remedies_name_each_unprotected_unbound_loop_in_scope() {
+    for bound in [None, Some("m.cs")] {
+        for setting in [None, Some(false)] {
+            let judgement = judge_configuration(
+                &[],
+                &[
+                    template_at(bound, Some("m"), None, Some(true), "protected.crn", 7),
+                    template_at(None, Some("m"), None, setting, "other.crn", 19),
+                    template_at(None, Some("m"), None, setting, "third.crn", 23),
+                    template_at(None, Some("n"), None, setting, "outside.crn", 31),
+                    template_at(Some("m.zs"), Some("m"), None, setting, "bound.crn", 41),
+                    template_at(None, Some("m"), None, Some(true), "protected-too.crn", 53),
+                ],
+            );
+            let protection = judgement.for_row(&id("m.old", None), None).unwrap();
+            let destroy = protection.message(ProtectionContext::Destroy, Path::new("."));
+            for location in ["other.crn:19", "third.crn:23"] {
+                assert!(
+                    destroy.contains(&format!("if the for at {location} created it instead, put `let` on that for and apply")),
+                    "{destroy}",
+                );
+            }
+            for location in ["outside.crn:31", "bound.crn:41", "protected-too.crn:53"] {
+                assert!(!destroy.contains(location), "{destroy}");
+            }
+            let plan = protection.message(ProtectionContext::Plan, Path::new("."));
+            assert!(!plan.contains("created it instead"), "{plan}");
+            let json = serde_json::to_value(&protection).unwrap();
+            let decoded: DeclaredProtection = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, protection);
+            assert_eq!(
+                decoded.message(ProtectionContext::Destroy, Path::new(".")),
+                destroy
+            );
+        }
+    }
 }
 
 #[test]
@@ -850,9 +1076,11 @@ fn bound_template_defaults_protect_direct_and_formerly_unbound_children() {
         );
         for (name, recorded_binding) in [("cs[0]", Some(binding("cs[0]"))), ("old", None)] {
             let result = judgement.deletion_permit(
-                &id(name, None),
-                recorded_binding.as_ref(),
-                &PersistedDirectives::default().with_prevent_destroy(false),
+                &orphan(
+                    &id(name, None),
+                    recorded_binding.as_ref(),
+                    &PersistedDirectives::default().with_prevent_destroy(false),
+                ),
                 &schemas,
             );
             assert_eq!(
@@ -1091,7 +1319,7 @@ fn schema_default_messages_describe_the_default_and_restore_it_by_removing_the_o
             PersistedDirectives::default().with_prevent_destroy(false)
         };
         let Err(RowDeletionProtection::Declared(protection)) =
-            judgement.deletion_permit(&id("a", None), None, &directives, &schemas)
+            judgement.deletion_permit(&orphan(&id("a", None), None, &directives), &schemas)
         else {
             panic!("other-instance protection must retain its declaration diagnostic");
         };

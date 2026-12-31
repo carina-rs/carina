@@ -1627,12 +1627,7 @@ fn create_plan_parts(
                         continue;
                     }
                 };
-                let permit = match protections.deletion_permit(
-                    &ResolvedResourceId::new(id.clone()),
-                    orphan.binding_address(),
-                    orphan.directives(),
-                    registry,
-                ) {
+                let permit = match protections.deletion_permit(orphan, registry) {
                     Ok(permit) => permit,
                     Err(RowDeletionProtection::Declared(protection)) => {
                         plan.add_error(PlanError::new(

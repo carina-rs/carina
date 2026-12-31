@@ -668,7 +668,7 @@ validated_config.provider_plan())
             Ok(DeclaredProtections::force_delete(id.as_resolved()))
         } else {
             let orphan = row.refreshable().as_orphan();
-            row_configuration.deletion_permit(id, orphan.binding_address(), orphan.directives(), ctx.schemas())
+            row_configuration.deletion_permit(orphan, ctx.schemas())
         };
         match permit {
             Ok(permit) => rows_to_destroy.push((permit, row)),

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::deps::sort_resources_by_dependencies;
+use crate::differ::Orphan;
 use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
 use crate::effect::{Effect, EffectGeneration, ResolvedMovePairs};
 use crate::parser::ResolvedDeferredForPhase;
@@ -258,13 +259,10 @@ impl StateRowConfiguration {
 
     pub fn deletion_permit(
         &self,
-        address: &StateRowAddress,
-        binding: Option<&AbsoluteBindingAddress>,
-        recorded: &crate::resource::PersistedDirectives,
+        orphan: &Orphan,
         schemas: &SchemaRegistry,
     ) -> Result<DeletableRow, RowDeletionProtection> {
-        self.protections
-            .deletion_permit(address.as_resolved(), binding, recorded, schemas)
+        self.protections.deletion_permit(orphan, schemas)
     }
 
     pub(crate) fn delete_effect(
@@ -546,7 +544,8 @@ mod tests {
                             &SchemaRegistry::new(),
                         )
                         .unwrap();
-                        let protects_group = protected && instance.is_none();
+                        // #4936: group protection ignores provider instances; claims stay exact.
+                        let protects_group = protected;
                         let move_protection = |row| {
                             configuration.declared_protections().for_row(&id(row), None)
                                 .filter(|protection| matches!(protection.reason, crate::row_protection::DeclaredProtectionReason::MoveConnected { .. }))

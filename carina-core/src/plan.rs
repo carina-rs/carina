@@ -1769,7 +1769,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     /// Retain the generation's own snapshot alongside its delete endpoint.
     /// The snapshot is replacement input even when no display row exists yet.
-    pub fn add_delete(&mut self, old: DeferredReplaceDelete) {
+    pub(crate) fn add_delete(&mut self, old: DeferredReplaceDelete) {
         self.replacement_inputs.record_old(&old);
         self.add(old.to_delete_effect());
     }

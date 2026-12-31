@@ -199,10 +199,13 @@ mod tests {
 
     #[test]
     fn declaration_protection_counts_as_a_prevent_destroy_error() {
+        use carina_core::differ::Orphan;
         use carina_core::effect::{AddressedMoves, ResolvedMovePairs};
         use carina_core::parser::DeferredForExpression;
-        use carina_core::resource::{ResolvedResourceId, Resource};
-        use carina_core::row_protection::DeclaredProtections;
+        use carina_core::resource::{
+            Current, NoPlaceholder, PersistedDirectives, ResolvedResourceId, Resource, State,
+        };
+        use carina_core::row_protection::{DeclaredProtections, RowDeletionProtection};
         use carina_core::schema::SchemaRegistry;
 
         let mut declaration =
@@ -214,19 +217,29 @@ mod tests {
             &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
             &SchemaRegistry::new(),
         );
-        let protection = protections
-            .for_row(
-                &ResolvedResourceId::with_provider_identity(
+        let Current::Present(present) = Current::from_state(
+            State::<NoPlaceholder>::existing(
+                ResolvedResourceId::with_provider_identity(
                     "mock",
                     "test.resource",
                     "example",
                     None,
-                ),
-                None,
+                )
+                .into_inner(),
+                [],
             )
-            .unwrap();
+            .with_identifier("example-id"),
+        ) else {
+            panic!("the fixture must have a present persisted row");
+        };
+        let orphan = Orphan::present(present, None, PersistedDirectives::default());
+        let Err(RowDeletionProtection::Declared(protection)) =
+            protections.deletion_permit(&orphan, &SchemaRegistry::new())
+        else {
+            panic!("the declaration on east must protect the default-instance orphan");
+        };
         let plan = plan_with_errors(vec![error(PlanErrorKind::DeclaredPreventDestroy(
-            Box::new(protection),
+            protection,
         ))]);
         assert_eq!(
             abort_summary(crate::output_style::ColorMode::Plain, &plan),

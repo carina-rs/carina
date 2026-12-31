@@ -463,6 +463,10 @@ State does not tell which inner module it came from, so "same module" means the
 same outermost instance for such rows. A row left over from another module
 inside `o` therefore also stops the command, unless it is still declared.
 
+A `moved` block stands for a row only if something declares an address of its
+group. `destroy` accepts a block whose `to` nothing declares, so a mistyped `to`
+must not turn off the protection of the row at `from`.
+
 The provider instance is not compared in any of them. These rules only add
 protection. They never replace the protection recorded in state.
 

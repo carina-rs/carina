@@ -17,6 +17,7 @@ const DESTROY: &[&str] = &["destroy", ".", "--auto-approve"];
 const CACHED_DESTROY: &[&str] = &["destroy", ".", "--auto-approve", "--refresh=false"];
 const DESTROY_COMMANDS: &[&[&str]] = &[DESTROY, CACHED_DESTROY];
 const SOURCE: &str = "let g = mock.test.deferred_source { name = 'g' }\n";
+const MODULE_ARGUMENTS: &str = "arguments { marker: String = 'unused' }\n";
 
 #[derive(Clone, Copy)]
 enum Declaration {
@@ -232,6 +233,7 @@ impl Fixture {
         );
         // A sibling export also has to survive any refused operation.
         fixture.write("exports.crn", "exports { ready = true }\n");
+        // Init resolves imports, so every module file must exist before it runs.
         for (path, source) in files {
             fixture.write(path, source);
         }
@@ -374,15 +376,18 @@ impl Fixture {
     }
 
     fn assert_stopped_for_type(&self, args: &[&str], resource_type: &str) -> String {
-        let before = self.read("carina.state.json");
-        let mock_before = self.mock_objects();
         let state = self.state();
         let row = state
             .resources()
             .iter()
             .find(|row| row.resource_type() == resource_type)
             .expect(&self.label);
-        let address = row.id().to_string();
+        self.assert_stopped_for_address(args, row.id().to_string())
+    }
+
+    fn assert_stopped_for_address(&self, args: &[&str], address: String) -> String {
+        let before = self.read("carina.state.json");
+        let mock_before = self.mock_objects();
         let saving_plan = args.contains(&"--out");
         if saving_plan {
             assert!(
@@ -468,6 +473,9 @@ fn nested_loop_fixture(call: &str) -> Fixture {
                 "outer/main.crn",
                 "let inner = use { source = '../inner' }\nlet i = inner {}\n",
             ),
+            // Modules need a signature even when their calls have no arguments.
+            ("outer/arguments.crn", MODULE_ARGUMENTS),
+            ("inner/arguments.crn", MODULE_ARGUMENTS),
             ("inner/main.crn", &per_element_source(false, "g", None)),
         ],
         2,
@@ -529,9 +537,287 @@ fn a_protected_sibling_top_level_module_does_not_adopt_nested_anonymous_rows() {
     for destroy in DESTROY_COMMANDS {
         let fixture = nested_loop_fixture("let o = outer {}");
         fixture.write("inner/main.crn", SOURCE);
+        fixture.write("p/arguments.crn", MODULE_ARGUMENTS);
         fixture.write("p/main.crn", per_element_source(false, "p-g", Some("true")));
         fixture.write("main.crn", "let outer = use { source = './outer' }\nlet other = use { source = './p' }\nlet o = outer {}\nlet p = other {}\n");
         fixture.assert_deleted(destroy);
+    }
+}
+
+#[test]
+fn a_removed_nested_sibling_anonymous_row_is_protected_until_apply() {
+    const OUTER: &str = "let inner = use { source = '../inner' }\nlet i = inner {}\n";
+    for destroy in DESTROY_COMMANDS {
+        let fixture = nested_loop_fixture("let o = outer {}");
+        let initial = fixture.state();
+        let child_address = initial
+            .resources()
+            .iter()
+            .find(|row| row.resource_type() == "test.resource")
+            .expect(&fixture.label)
+            .id()
+            .to_string();
+        fixture.write("sibling/arguments.crn", MODULE_ARGUMENTS);
+        fixture.write(
+            "sibling/main.crn",
+            "mock.test.resource { name = 'sibling' }\n",
+        );
+        fixture.write(
+            "outer/main.crn",
+            format!("{OUTER}let sibling = use {{ source = '../sibling' }}\nlet j = sibling {{}}\n"),
+        );
+        fixture.assert_success(APPLY);
+        fixture.assert_managed_rows(3);
+        let before = fixture.state();
+        let sibling = before
+            .resources()
+            .iter()
+            .find(|row| !initial.resources().iter().any(|old| old.id() == row.id()))
+            .expect(&fixture.label);
+        assert_eq!(
+            sibling.resource_type(),
+            "test.resource",
+            "{}",
+            fixture.label
+        );
+        assert!(sibling.binding.is_none(), "{}", fixture.label);
+        assert!(
+            sibling.identity().as_str().starts_with("o."),
+            "{}",
+            fixture.label
+        );
+        assert_eq!(
+            sibling.directives().prevent_destroy_setting(),
+            PreventDestroy::Unspecified,
+            "{}: j must not record protection",
+            fixture.label,
+        );
+        let sibling_id = sibling.id();
+        let mut expected_objects = fixture.mock_objects();
+        expected_objects
+            .as_object_mut()
+            .expect(&fixture.label)
+            .remove(sibling.identifier().expect(&fixture.label).as_str())
+            .expect(&fixture.label);
+        fixture.write(
+            "inner/main.crn",
+            per_element_source(false, "g", Some("true")),
+        );
+
+        let declared = fixture.assert_stopped_for_address(destroy, child_address.clone());
+        let (_, protected) = declared
+            .split_once("Error: the following resources are protected from destruction:")
+            .expect(&declared);
+        assert!(protected.contains(&child_address), "{declared}");
+        assert!(
+            !protected.contains(&sibling_id.to_string()),
+            "j is still declared and must not be listed as protected: {declared}",
+        );
+        assert!(
+            declared.contains("Plan: 2 to destroy, 1 protected."),
+            "{declared}"
+        );
+
+        // Anonymous rows retain only o's scope, so the leftover could belong to i's for.
+        fixture.write("outer/main.crn", OUTER);
+        let removed = fixture.assert_stopped_for_address(destroy, sibling_id.to_string());
+        assert!(
+            removed.contains(&format!(
+                "Cannot delete {sibling_id} (provider instance `default`)"
+            )),
+            "{removed}",
+        );
+        assert!(
+            removed.contains("cannot tell whether the for created this resource"),
+            "{removed}"
+        );
+        assert!(removed.contains("may protect it"), "{removed}");
+        assert!(
+            removed.contains("one that nothing declares any more is deleted by that apply"),
+            "{removed}"
+        );
+        assert!(
+            removed.contains("Plan: 1 to destroy, 2 protected."),
+            "{removed}"
+        );
+
+        fixture.clear_operations();
+        fixture.assert_success(APPLY);
+        assert_eq!(
+            fixture.deletes(),
+            [format!("delete test.resource.{}", sibling.identity())],
+            "{}: apply must delete only j's leftover row",
+            fixture.label,
+        );
+        assert_eq!(
+            fixture.mock_objects(),
+            expected_objects,
+            "{}",
+            fixture.label
+        );
+        fixture.assert_managed_rows(2);
+        let after = fixture.state();
+        for old in initial.resources() {
+            let kept = after
+                .resources()
+                .iter()
+                .find(|row| row.id() == old.id())
+                .expect(&fixture.label);
+            assert_eq!(kept.identifier(), old.identifier(), "{}", fixture.label);
+            if kept.resource_type() == "test.resource" {
+                assert!(kept.binding.is_none(), "{}", fixture.label);
+                assert!(
+                    kept.directives().explicitly_prevents_destroy(),
+                    "{}",
+                    fixture.label
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn undeclared_move_destinations_do_not_exempt_unknown_loop_children_from_destroy_protection() {
+    for (bound, destination) in [(true, "cz[0]"), (false, "nothing")] {
+        for destroy in DESTROY_COMMANDS {
+            let before = UNKNOWN_CASES[1];
+            let fixture = before.seed(&format!(
+                "undeclared destination {destination}, {destroy:?}"
+            ));
+            let state = fixture.state();
+            let child = state
+                .resources()
+                .iter()
+                .find(|row| row.resource_type() == "test.resource")
+                .expect(&fixture.label);
+            assert!(child.binding.is_none(), "{}", fixture.label);
+            let after = Case {
+                declaration: Declaration::UnknownFor { bound },
+                ..before
+            };
+            after.configure(&fixture, false, Some(true));
+            fixture.write(
+                "moved.crn",
+                format!(
+                    "moved {{ from = mock.test.resource '{}' to = mock.test.resource '{destination}' }}\n",
+                    child.identity(),
+                ),
+            );
+
+            let state_before = fixture.read("carina.state.json");
+            let objects_before = fixture.mock_objects();
+            let (code, plan) = fixture.run(PLAN);
+            assert_eq!(code, Some(1), "{plan}");
+            assert!(plan.contains("Undeclared `moved.to` destination"), "{plan}");
+            assert!(plan.contains(destination), "{plan}");
+            assert!(fixture.deletes().is_empty(), "{plan}");
+            assert_eq!(fixture.read("carina.state.json"), state_before, "{plan}");
+            assert_eq!(fixture.mock_objects(), objects_before, "{plan}");
+
+            let text = fixture.assert_stopped_for_address(destroy, child.id().to_string());
+            assert!(
+                text.contains("cannot tell whether the for created this resource"),
+                "{text}",
+            );
+            assert!(text.contains("may protect it"), "{text}");
+            assert!(text.contains("Plan: 1 to destroy, 1 protected."), "{text}");
+            fixture.assert_managed_rows(2);
+        }
+    }
+}
+
+#[test]
+fn binding_the_other_unprotected_unknown_loop_removes_only_its_child_from_destroy_protection() {
+    const PROTECTED: &str =
+        "for (_, x) in g.generated_strings { mock.test.resource { name = 'protected' } }\n";
+    const OTHER: &str =
+        "for (_, x) in g.generated_strings { mock.test.resource { name = 'other' } }\n";
+    for protected_bound in [false, true] {
+        for destroy in DESTROY_COMMANDS {
+            let fixture = Fixture::new(
+                format!("two unknown loops, protected bound={protected_bound}, {destroy:?}"),
+                &format!("{SOURCE}{PROTECTED}{OTHER}"),
+                None,
+                3,
+            );
+            let original = fixture.state();
+            let objects = fixture.mock_objects();
+            let binding = if protected_bound { "let cs = " } else { "" };
+            let protected = PROTECTED.replace(
+                "name = 'protected'",
+                "name = 'protected' directives { prevent_destroy = true }",
+            );
+            fixture.write("main.crn", format!("{SOURCE}{binding}{protected}{OTHER}"));
+            let text = fixture.assert_stopped_for_type(destroy, "test.resource");
+            let (_, blocked) = text
+                .split_once("Error: the following resources are protected from destruction:")
+                .expect(&text);
+            for child in original
+                .resources()
+                .iter()
+                .filter(|row| row.resource_type() == "test.resource")
+            {
+                assert!(blocked.contains(&child.id().to_string()), "{text}");
+            }
+            assert!(text.contains("Plan: 1 to destroy, 2 protected."), "{text}");
+            assert!(text.contains("if the for at "), "{text}");
+            assert!(
+                text.contains("main.crn:3 created it instead, put `let` on that for and apply"),
+                "{text}",
+            );
+
+            fixture.write(
+                "main.crn",
+                format!("{SOURCE}{binding}{protected}let zs = {OTHER}"),
+            );
+            fixture.clear_operations();
+            fixture.assert_success(APPLY);
+            assert!(fixture.deletes().is_empty(), "{}", fixture.label);
+            assert_eq!(fixture.mock_objects(), objects, "{}", fixture.label);
+            fixture.assert_managed_rows(3);
+            let state = fixture.state();
+            for row in state.resources() {
+                assert!(
+                    original
+                        .resources()
+                        .iter()
+                        .any(|old| old.identifier() == row.identifier()),
+                    "{}: apply must preserve every provider object: {}",
+                    fixture.label,
+                    row.id(),
+                );
+            }
+            let protected_child = state
+                .resources()
+                .iter()
+                .find(|row| row.directives().explicitly_prevents_destroy())
+                .expect(&fixture.label);
+            let other_child = state
+                .resources()
+                .iter()
+                .find(|row| {
+                    row.binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.as_str() == "zs[0]")
+                })
+                .expect(&fixture.label);
+            assert!(
+                !other_child.directives().explicitly_prevents_destroy(),
+                "{}",
+                fixture.label
+            );
+            let text =
+                fixture.assert_stopped_for_address(destroy, protected_child.id().to_string());
+            let (_, blocked) = text
+                .split_once("Error: the following resources are protected from destruction:")
+                .expect(&text);
+            assert!(
+                blocked.contains(&protected_child.id().to_string()),
+                "{text}"
+            );
+            assert!(!blocked.contains(&other_child.id().to_string()), "{text}");
+            assert!(text.contains("Plan: 2 to destroy, 1 protected."), "{text}");
+        }
     }
 }
 
@@ -582,7 +868,7 @@ fn protected_deferred_move_destinations_stop_destroy_but_still_plan_and_apply_mo
             );
             assert!(plan.contains("0 to destroy"), "{plan}");
             // g is new: the move destination must remain deferred at plan.
-            assert!(plan.contains("N records after producer applies"), "{plan}");
+            assert!(plan.contains("(N records after g applies)"), "{plan}");
             fixture.assert_success(SAVED_PLAN);
             fixture.clear_operations();
             fixture.assert_success(APPLY);

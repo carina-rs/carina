@@ -170,7 +170,13 @@ as the same module. You can:
   protected and stays. One that nothing declares any more is deleted by that
   apply;
 - put `let` on the `for` and apply, with the same effect;
+- if another `for` without `let` created the resource, put `let` on that `for`
+  and apply;
 - remove `prevent_destroy` to allow the deletion.
+
+A `for` with `let` stops in the same way for resources that still have the name
+they got before you added the `let`. Run `carina apply` to move them to the new
+name.
 
 `carina plan` and `carina apply` stop under the same conditions when the change
 itself makes the list unknown, for example by replacing the resource the list

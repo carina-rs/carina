@@ -16660,12 +16660,7 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
         assert_eq!(row_id.as_resolved(), &id);
         assert_eq!(
             configuration
-                .deletion_permit(
-                    row_id,
-                    row.refreshable().as_orphan().binding_address(),
-                    row.refreshable().as_orphan().directives(),
-                    &schemas
-                )
+                .deletion_permit(row.refreshable().as_orphan(), &schemas)
                 .err()
                 .map(|protection| protection.source()),
             expected,
@@ -16686,6 +16681,7 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
 #[test]
 fn destroy_row_move_protection_adds_to_unprotected_claims_and_preserves_unclaimed_protection() {
     use carina_core::resource::PreventDestroySource::ExplicitDirective;
+    use carina_core::row_protection::{DeclaredProtectionReason, RowDeletionProtection};
 
     let schemas = SchemaRegistry::new();
     let id = |name| ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None);
@@ -16728,47 +16724,26 @@ fn destroy_row_move_protection_adds_to_unprotected_claims_and_preserves_unclaime
         .unwrap();
     assert_eq!(row.claims.len(), 1);
     assert!(row.claims[0].protection().is_none());
-    assert_eq!(
-        configuration
-            .declared_protections()
-            .for_row(&id("o2"), None)
-            .map(|protection| protection.source),
-        Some(ExplicitDirective)
-    );
-    assert_eq!(
-        configuration
-            .deletion_permit(
-                &StateRowAddress::from_refresh_row(row.refreshable().as_orphan()),
-                row.refreshable().as_orphan().binding_address(),
-                row.refreshable().as_orphan().directives(),
-                &schemas
-            )
-            .err()
-            .map(|protection| protection.source()),
-        Some(ExplicitDirective)
-    );
+    let Err(RowDeletionProtection::Declared(protection)) =
+        configuration.deletion_permit(row.refreshable().as_orphan(), &schemas)
+    else {
+        panic!("the move group must protect the unprotected claim");
+    };
+    assert_eq!(protection.source, ExplicitDirective);
+    assert!(matches!(
+        protection.reason,
+        DeclaredProtectionReason::MoveConnected { .. }
+    ));
     let (_, row) = rows
         .iter()
         .find(|(address, _)| address.as_resolved() == &id("recorded"))
         .unwrap();
     assert!(row.claims.is_empty());
-    assert!(
-        configuration
-            .declared_protections()
-            .for_row(&id("recorded"), None)
-            .is_none()
-    );
     assert_eq!(
         configuration
-            .deletion_permit(
-                &StateRowAddress::from_refresh_row(row.refreshable().as_orphan()),
-                row.refreshable().as_orphan().binding_address(),
-                row.refreshable().as_orphan().directives(),
-                &schemas
-            )
-            .err()
-            .map(|protection| protection.source()),
-        Some(ExplicitDirective)
+            .deletion_permit(row.refreshable().as_orphan(), &schemas)
+            .unwrap_err(),
+        RowDeletionProtection::Existing(ExplicitDirective)
     );
 }
 
