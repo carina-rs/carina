@@ -68,6 +68,7 @@ pub struct CommandInputs {
 
 struct InvocationState {
     inputs: CommandInputs,
+    mutation_log: carina_core::executor::MutationLog,
     warned_upstream: Mutex<HashSet<CanonicalPath>>,
     upstream_sources: Mutex<UpstreamSourceCache>,
     #[cfg(any(test, feature = "test-utils"))]
@@ -88,6 +89,7 @@ impl CommandRuntime {
             user_dirs,
             state: Arc::new(InvocationState {
                 inputs,
+                mutation_log: carina_core::executor::MutationLog::default(),
                 warned_upstream: Mutex::new(HashSet::new()),
                 upstream_sources: Mutex::new(HashMap::new()),
                 #[cfg(any(test, feature = "test-utils"))]
@@ -149,6 +151,9 @@ impl CommandRuntime {
     }
     pub fn color_mode(&self) -> ColorMode {
         self.state.inputs.color_mode
+    }
+    pub(crate) fn mutation_log(&self) -> &carina_core::executor::MutationLog {
+        &self.state.mutation_log
     }
     pub fn cursor(&self) -> &CursorState {
         &self.state.inputs.cursor

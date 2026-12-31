@@ -6,6 +6,110 @@ use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
 
+fn unchanged_dependencies(id: &ResourceId) -> CarriedDependencies {
+    let result: carina_core::executor::ExecutionResult =
+        carina_core::executor::ExecutionResult::empty();
+    result.carried_dependencies(&carina_core::plan::Plan::new(), id)
+}
+
+#[test]
+fn refreshed_dependencies_require_every_referencing_attribute_to_match() {
+    use carina_core::resource::{ApplyTimeUnknown, DeferredValue, StateDependencyKind as Kind};
+    let context =
+        carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let schemas = carina_core::schema::SchemaRegistry::new();
+    let parsed = carina_core::parser::parse_file(
+        "let a = mock.test.resource {}\nlet n = mock.test.resource {}\nlet d = mock.test.resource { comment = n.identifier extra = a.identifier directives { depends_on = [n] } }",
+        std::path::Path::new("test.crn"),
+        &context,
+    ).unwrap().into_expanded(&schemas, &context).unwrap();
+    let graph = carina_core::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+    let resource = graph
+        .resolve_resource(parsed.resources[2].clone(), &schemas)
+        .unwrap();
+    let a = ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+    let n = ResolvedResourceId::with_provider_identity("mock", "test.resource", "n", None);
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    let mut prior = ResourceState::try_applied("test.resource", "d", "mock", "d-id").unwrap();
+    prior.dependency_bindings = StateDestroyDependencies::from_test_dependencies([a.clone()]);
+    prior.directives.depends_on = prior.dependency_bindings.to_persisted();
+    for case in [
+        "matching",
+        "no-witness",
+        "different",
+        "missing",
+        "missing-desired",
+        "unknown",
+        "secret",
+        "provider-secret",
+    ] {
+        let mut attributes = IndexMap::from([
+            ("comment".into(), string("n-id")),
+            ("extra".into(), string("a-id")),
+        ]);
+        let mut material = attributes.clone();
+        match case {
+            "different" => {
+                material.insert("extra".into(), string("other"));
+            }
+            "missing" => {
+                material.shift_remove("extra");
+            }
+            "missing-desired" => {
+                attributes.shift_remove("extra");
+            }
+            "unknown" => {
+                attributes.insert(
+                    "extra".into(),
+                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                        PendingReRead::not_found(),
+                    ))),
+                );
+            }
+            "secret" | "provider-secret" => {
+                let secret = Value::Deferred(DeferredValue::Secret(
+                    carina_core::resource::SecretPayload::from_observation(string("a-id")),
+                ));
+                if case == "secret" {
+                    attributes.insert("extra".into(), secret);
+                } else {
+                    material.insert("extra".into(), secret);
+                }
+            }
+            _ => {}
+        }
+        let desired = FinalDesiredValues::for_test([(resource.id.clone(), attributes)]);
+        let provider: State =
+            State::existing(resource.id.clone(), material).with_identifier("d-id");
+        let row = ResourceState::from_provider_state_with_final_desired(
+            &resource,
+            &provider,
+            Some(&prior),
+            None,
+            RowBasis::Refreshed,
+            (case != "no-witness").then_some(&desired),
+            None,
+            &exact_comparison_context(),
+        )
+        .unwrap();
+        assert!(row.dependency_bindings.contains(&a), "{case}");
+        assert_eq!(
+            row.dependency_bindings.kind(&a),
+            Some(Kind::Value),
+            "{case}: legacy kinds are backfilled"
+        );
+        assert_eq!(
+            row.dependency_bindings.contains(&n),
+            case == "matching",
+            "{case}"
+        );
+        assert_eq!(
+            row.directives.depends_on, prior.directives.depends_on,
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn update_applied_identifier_changes_only_the_current_identifier_on_the_exact_route() {
     let mut row = ResourceState::try_applied("test.resource", "target", "mock", "old-id")
@@ -839,7 +943,7 @@ fn carried_reference_list_keeps_removal_provenance_across_alias_and_arn() {
             &fresh,
             Some(&prior),
             Some(schema.as_schema()),
-            RowBasis::Carried,
+            RowBasis::Carried(&unchanged_dependencies(&desired.id)),
             None,
         )
         .unwrap();
@@ -1640,7 +1744,7 @@ fn carried_rules_fixture(
         &fresh,
         Some(&prior),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("carried row");
@@ -3162,7 +3266,7 @@ fn test_from_provider_state_carry_prior_seeds_unrecorded_from_desired_without_pr
         &provider_state,
         Some(&existing),
         Some(&schema),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .unwrap();
@@ -3237,7 +3341,7 @@ fn test_from_provider_state_carry_prior_without_prior_seeds_from_desired() {
         &provider_state,
         None,
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .unwrap();
@@ -3274,7 +3378,7 @@ fn carried_without_existing_row_uses_read_basis_for_unmatched_list_elements() {
         &provider_state,
         None,
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .expect("carried row without prior state");
@@ -3378,7 +3482,7 @@ fn state_writer_carried_struct_and_top_level_removals_survive_reload() {
         &fresh,
         Some(&prior),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .unwrap();
@@ -3400,7 +3504,7 @@ fn state_writer_carried_struct_and_top_level_removals_survive_reload() {
         &fresh,
         Some(reloaded),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .unwrap();
@@ -3420,7 +3524,7 @@ fn state_writer_carried_struct_and_top_level_removals_survive_reload() {
         &gone,
         Some(&repeated),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .unwrap();
@@ -3473,7 +3577,10 @@ fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
         let mut read = fresh.clone();
         read.attributes
             .insert("settings".to_string(), list_rule(read_port, Some("old")));
-        for basis in [RowBasis::Applied(&accepted), RowBasis::Carried] {
+        for basis in [
+            RowBasis::Applied(&accepted),
+            RowBasis::Carried(&unchanged_dependencies(&desired.id)),
+        ] {
             let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
                 &resolved(&desired),
                 &read,
@@ -3581,7 +3688,7 @@ fn test_from_provider_state_carry_prior_records_partially_removed_authored_key_a
         &provider_state,
         Some(&existing),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .unwrap();
@@ -3638,7 +3745,7 @@ fn test_from_provider_state_carry_prior_records_removed_list_without_retaining_a
         &provider_state,
         Some(&existing),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .unwrap();
@@ -3681,7 +3788,7 @@ fn test_from_provider_state_carry_prior_drops_removed_key_absent_from_fresh_stat
         &provider_state,
         Some(&existing),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         None,
     )
     .unwrap();
@@ -3733,7 +3840,7 @@ fn carried_top_level_unrecorded_child_still_plans_its_removal() {
         &provider_state,
         Some(&prior),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("carried row");
@@ -3888,7 +3995,7 @@ fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
         &fresh,
         Some(&prior),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("secret hashes must not prevent ordinary unique pairing");
@@ -4008,7 +4115,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         &fresh,
         Some(&stale_marker),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("converged authored counts should clear stale pending removals");
@@ -4019,7 +4126,7 @@ fn carried_converged_duplicate_elements_stay_aligned_across_refresh() {
         &fresh,
         Some(&marker_refresh),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("a second refresh should remain converged");
@@ -4105,7 +4212,7 @@ fn carried_whole_value_keeps_remaining_pending_removal_after_partial_success() {
         &partially_updated,
         Some(&first_carried),
         None,
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("partial provider progress should remain carryable");
@@ -4196,7 +4303,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         &provider,
         Some(&prior),
         Some(&schema),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&removed.id)),
         None,
     )
     .expect("ambiguous removal should be carried");
@@ -4227,7 +4334,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         &provider,
         Some(&marker),
         Some(&schema),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&applied.id)),
         None,
     )
     .expect("re-added field should clear the pending removal on refresh");
@@ -4264,7 +4371,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         &differing_read,
         Some(&marker),
         Some(&schema),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&applied.id)),
         None,
     )
     .expect("a differing read should remain carryable");
@@ -4421,7 +4528,7 @@ fn carried_legacy_list_mixed_refresh_rebuilds_alignment_and_plans_clean() {
         &provider,
         Some(&prior),
         Some(&schema),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         None,
     )
     .expect("legacy row refresh");
@@ -8785,7 +8892,10 @@ fn previous_secret_hash_carried_imported_release_uses_only_final_desired() {
         resource.id.clone(),
         IndexMap::from([("computed".into(), public.clone())]),
     )]);
-    for basis in [RowBasis::Carried, RowBasis::Imported] {
+    for basis in [
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
+        RowBasis::Imported,
+    ] {
         for witness in [None, Some(&desired)] {
             let row = ResourceState::from_provider_state_with_final_desired(
                 &resource,
@@ -8945,7 +9055,10 @@ fn previous_secret_hash_is_kept_when_provider_omits_reference_or_call() {
             .remove(1);
         let provider: State =
             State::existing(resource.id.clone(), BTreeMap::new()).with_identifier("sink-id");
-        for basis in [RowBasis::Carried, RowBasis::Imported] {
+        for basis in [
+            RowBasis::Carried(&unchanged_dependencies(&resource.id)),
+            RowBasis::Imported,
+        ] {
             let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
                 &resource,
                 &provider,
@@ -12595,7 +12708,7 @@ fn previous_secret_hash_omitted_public_value_keeps_root_and_nested_hashes() {
             .unwrap()
             .with_attribute("computed", previous.as_json().clone());
         for basis in [
-            RowBasis::Carried,
+            RowBasis::Carried(&unchanged_dependencies(&resource.id)),
             RowBasis::Imported,
             RowBasis::Applied(&request),
         ] {
@@ -12698,7 +12811,7 @@ fn previous_secret_hash_carried_float_uses_fresh_plan_numeric_comparison() {
         &provider,
         Some(&previous),
         Some(schema.as_schema()),
-        RowBasis::Carried,
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         Some(&final_desired),
         None,
         &exact_comparison_context(),
@@ -12829,7 +12942,10 @@ fn previous_secret_hash_release_follows_fresh_plan_comparison() {
         .with_identifier("sink-id");
         let desired =
             FinalDesiredValues::for_test([(resource.id.clone(), resource.attributes.clone())]);
-        for basis in [RowBasis::Carried, RowBasis::Imported] {
+        for basis in [
+            RowBasis::Carried(&unchanged_dependencies(&resource.id)),
+            RowBasis::Imported,
+        ] {
             let row = ResourceState::from_provider_state_with_final_desired(
                 &resource,
                 &provider,
@@ -12988,7 +13104,10 @@ fn previous_secret_hash_release_empty_structs_follow_fresh_plan_comparison() {
             HashMap::from([("computed".into(), provider_value)]),
         )
         .with_identifier("sink-id");
-        for basis in [RowBasis::Carried, RowBasis::Imported] {
+        for basis in [
+            RowBasis::Carried(&unchanged_dependencies(&resource.id)),
+            RowBasis::Imported,
+        ] {
             let row = ResourceState::from_provider_state_with_final_desired(
                 &resource,
                 &provider,
@@ -13190,7 +13309,10 @@ fn previous_secret_hash_release_uses_prepared_final_comparison() {
     let previous = ResourceState::try_applied("test.resource", "sink", "mock", "sink-id")
         .unwrap()
         .with_attribute("computed", old.as_json().clone());
-    for basis in [RowBasis::Carried, RowBasis::Imported] {
+    for basis in [
+        RowBasis::Carried(&unchanged_dependencies(&resource.id)),
+        RowBasis::Imported,
+    ] {
         for (number, protected) in [(1.0, false), (2.0, true)] {
             let provider: State = State::existing(
                 resource.id.clone(),

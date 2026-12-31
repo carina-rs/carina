@@ -1231,6 +1231,22 @@ impl MockProvider {
         })
     }
 
+    fn panic_if_selected(&self, operation: PanicOperation, id: &ResourceId) {
+        if self
+            .behavior
+            .panic_for
+            .iter()
+            .any(|target| target.operation == operation && target.selector.matches(id))
+        {
+            let address = Self::resource_address(id)
+                .expect("matching panic selector requires a resource identity");
+            panic!(
+                "CARINA_MOCK_PANIC_FOR requested panic for {}:{address}",
+                operation.as_str(),
+            );
+        }
+    }
+
     fn update_fail_error_for(&self, id: &ResourceId) -> Option<ProviderError> {
         let target = self.behavior.update_fail_for.as_ref()?;
         let key = Self::resource_address(id)?;
@@ -1600,6 +1616,9 @@ impl MockProvider {
         {
             return Err(attempt.not_created(error));
         }
+
+        drop(state_guard);
+        self.panic_if_selected(PanicOperation::Create, &id);
 
         let mut state_attrs = persisted_values;
         Self::populate_generated_attribute_value(&id, &mut state_attrs);
@@ -2005,6 +2024,7 @@ impl Provider for MockProvider {
         let id = id.clone();
         let identifier = identifier.clone();
         Box::pin(async move {
+            self.panic_if_selected(PanicOperation::Read, &id);
             let recovery_answer = if let Some(answer) = self.behavior.recovery_read_answer {
                 let failed_updates = self.failed_updates.lock().map_err(|_| {
                     ProviderError::internal("mock failed-update tracking lock poisoned")
@@ -2083,6 +2103,7 @@ impl Provider for MockProvider {
                 _ => None,
             });
         Box::pin(async move {
+            self.panic_if_selected(PanicOperation::Read, &id);
             Ok(
                 match self
                     .read_attributes(&id, MockReadTarget::DataSource)
@@ -2393,6 +2414,9 @@ impl Provider for MockProvider {
                 .save(&states)
                 .map_err(|e| ProviderError::internal_caused_by("Failed to save state", e))?;
 
+            drop(state_guard);
+            self.panic_if_selected(PanicOperation::Update, &id);
+
             Self::strip_unobservable_nested_write_only(
                 attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
             );
@@ -2466,6 +2490,9 @@ impl Provider for MockProvider {
             state_guard
                 .save(&states)
                 .map_err(|e| ProviderError::internal_caused_by("Failed to save state", e))?;
+
+            drop(state_guard);
+            self.panic_if_selected(PanicOperation::Delete, &id);
 
             self.append_op_log_if_configured("delete", &id)?;
             Ok(())
@@ -2981,6 +3008,43 @@ mod tests {
             carina_core::resource::Current::CreateOutcomeUnknown(unknown) => {
                 panic!("resume fixture loaded as outcome unknown: {unknown:?}")
             }
+        }
+    }
+
+    #[test]
+    fn panic_control_matches_only_selected_operations_and_resource_addresses() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "selected", None);
+        let other = ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+        for selector in ["test.resource.selected", "mock.test.resource.selected", "*"] {
+            let environment = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_PANIC_FOR".to_owned(),
+                format!("update:{selector}").into(),
+            )]);
+            let provider = ConfiguredBuiltinMock::new(
+                decode_controls(&environment).unwrap().behavior,
+                MockScope::memory(),
+            )
+            .unbound_provider();
+            for operation in [
+                PanicOperation::Read,
+                PanicOperation::Create,
+                PanicOperation::Delete,
+            ] {
+                provider.panic_if_selected(operation, &id);
+            }
+            if selector != "*" {
+                provider.panic_if_selected(PanicOperation::Update, &other);
+            }
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                provider.panic_if_selected(PanicOperation::Update, &id);
+            }))
+            .expect_err("selected update must panic");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some("CARINA_MOCK_PANIC_FOR requested panic for update:test.resource.selected"),
+            );
         }
     }
 

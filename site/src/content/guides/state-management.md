@@ -38,18 +38,25 @@ and redacts secret values. Older rows without a record keep the earlier hint.
 
 Current and deposed `dependency_bindings` store complete managed resource IDs
 and a dependency kind: `Value`, `OrderOnlyThroughWait`, or `NotRecorded`.
-Dependencies decoded from v21/v22 or written by a saved-plan apply are
-`NotRecorded` and retain conservative ordering. A v23 file written without
-dependency kinds also reads as `NotRecorded`; current writes always include
-the kind. Unknown kind strings are rejected. Persisted `directives.depends_on`
+Dependencies decoded from v21/v22 have kind `NotRecorded` and retain conservative
+ordering. Saved plans also supply desired edges as `NotRecorded`; retained edges
+are merged using their recorded kinds. A v23 file written without dependency
+kinds also reads as `NotRecorded`; current writes always include the kind.
+Unknown kind strings are rejected. Persisted `directives.depends_on`
 stores addresses only, with no kind, because explicit dependencies only
 control ordering.
 
 An apply that changes something rewrites every state row in v23. An apply with
 no changes writes nothing, so it does not migrate the state file. Run
 `carina state refresh` to migrate in that case.
-A live apply records graph-derived dependency kinds; `carina state refresh`
-rewrites those kinds even when remote values have not changed. If a replacement
+A live apply records graph-derived dependency kinds for completed writes and
+unchanged rows. A row whose change failed or was skipped keeps its recorded
+edges, and adds desired edges only when its update was sent to the provider. A row
+that `moved` transfers into a `for` over a list known only during apply also keeps
+its recorded edges until a later apply updates it. `carina state refresh` retains recorded edges and fills
+in missing kinds on edges also present in the configuration. It adds desired value dependencies only
+when fresh provider values prove that every reference-bearing attribute matches
+the final desired value; explicit `depends_on` edges remain recorded. If a replacement
 is blocked by unrecorded wait dependencies, run `carina state refresh` to enable
 the new ordering before planning again. The saved-plan format is unchanged.
 

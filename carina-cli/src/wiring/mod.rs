@@ -5439,7 +5439,7 @@ pub fn normalize_state_with_ctx(
         .enable_all()
         .build()
         .expect("failed to build tokio runtime for normalize_state");
-    let mut router = ProviderRouter::new();
+    let mut router = ProviderRouter::with_mutation_log(ctx.runtime().mutation_log().clone());
     for factory in ctx.factories() {
         let implicit = provider_configs.provider_or_implicit(factory.name());
         let mut configs = provider_configs
@@ -5775,7 +5775,7 @@ async fn build_provider_router<C: ProviderConfigurations>(
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
     let color_mode = ctx.runtime().color_mode();
-    let mut router = ProviderRouter::new();
+    let mut router = ProviderRouter::with_mutation_log(ctx.runtime().mutation_log().clone());
 
     // Two-pass build so named instances can reuse the kind's factory.
     // Pass 1 handles every default instance (top-level `provider <kind>`
@@ -5823,20 +5823,26 @@ async fn build_provider_router<C: ProviderConfigurations>(
         progress_sink.line("Using mock provider".cyan(color_mode));
         router.add_provider(
             BUILTIN_PROVIDER_NAME.to_string(),
-            provider_mod::ProviderBoundary::initialize(&empty_construction(
-                builtin_mock,
-                &provider_mod::ProviderInstanceKey::new(BUILTIN_PROVIDER_NAME, None),
-                plan,
-            )?)
+            provider_mod::ProviderBoundary::initialize(
+                &empty_construction(
+                    builtin_mock,
+                    &provider_mod::ProviderInstanceKey::new(BUILTIN_PROVIDER_NAME, None),
+                    plan,
+                )?,
+                ctx.runtime().mutation_log(),
+            )
             .await?,
         );
         router.add_provider(
             String::new(),
-            provider_mod::ProviderBoundary::initialize(&empty_construction(
-                builtin_mock,
-                &provider_mod::ProviderInstanceKey::new("", None),
-                plan,
-            )?)
+            provider_mod::ProviderBoundary::initialize(
+                &empty_construction(
+                    builtin_mock,
+                    &provider_mod::ProviderInstanceKey::new("", None),
+                    plan,
+                )?,
+                ctx.runtime().mutation_log(),
+            )
             .await?,
         );
     }
@@ -5911,9 +5917,10 @@ async fn instantiate_provider_into_router(
         let construction = prepare_provider_construction(factory, provider_config, plan)?;
         let config = construction.session().configuration();
         let displayed_source = provider_config.source().or(inherited_source);
-        let provider = provider_mod::ProviderBoundary::initialize(&construction)
-            .await
-            .map_err(|e| e.for_provider(provider_config.name().to_string()))?;
+        let provider =
+            provider_mod::ProviderBoundary::initialize(&construction, ctx.runtime().mutation_log())
+                .await
+                .map_err(|e| e.for_provider(provider_config.name().to_string()))?;
         let announcement = if ctx.builtin_mock().is_some()
             && factory.name() == BUILTIN_PROVIDER_NAME
         {

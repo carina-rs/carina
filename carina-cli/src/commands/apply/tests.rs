@@ -4543,28 +4543,31 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
     let observer_factory = fixture.observer_factory();
     let cancel = fixture.cancel_token();
     let backend = carina_state::PublishedBackend::for_test(fixture.backend_handle(), &cancel);
-    let outcome = run_apply_from_plan_locked_owned(
+    let error = run_with_state_lock(
         fixture.runtime().color_mode(),
-        fixture.runtime().hooks(),
-        bound,
-        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        true,
-        backend.clone(),
-        StateLock::disabled_for_test(),
-        ApplyTarget::SavedPlan {
-            plan_file: &plan_path,
-            source_dir: tmp.path(),
-        },
-        &source,
-        cancel.clone(),
-        &observer_factory,
-        NonZeroUsize::new(1).unwrap(),
-    )
-    .await;
-    let error = finish_lock_command(
-        fixture.runtime().color_mode(),
+        fixture.runtime().mutation_log().clone(),
         FinalizationContext::new(&backend, tmp.path()),
-        outcome,
+        StateLock::disabled_for_test(),
+        async |lock| {
+            Box::pin(run_apply_from_plan_locked_owned(
+                fixture.runtime().color_mode(),
+                fixture.runtime().hooks(),
+                bound,
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                true,
+                backend.clone(),
+                lock,
+                ApplyTarget::SavedPlan {
+                    plan_file: &plan_path,
+                    source_dir: tmp.path(),
+                },
+                &source,
+                cancel.clone(),
+                &observer_factory,
+                NonZeroUsize::new(1).unwrap(),
+            ))
+            .await
+        },
     )
     .await
     .expect_err("unresolved provider configuration must not reach execution");

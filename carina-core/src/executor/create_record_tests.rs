@@ -29,9 +29,9 @@ async fn missing_one_create_record_does_not_reject_a_written_sibling_record() {
     )]);
     assert!(
         checkpoint
-            .commit(&document, |_| std::future::ready(Ok::<_, std::io::Error>(
-                StateWritten
-            )))
+            .commit(&document, None, |_| {
+                std::future::ready(Ok::<_, std::io::Error>(StateWritten))
+            })
             .await
             .is_err()
     );
@@ -982,7 +982,7 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
     let document = crate::test_utils::CreateRecordTestDocument::from_checkpoint(&failed);
     let expected_document = &document;
     let error = failed
-        .commit(&document, |document| {
+        .commit(&document, None, |document| {
             assert!(std::ptr::eq(document, expected_document));
             std::future::ready(Err::<StateWritten, _>(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1063,6 +1063,52 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn create_record_waiter_is_woken_after_covered_mutations_are_confirmed() {
+    struct CheckSavedOnWake(MutationLog);
+    impl futures::task::ArcWake for CheckSavedOnWake {
+        fn wake_by_ref(waker: &Arc<Self>) {
+            assert!(
+                waker.0.unsaved().is_empty(),
+                "the earlier change must be confirmed before the create waiter wakes"
+            );
+        }
+    }
+
+    let log = MutationLog::default();
+    log.append(MutationOperation::Update, make_resource("earlier", &[]).id)
+        .answered();
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    accumulator.settle(&log);
+    let waiting = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("waiting", &[]),
+        ))
+        .unwrap();
+    let (sink, mut receiver) = checkpoint_channel();
+    accumulator.publish_if_dirty(&sink);
+    let checkpoint = receiver.recv().await.unwrap();
+    let document = crate::test_utils::CreateRecordTestDocument::from_checkpoint(&checkpoint);
+    let waker = futures::task::waker(Arc::new(CheckSavedOnWake(log.clone())));
+    let waiting = waiting.wait();
+    tokio::pin!(waiting);
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert_eq!(log.unsaved().len(), 1);
+    checkpoint
+        .commit(&document, checkpoint.mutation_mark(), |_| {
+            std::future::ready(Ok::<_, std::io::Error>(StateWritten))
+        })
+        .await
+        .unwrap();
+    assert!(waiting.await.is_ok());
+    assert!(log.unsaved().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn create_record_commit_acknowledges_only_after_immutable_document_write() {
     let (sink, mut receiver) = checkpoint_channel();
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
@@ -1077,7 +1123,7 @@ async fn create_record_commit_acknowledges_only_after_immutable_document_write()
     let expected_document = &document;
     let write_started = std::cell::Cell::new(false);
     let release_write = Semaphore::new(0);
-    let commit = checkpoint.commit(&document, |document| {
+    let commit = checkpoint.commit(&document, None, |document| {
         assert!(std::ptr::eq(document, expected_document));
         write_started.set(true);
         async {
@@ -1655,7 +1701,7 @@ async fn reject_mismatched_written_record(written: WrittenRecord) {
     };
     let document = crate::test_utils::CreateRecordTestDocument::new(rows);
     let error = checkpoint
-        .commit(&document, |_| {
+        .commit(&document, None, |_| {
             std::future::ready(Ok::<_, std::io::Error>(StateWritten))
         })
         .await
