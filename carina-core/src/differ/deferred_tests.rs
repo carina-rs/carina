@@ -731,14 +731,8 @@ fn issue_4418_promote_renders_deferred_effect_identity() {
     );
     let mut plan = Plan::new();
     assert!(
-        promote_referenced_replaces_to_cbd(
-            &mut plan,
-            &mut pending,
-            &dependents,
-            &HashMap::new(),
-            &registry
-        )
-        .is_break()
+        promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &registry)
+            .is_break()
     );
     let message = plan.errors()[0]
         .display_with_project_dir(std::path::Path::new("."))

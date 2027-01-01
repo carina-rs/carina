@@ -7,7 +7,7 @@ use crate::{
         DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration,
         deps::UnresolvedResource,
     },
-    plan::{Plan, PlanError, PlanErrorKind},
+    plan::{CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind},
     planning_state::{PlanningCurrentKind, PlanningStateRows},
     provider::{LiftedSavedAttrs, NestedWriteOnlyRecord},
     resource::{
@@ -40,8 +40,13 @@ struct Reader {
     dependencies: BTreeSet<ResolvedResourceId>,
     unfinished: bool,
     ignored: ResolvedIgnoreChanges,
-    leaves: RowLeaves,
-    observed: bool,
+    observation: ReaderObservation,
+}
+
+enum ReaderObservation {
+    Present(RowLeaves),
+    Gone,
+    NotRead,
 }
 
 struct RowLeaf {
@@ -320,11 +325,19 @@ impl KeptObject {
         }
     }
 
-    pub(crate) fn conflict(&self) -> String {
+    pub(crate) fn conflict(&self, cause: &CreateBeforeDestroyError) -> String {
         let reason = self.reason();
-        let mut message = format!(
-            "cannot be created with the same name while the old object exists; it is kept because {reason}."
-        );
+        let mut message = match cause {
+            CreateBeforeDestroyError::UnchangedUniqueName(_) => format!(
+                "cannot be created with the same name while the old object exists; it is kept because {reason}."
+            ),
+            CreateBeforeDestroyError::ReplacementCannotCoexist(_) => format!(
+                "cannot be created while the old object exists: objects of this type cannot exist at the same time; it is kept because {reason}."
+            ),
+            CreateBeforeDestroyError::SchemaNotRegistered(error) => {
+                format!("cannot be created: {error}; the old object is kept because {reason}.")
+            }
+        };
         let mut unfinished = false;
         let mut ignored = false;
         for reader in &self.readers {
@@ -339,9 +352,15 @@ impl KeptObject {
             }
         }
         if ignored {
-            message.push_str(
-                " Give the new definition another name or `name_prefix`, or take the path out of `ignore_changes` and apply first.",
-            );
+            match cause {
+                CreateBeforeDestroyError::UnchangedUniqueName(_) => message.push_str(
+                    " Give the new definition another name or `name_prefix`, or take the path out of `ignore_changes` and apply first.",
+                ),
+                CreateBeforeDestroyError::ReplacementCannotCoexist(_)
+                | CreateBeforeDestroyError::SchemaNotRegistered(_) => message.push_str(
+                    " Take the path out of `ignore_changes` and apply first.",
+                ),
+            }
         }
         if unfinished {
             message
@@ -419,8 +438,10 @@ impl LiveReaders {
                 dependencies: row.dependency_bindings().iter().map(project).collect(),
                 unfinished,
                 ignored: resource.ignore_changes().clone(),
-                leaves: RowLeaves::default(),
-                observed: false,
+                observation: match observed.get(&resource.id) {
+                    Some(state) if !unfinished && !state.exists => ReaderObservation::Gone,
+                    _ => ReaderObservation::NotRead,
+                },
             };
             if !unfinished
                 && let Some(state) = observed.get(&resource.id).filter(|state| state.exists)
@@ -465,17 +486,17 @@ impl LiveReaders {
                         }
                     }
                 }
-                reader.observed = true;
-                reader.leaves = RowLeaves::new(
+                let mut leaves = RowLeaves::new(
                     &attributes,
                     saved.nested_write_only(saved_id),
                     schema,
                     resource,
                 );
-                for value in &mut reader.leaves.0 {
+                for value in &mut leaves.0 {
                     value.desired_dependencies =
                         desired_dependencies(resource, authored, &value.leaf, &bindings);
                 }
+                reader.observation = ReaderObservation::Present(leaves);
             }
             readers.push(reader);
         }
@@ -656,21 +677,21 @@ impl LiveReaders {
                 let usage = if reader.unfinished {
                     LiveReaderUsage::UnfinishedCreate
                 } else {
-                    let paths = if reader.observed {
-                        reader.leaves.retained_paths(
+                    let paths = match &reader.observation {
+                        ReaderObservation::Present(leaves) => leaves.retained_paths(
                             Some(&reader.ignored),
                             &deleted,
                             std::slice::from_ref(&object.strings),
-                        )
-                    } else {
-                        reader
+                        ),
+                        ReaderObservation::Gone => continue,
+                        ReaderObservation::NotRead => reader
                             .ignored
                             .iter()
                             .map(|path| LiveReaderPath {
                                 path: path.authored().to_string(),
                                 write_only: path.is_write_only(),
                             })
-                            .collect()
+                            .collect(),
                     };
                     if paths.is_empty() {
                         continue;
@@ -741,6 +762,7 @@ impl LiveReaders {
             let target = address(&id);
             let live = self.readers.iter().any(|reader| {
                 !deleted.contains(&address(&reader.id))
+                    && !matches!(reader.observation, ReaderObservation::Gone)
                     && reader.dependencies.contains(&target)
                     && (reader.unfinished || !reader.ignored.is_empty())
             });
@@ -789,8 +811,7 @@ impl LiveReaders {
                         readers: notice.readers,
                     },
                 ))
-            } else if !object.forgotten && !removed && matches!(check, UsedObjectCheck::SavedReplay)
-            {
+            } else if !object.forgotten && matches!(check, UsedObjectCheck::SavedReplay) {
                 Some(PlanErrorKind::SavedObjectStillUsed(notice))
             } else {
                 kept.0.push((object.key, notice));
@@ -1799,17 +1820,18 @@ mod tests {
                 &plan,
             );
             let reader = &readers.readers[0];
-            assert!(reader.leaves.0.iter().all(|value| value.desired_equal));
+            let ReaderObservation::Present(leaves) = &reader.observation else {
+                panic!("expected an observed reader")
+            };
+            assert!(leaves.0.iter().all(|value| value.desired_equal));
             let identifying = [IdentifyingStrings::new("old-id", &[], None)];
             assert!(
-                reader
-                    .leaves
+                leaves
                     .retained_paths(Some(&reader.ignored), &BTreeSet::new(), &identifying)
                     .is_empty()
             );
             assert!(
-                !reader
-                    .leaves
+                !leaves
                     .retained_paths(
                         Some(&reader.ignored),
                         &BTreeSet::from([r_id.clone()]),
@@ -2589,6 +2611,98 @@ mod tests {
     }
 
     #[test]
+    fn ignored_reader_observed_present_uses_only_matching_values() {
+        let schemas = schemas();
+        let r = ResolvedResource::resolve_raw_fixture(resource("r", &[]), &schemas).unwrap();
+        let e = resource("e", &["comment"]);
+        let rows = [row(
+            &e,
+            &r.resolved_id(),
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let desired = [
+            r,
+            ResolvedResource::resolve_raw_fixture(e.clone(), &schemas).unwrap(),
+        ];
+        let mut plan = Plan::new();
+        plan.add_delete(old_object(
+            "r",
+            "r-old",
+            EffectGeneration::Current,
+            "r",
+            None,
+        ));
+        for (value, expected) in [("r-old", 1), ("external", 0)] {
+            let observations = HashMap::from([(
+                e.id.clone(),
+                SnapshotState::existing(e.id.clone(), [("comment".into(), text(value))]),
+            )]);
+            for check in [UsedObjectCheck::Build, UsedObjectCheck::SavedReplay] {
+                let result = readers(&rows, &observations, &desired, &schemas, &plan)
+                    .decide(&plan, &schemas, check);
+                if expected == 1 && matches!(check, UsedObjectCheck::SavedReplay) {
+                    assert!(matches!(
+                        result.err().unwrap()[0].kind,
+                        PlanErrorKind::SavedObjectStillUsed(_)
+                    ));
+                } else {
+                    assert_eq!(result.unwrap().iter().count(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_reader_observed_gone_does_not_use_objects_or_require_delete_snapshots() {
+        let schemas = schemas();
+        let r = ResolvedResource::resolve_raw_fixture(resource("r", &[]), &schemas).unwrap();
+        let e = resource("e", &["comment"]);
+        let rows = [row(
+            &e,
+            &r.resolved_id(),
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(e.id.clone(), SnapshotState::not_found(e.id.clone()))]);
+        let desired = [
+            r,
+            ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
+        ];
+        for snapshot in [false, true] {
+            for current in [false, true] {
+                let old = old_object(
+                    "r",
+                    "r-old",
+                    if current {
+                        EffectGeneration::Current
+                    } else {
+                        EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique())
+                    },
+                    "r",
+                    None,
+                );
+                let mut plan = Plan::new();
+                if snapshot {
+                    plan.add_delete(old);
+                } else {
+                    plan.add(old.to_delete_effect());
+                }
+                for desired in [desired.as_slice(), &desired[1..]] {
+                    let evidence = readers(&rows, &observations, desired, &schemas, &plan);
+                    for check in [UsedObjectCheck::Build, UsedObjectCheck::SavedReplay] {
+                        assert!(evidence.decide(&plan, &schemas, check).unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ignored_reader_without_observation_fails_closed() {
         let schemas = schemas();
         let r = ResolvedResource::resolve_raw_fixture(resource("r", &[]), &schemas).unwrap();
@@ -2741,7 +2855,7 @@ mod tests {
             assert_eq!(failure.errors().len(), 1);
             assert!(matches!(
                 &failure.errors()[0].kind,
-                PlanErrorKind::KeptObjectNameConflict(_)
+                PlanErrorKind::KeptObjectNameConflict(..)
             ));
             let message = failure.errors()[0]
                 .display_with_project_dir(std::path::Path::new("."))
@@ -2750,6 +2864,139 @@ mod tests {
             assert!(message.contains("name_prefix"), "{message}");
             assert!(!message.contains("create_before_destroy"), "{message}");
         }
+    }
+
+    #[test]
+    fn conflicting_type_kept_object_advice_does_not_suggest_renaming() {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            ResourceSchema::new("Test")
+                .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
+                .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
+                .with_conflicting_replacement()
+                .validate()
+                .unwrap(),
+        );
+        let r = ResolvedResource::resolve_raw_fixture(
+            resource("r", &[]).with_attribute("name", text("new-name")),
+            &schemas,
+        )
+        .unwrap();
+        let e = resource("e", &["comment"]);
+        let pending = resource("pending", &[]);
+        let rows = [
+            row(
+                &e,
+                &r.resolved_id(),
+                PlanningCurrentKind::Applied,
+                StateDependencyKind::Value,
+            ),
+            row(
+                &pending,
+                &r.resolved_id(),
+                PlanningCurrentKind::CreateInFlight,
+                StateDependencyKind::Value,
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            e.id.clone(),
+            SnapshotState::existing(e.id.clone(), [("comment".into(), text("r-old"))]),
+        )]);
+        let desired = [
+            r.clone(),
+            ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
+            ResolvedResource::resolve_raw_fixture(pending, &schemas).unwrap(),
+        ];
+        let mut plan = Plan::new();
+        plan.add_delete(old_object(
+            "r",
+            "r-old",
+            EffectGeneration::Current,
+            "old-name",
+            None,
+        ));
+        plan.add(Effect::Create(r));
+        let evidence = readers(&rows, &observations, &desired, &schemas, &plan);
+        let failure = FinalizedPlan::new(plan)
+            .check_inputs_with_types(
+                &schemas,
+                &HashMap::new(),
+                &InputTypeContext::empty(),
+                &evidence,
+            )
+            .unwrap_err();
+        assert_eq!(failure.errors().len(), 1);
+        let message = failure.errors()[0]
+            .display_with_project_dir(std::path::Path::new("."))
+            .to_string();
+        for expected in [
+            "objects of this type cannot exist at the same time",
+            "mock.Test.e",
+            "mock.Test.pending",
+            "comment",
+            "out of `ignore_changes`",
+            "Restore the previous definition",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        for misleading in [
+            "same name",
+            "another name",
+            "name_prefix",
+            "create_before_destroy",
+        ] {
+            assert!(!message.contains(misleading), "{message}");
+        }
+    }
+
+    #[test]
+    fn saved_replay_rejects_used_delete_even_when_the_row_is_removed() {
+        let schemas = schemas();
+        let e = resource("e", &["comment"]);
+        let old = old_object(
+            "r",
+            "r-old",
+            EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique()),
+            "r",
+            None,
+        );
+        let rows = [row(
+            &e,
+            &old.id,
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            e.id.clone(),
+            SnapshotState::existing(e.id.clone(), [("comment".into(), text("r-old"))]),
+        )]);
+        let desired = [ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap()];
+        let mut plan = Plan::new();
+        plan.add(Effect::Remove { id: old.id.clone() });
+        plan.add_delete(old);
+        let evidence = readers(&rows, &observations, &desired, &schemas, &plan);
+        let built = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::Build)
+            .unwrap();
+        assert_eq!(built.iter().count(), 1);
+        assert_eq!(
+            built.iter().next().unwrap().1.disposition,
+            KeptObjectDisposition::Forgotten,
+        );
+        let errors = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::SavedReplay)
+            .err()
+            .unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(matches!(
+            errors[0].kind,
+            PlanErrorKind::SavedObjectStillUsed(_)
+        ));
     }
 
     #[test]
@@ -2886,6 +3133,112 @@ mod tests {
             );
             assert!(checked.kept_objects().is_empty());
         }
+    }
+
+    #[test]
+    fn saved_removed_row_may_forget_used_generation_after_other_owner_disappears() {
+        use crate::planning_state::{
+            PlanningDeposedRow, StatePlanEdits, validate_saved_plan_objects,
+        };
+        let schemas = schemas();
+        let old = old_object(
+            "r",
+            "r-old",
+            EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique()),
+            "r",
+            None,
+        );
+        let EffectGeneration::Deposed(key) = &old.generation else {
+            unreachable!()
+        };
+        let e = resource("e", &["comment"]);
+        let r = PlanningStateRow::from_persisted(
+            old.id.clone(),
+            None,
+            PlanningCurrentKind::None,
+            old.binding.clone(),
+            Default::default(),
+            Default::default(),
+            vec![PlanningDeposedRow::from_persisted(
+                key.clone(),
+                old.identifier.as_str().into(),
+                None,
+                Default::default(),
+                old.previous_attributes.clone(),
+            )],
+        );
+        let owner = PlanningStateRow::from_persisted(
+            ResolvedResourceId::new(resource("n", &[]).id),
+            Some(old.identifier.clone()),
+            PlanningCurrentKind::Applied,
+            None,
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        );
+        let reader = row(
+            &e,
+            &old.id,
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        );
+        let rows = [r.clone(), owner, reader.clone()].into_iter().collect();
+        let mut plan = Plan::new();
+        plan.add(Effect::Remove { id: old.id.clone() });
+        plan.add_deposed_rows(&rows, &[]);
+        assert_eq!(plan.abandoned_deposed_generations().count(), 1);
+        assert!(
+            plan.effects()
+                .iter()
+                .all(|effect| matches!(effect, Effect::Remove { .. }))
+        );
+        let wire: crate::plan::UnresolvedSavedPlan =
+            serde_json::from_value(serde_json::to_value(plan.to_snapshot()).unwrap()).unwrap();
+        validate_saved_plan_objects(&wire, &rows).unwrap();
+
+        let rows = [r, reader].into_iter().collect();
+        validate_saved_plan_objects(&wire, &rows).unwrap();
+        let replay = wire
+            .resolve_for_replay(&schemas)
+            .unwrap()
+            .rehydrate_desired(
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]),
+            )
+            .unwrap()
+            .admit(&schemas)
+            .unwrap();
+        let observations = HashMap::from([(
+            e.id.clone(),
+            SnapshotState::existing(e.id.clone(), [("comment".into(), text("r-old"))]),
+        )]);
+        let desired = [crate::resource::SavedResolvedResource::from(
+            ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
+        )];
+        let evidence = readers_for_saved(&rows, &observations, &desired, &schemas, &replay);
+        let checked = replay
+            .check_inputs_with_types(
+                &schemas,
+                &HashMap::new(),
+                &InputTypeContext::empty(),
+                &evidence,
+            )
+            .unwrap();
+        assert_eq!(checked.abandoned_deposed_generations().count(), 1);
+        assert!(
+            checked
+                .effects()
+                .iter()
+                .all(|effect| matches!(effect, Effect::Remove { .. }))
+        );
+        assert_eq!(checked.kept_objects().len(), 1);
+        assert!(
+            checked.kept_objects()[0]
+                .notice()
+                .contains("removed from state without deleting")
+        );
     }
 
     #[test]

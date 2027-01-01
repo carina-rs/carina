@@ -561,7 +561,8 @@ object.
 `plan` stops in these cases:
 
 - The new object needs the same unique name as the old one. Give it another name
-  or use `name_prefix`, or release the old object first.
+  or use `name_prefix`, or take the path out of `ignore_changes` and apply first.
+  With the same name, `plan` also stops after another tool has changed the value.
 - You remove the definition while an old object is still used.
 - You remove the definition of another resource that the old object uses.
 
@@ -571,3 +572,30 @@ object that nothing uses is deleted.
 
 The old object is also kept while the creation of a resource that may use it is
 not finished.
+
+A resource that an `import` block brings in counts only after the import is
+applied, because its values are read during `apply`. Here the old key is
+deleted, even though the real function still uses it:
+
+```crn
+import {
+  to = cloud.function.Function 'api'
+  id = 'api'
+}
+
+let key = cloud.crypto.Key {
+  name = 'key-2'   // was 'key-1', changed together with the import
+}
+
+let api = cloud.function.Function {
+  name    = 'api'
+  key_arn = key.arn
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+Apply the `import` alone first, while the name is still `key-1`. Then change
+the name and apply again. The old key is then kept.

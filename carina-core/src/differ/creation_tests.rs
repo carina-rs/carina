@@ -965,14 +965,8 @@ fn issue_4418_authored_create_first_promotion_keeps_required_by_absent() {
         &crate::data_source_value::DataSourceValues::empty(),
     );
     assert!(
-        promote_referenced_replaces_to_cbd(
-            &mut plan,
-            &mut pending,
-            &dependents,
-            &HashMap::new(),
-            &schemas()
-        )
-        .is_continue()
+        promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &schemas())
+            .is_continue()
     );
     let after = pending[&id].replacement.clone().into_request();
     assert!(
@@ -1069,14 +1063,8 @@ fn read_dependent_cbd_promotion(reads_at_apply: &[bool], deferred_consumer: bool
     // Recording comparison passes must retain the same read phases.
     let dependents = dependents.for_recording_run();
     assert!(
-        promote_referenced_replaces_to_cbd(
-            &mut plan,
-            &mut pending,
-            &dependents,
-            &HashMap::new(),
-            &schemas()
-        )
-        .is_continue()
+        promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &schemas())
+            .is_continue()
     );
     assert!(plan.errors().is_empty());
     pending[&producer_id].replacement.is_create_first()
@@ -1127,151 +1115,4 @@ fn issue_4418_authored_create_first_mark_keeps_required_by_absent() {
         "marking an admitted create-first replacement must be a no-op"
     );
     assert_eq!(serde_json::to_value(after).unwrap(), before);
-}
-
-#[test]
-fn cbd_promotion_ignores_only_existing_readers_whose_references_are_all_masked() {
-    use crate::resource::{ParsedIgnorePath, ParsedIgnorePathSegment};
-    use crate::schema::{AttributeType, ResourceSchema, StructField};
-    let mut registry = SchemaRegistry::new();
-    registry.insert(
-        "mock",
-        ResourceSchema::new("Bucket")
-            .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
-            .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
-            .attribute(
-                AttributeSchema::provider_populated("identifier", AttributeType::string()).build(),
-            )
-            .attribute(
-                AttributeSchema::optional(
-                    "config",
-                    AttributeType::struct_(
-                        "Config",
-                        vec![
-                            StructField::optional("ignored", AttributeType::string()).build(),
-                            StructField::optional("outside", AttributeType::string()).build(),
-                        ],
-                    ),
-                )
-                .build(),
-            )
-            .with_unique_name_attribute("name")
-            .validate()
-            .unwrap(),
-    );
-    for (nested, outside, explicit, exists, unknown, will_create, expected) in [
-        (false, false, false, true, false, false, false),
-        (true, false, false, true, false, false, false),
-        (true, true, false, true, false, false, true),
-        (false, false, true, true, false, false, true),
-        (false, false, false, false, false, false, true),
-        (false, false, false, true, true, false, true),
-        (false, false, false, true, false, true, true),
-    ] {
-        let producer = Resource::with_provider("mock", "Bucket", "producer", None)
-            .with_root_binding("producer")
-            .with_attribute("name", string("new"));
-        let reference = || Value::root_resource_ref("producer", "identifier", vec![]);
-        let mut consumer = Resource::with_provider("mock", "Bucket", "consumer", None)
-            .with_root_binding("consumer");
-        let attribute = if nested { "config" } else { "comment" };
-        let value = if nested {
-            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
-                ("ignored".into(), reference()),
-                (
-                    "outside".into(),
-                    if outside {
-                        reference()
-                    } else {
-                        string("literal")
-                    },
-                ),
-            ])))
-        } else if unknown {
-            string("folded-value")
-        } else {
-            reference()
-        };
-        consumer.attributes.insert(attribute.into(), value);
-        let mut path = vec![ParsedIgnorePathSegment::Attribute(attribute.into())];
-        if nested {
-            path.push(ParsedIgnorePathSegment::Attribute("ignored".into()));
-        }
-        consumer
-            .directives
-            .ignore_changes
-            .push(ParsedIgnorePath::new(path));
-        if explicit {
-            consumer.dependencies.depends_on = vec![producer.binding.clone().unwrap()].into();
-        }
-        if unknown {
-            consumer
-                .dependencies
-                .value_bindings
-                .insert(producer.binding.clone().unwrap());
-        }
-        let raw = [producer, consumer];
-        let graph = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&raw).unwrap();
-        let managed = raw
-            .into_iter()
-            .map(|resource| graph.resolve_resource(resource, &registry).unwrap())
-            .collect::<Vec<_>>();
-        let target = managed[0].resolved_id();
-        let mut old = delete(&managed[0]);
-        old.previous_attributes
-            .insert("name".into(), string("old").to_snapshot());
-        let group = ReplacementGroup {
-            replacement: resolve_replacement(
-                ReplacementRequest::new(
-                    managed[0].clone(),
-                    NonEmptyDeletes::try_new(vec![old]).unwrap(),
-                ),
-                &registry,
-            )
-            .unwrap(),
-            changed_create_only: ChangedCreateOnly::new(vec!["name".into()]).unwrap(),
-            cascade_ref_hints: Vec::new(),
-            consumer_updates: Default::default(),
-        };
-        let states = if exists {
-            HashMap::from([(
-                managed[1].id.clone(),
-                State::existing(
-                    managed[1].id.clone(),
-                    [("name".into(), string("consumer").to_snapshot())],
-                )
-                .with_identifier("consumer-id"),
-            )])
-        } else {
-            HashMap::new()
-        };
-        let current =
-            crate::resource::into_plan_input_current_map_from_states(states, &registry, &[]);
-        let sources = CascadeSource::from_resolved_provenance(&managed);
-        let dependents = CascadeDependents::new(
-            &sources,
-            Default::default(),
-            &crate::data_source_value::DataSourceValues::empty(),
-        );
-        let mut pending = HashMap::from([(target.clone(), group)]);
-        let mut plan = Plan::new();
-        if will_create {
-            plan.add(Effect::Create(managed[1].clone()));
-        }
-        assert!(
-            promote_referenced_replaces_to_cbd(
-                &mut plan,
-                &mut pending,
-                &dependents,
-                &current,
-                &registry,
-            )
-            .is_continue()
-        );
-        assert_eq!(
-            pending[&target].replacement.is_create_first(),
-            expected,
-            "nested={nested}, outside={outside}, explicit={explicit}, exists={exists}, unknown={unknown}, will_create={will_create}"
-        );
-    }
 }

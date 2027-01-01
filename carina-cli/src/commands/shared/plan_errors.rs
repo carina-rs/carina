@@ -55,7 +55,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::AttributeRemoval(_)
             | PlanErrorKind::RemovedResourceStillUsed(_)
-            | PlanErrorKind::KeptObjectNameConflict(_)
+            | PlanErrorKind::KeptObjectNameConflict(..)
             | PlanErrorKind::SavedObjectStillUsed(_)
             | PlanErrorKind::ForgottenObjectNoLongerUsed
             | PlanErrorKind::MissingDeleteSnapshot

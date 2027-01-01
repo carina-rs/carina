@@ -609,8 +609,8 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                 .iter()
                 .filter_map(|(id, current)| match current {
                     Current::Present(present) => Some((id, present.state())),
-                    Current::Absent(_)
-                    | Current::CreateInFlight(_)
+                    Current::Absent(absent) => Some((id, absent.state())),
+                    Current::CreateInFlight(_)
                     | Current::CreateOutcomeUnknown(_)
                     | Current::MissingIdentifier(_) => None,
                 }),

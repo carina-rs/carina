@@ -1,4 +1,4 @@
-//! Keep replaced objects until their ignored or unfinished readers release them (#4978, #4976).
+//! Keep replaced objects until their ignored or unfinished readers release them (#4978).
 
 use std::{fs, process::Command};
 
@@ -442,6 +442,114 @@ fn renamed_replacement_keeps_old_object() {
 }
 
 #[test]
+fn failed_kept_replacement_keeps_old_object_after_plain_apply_retry() {
+    let s = Scenario::base("32/create failure and retry");
+    let (r, e) = (s.row("r"), s.row("e"));
+    s.write("main.crn", configuration("r2", "k2", true));
+    let text = s.run_env(
+        APPLY,
+        &[("CARINA_MOCK_CREATE_FAIL_FOR", "test.resource.r")],
+        1,
+    );
+    mentions(&text, &["CARINA_MOCK_CREATE_FAIL_FOR"]);
+    s.mutations_are(&[]);
+    s.objects_are(&[identifier(&r), identifier(&e)]);
+    s.run(APPLY, 0);
+    s.mutations_are(&["create test.resource.r"]);
+    s.base_kept(&r, &e);
+}
+
+#[test]
+fn imported_resource_replacement_keeps_old_object() {
+    let s = Scenario::new("32/imported", &configuration("r", "k1", true));
+    s.write(
+        MOCK,
+        json!({"version": 3, "states": {"imported-r": {
+            "name": "r", "identifier": "imported-r", "replacement_key": "k1"
+        }}})
+        .to_string(),
+    );
+    s.write(
+        "imports.crn",
+        "import { to = mock.test.resource 'r' id = 'imported-r' }\n",
+    );
+    s.run(APPLY, 0);
+    let (r, e) = (s.row("r"), s.row("e"));
+    assert_eq!(identifier(&r), "imported-r");
+    assert_eq!(s.actual("e")["comment"], "imported-r");
+    s.write("imports.crn", "");
+    s.write("main.crn", configuration("r2", "k2", true));
+    let text = s.unchanged(PLAN, 0);
+    kept_line(&text, "r", "e", "comment");
+    s.run(APPLY, 0);
+    s.mutations_are(&["create test.resource.r"]);
+    s.base_kept(&r, &e);
+}
+
+#[test]
+fn gone_ignored_reader_allows_removing_its_producer_definition() {
+    for saved in [false, true] {
+        let s = Scenario::base("gone reader/remove producer");
+        let e = s.row("e");
+        let mut mock = s.json(MOCK);
+        assert!(
+            mock["states"]
+                .as_object_mut()
+                .unwrap()
+                .remove(identifier(&e))
+                .is_some()
+        );
+        s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+        s.write(
+            "main.crn",
+            resource(
+                "e",
+                "e",
+                "comment = 'literal' directives { ignore_changes = [comment] }",
+            ),
+        );
+        s.unchanged(&["plan", ".", "--refresh=false"], 1);
+        let text = s.unchanged(SAVE, 0);
+        mentions(&text, &["1 to add", "1 to destroy"]);
+        s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
+        s.mutations_are(&["create test.resource.e", "delete test.resource.r"]);
+        s.objects_are(&[identifier(&s.row("e"))]);
+        assert_eq!(s.actual("e")["comment"], "literal");
+        assert_eq!(s.rows().len(), 1);
+    }
+}
+
+#[test]
+fn gone_ignored_reader_does_not_keep_replaced_producer() {
+    for saved in [false, true] {
+        let s = Scenario::base("gone reader/replace producer");
+        let (r, e) = (s.row("r"), s.row("e"));
+        let mut mock = s.json(MOCK);
+        assert!(
+            mock["states"]
+                .as_object_mut()
+                .unwrap()
+                .remove(identifier(&e))
+                .is_some()
+        );
+        s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+        s.write("main.crn", configuration("r2", "k2", true));
+        let text = s.unchanged(SAVE, 0);
+        assert!(!text.contains("kept"), "{text}");
+        s.saved_deletes_are(&[identifier(&r)]);
+        let text = s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
+        assert!(!text.contains("kept"), "{text}");
+        s.mutations_are(&[
+            "create test.resource.r",
+            "create test.resource.e",
+            "delete test.resource.r",
+        ]);
+        s.released(&r);
+        assert_eq!(s.actual("e")["comment"], s.actual("r")["identifier"]);
+    }
+}
+
+#[test]
 fn kept_replacement_no_changes_preserves_serial() {
     // Row 32, next plan.
     let (s, r) = Scenario::kept("32/no-op");
@@ -550,27 +658,6 @@ fn saved_cleanup_plan_rejects_reacquired_old_value() {
 }
 
 #[test]
-fn saved_same_name_replacement_rejects_reacquired_old_value() {
-    // Row 34, saved plan.
-    let s = Scenario::base("34/saved");
-    let r = s.row("r");
-    s.external("e", "comment", json!("ext"));
-    s.write("main.crn", configuration("r", "k2", true));
-    s.unchanged(SAVE, 0);
-    s.saved_deletes_are(&[identifier(&r)]);
-    assert_eq!(s.saved_effects("Create").len(), 1);
-    assert!(s.saved_effects("Update").is_empty());
-    s.external(
-        "e",
-        "comment",
-        r["current"]["attributes"]["identifier"].clone(),
-    );
-    let text = s.unchanged(SAVED_APPLY, 1);
-    assert_eq!(s.row("r"), r);
-    used_again_error(&text);
-}
-
-#[test]
 fn same_name_replacement_reports_live_ignored_reader() {
     // Row 30.
     let s = Scenario::base("30");
@@ -580,28 +667,166 @@ fn same_name_replacement_reports_live_ignored_reader() {
 }
 
 #[test]
-fn same_name_replacement_after_external_release_deletes_before_create() {
-    // Row 34.
+fn ignored_reference_forms_preserve_replacement_safety_and_order() {
+    for (label, expression, prelude, module, kept, initial_literal) in [
+        ("upper", "upper(r.identifier)", "", false, false, None),
+        (
+            "joined interpolation",
+            "\"p${r.identifier}q\"",
+            "",
+            false,
+            false,
+            None,
+        ),
+        ("ordinary attribute", "r.comment", "", false, false, None),
+        (
+            "separated interpolation",
+            "\"p/${r.identifier}/q\"",
+            "",
+            false,
+            true,
+            None,
+        ),
+        ("unique name", "r.name", "", false, true, None),
+        ("identifier", "r.identifier", "", false, true, None),
+        (
+            "let alias",
+            "v",
+            "let v = r.identifier\n",
+            false,
+            true,
+            None,
+        ),
+        ("module argument", "v", "", true, true, None),
+        (
+            "unrecorded dependency",
+            "r.identifier",
+            "",
+            false,
+            false,
+            Some("'r-id'"),
+        ),
+    ] {
+        for renamed in [false, true] {
+            let s = Scenario::new(&format!("{label}, renamed={renamed}"), "");
+            let dependent = if module {
+                fs::create_dir(s.temp.path().join("mod")).unwrap();
+                s.write(
+                    "mod/main.crn",
+                    "arguments { v: String }\nlet e = mock.test.resource {\n\
+                     name = 'e' comment = v directives { ignore_changes = [comment] }\n}\n",
+                );
+                "let module = use { source = './mod' }\nlet m = module { v = r.identifier }\n"
+                    .to_owned()
+            } else {
+                format!(
+                    "{prelude}let e = mock.test.resource {{ name = 'e' comment = {expression}\n\
+                     directives {{ ignore_changes = [comment] }} }}\n"
+                )
+            };
+            let configuration = |name, key, comment| {
+                producer("r", name, key, &format!("comment = '{comment}'")) + &dependent
+            };
+            let initial = if let Some(literal) = initial_literal {
+                // Add the ignored reference with the replacement, without a recorded edge.
+                producer("r", "r", "k1", "comment = 'old-comment'")
+                    + &resource("e", "e", &format!("comment = {literal}"))
+            } else {
+                configuration("r", "k1", "old-comment")
+            };
+            s.write("main.crn", initial);
+            s.run(APPLY, 0);
+            let reader = if module { "m.e" } else { "e" };
+            let (old, e, actual_e) = (s.row("r"), s.row(reader), s.actual(reader));
+            if initial_literal.is_some() {
+                s.edges_are(reader, &[]);
+                assert_eq!(
+                    actual_e["comment"],
+                    old["current"]["attributes"]["identifier"]
+                );
+            }
+            s.write(
+                "main.crn",
+                configuration(if renamed { "r2" } else { "r" }, "k2", "new-comment"),
+            );
+            if !renamed {
+                for args in [PLAN, APPLY, SAVE] {
+                    let text = s.unchanged(args, 1);
+                    name_conflict_error(&text);
+                    mentions(&text, &["mock.test.resource.r"]);
+                    if initial_literal.is_some() {
+                        mentions(&text, &["must be replaced before it is deleted"]);
+                    }
+                }
+                assert!(!s.temp.path().join("f.plan").exists());
+                s.objects_are(&[identifier(&old), identifier(&e)]);
+            } else {
+                s.unchanged(PLAN, 0);
+                s.run(APPLY, 0);
+                if kept {
+                    s.mutations_are(&["create test.resource.r"]);
+                    s.deposed_is("r", &old);
+                    s.objects_are(&[identifier(&old), identifier(&s.row("r")), identifier(&e)]);
+                } else {
+                    // Transformed, non-identifying or unrecorded references remain outside matching.
+                    assert_eq!(
+                        s.mutations(),
+                        ["create test.resource.r", "delete test.resource.r"],
+                        "{}",
+                        s.label,
+                    );
+                    s.released(&old);
+                }
+            }
+            assert_eq!(s.actual(reader), actual_e, "{}", s.label);
+            assert_eq!(identifier(&s.row(reader)), identifier(&e));
+        }
+    }
+}
+
+#[test]
+fn same_name_replacement_after_external_release_still_requires_create_before_destroy() {
+    // Row 34: carina#4976 will relax this create-before-destroy requirement.
     let s = Scenario::base("34");
     let old = s.row("r");
     s.external("e", "comment", json!("ext"));
     let (e, actual_e) = (s.row("e"), s.actual("e"));
     s.write("main.crn", configuration("r", "k2", true));
-    let text = s.unchanged(PLAN, 0);
-    s.run(APPLY, 0);
-    assert_eq!(
-        s.mutations(),
-        ["delete test.resource.r", "create test.resource.r"]
-    );
-    s.released(&old);
-    assert_eq!(s.actual("r")["name"], "r");
-    assert_eq!(identifier(&s.row("e")), identifier(&e));
-    assert_eq!(s.row("e")["current"]["attributes"]["comment"], "ext");
+    for args in [PLAN, APPLY, SAVE] {
+        let text = s.unchanged(args, 1);
+        mentions(
+            &text,
+            &[
+                "mock.test.resource.r",
+                "mock.test.resource.e",
+                "must be replaced before it is deleted (create before destroy)",
+            ],
+        );
+        name_conflict_error(&text);
+    }
+    assert_eq!(s.row("r"), old);
+    assert_eq!(s.row("e"), e);
     assert_eq!(s.actual("e"), actual_e);
-    mentions(
-        &text,
-        &["0 to add", "0 to change", "1 to replace", "0 to destroy"],
-    );
+    s.objects_are(&[identifier(&old), identifier(&e)]);
+    assert!(!s.temp.path().join("f.plan").exists());
+}
+
+#[test]
+fn same_name_replacement_after_external_release_still_stops_for_upper() {
+    let configuration = |key| {
+        producer("r", "r", key, "")
+            + &resource(
+                "e",
+                "e",
+                "comment = upper(r.identifier) directives { ignore_changes = [comment] }",
+            )
+    };
+    let s = Scenario::applied("34/upper", &configuration("k1"));
+    s.external("e", "comment", json!("ext"));
+    s.write("main.crn", configuration("k2"));
+    let text = s.unchanged(PLAN, 1);
+    mentions(&text, &["must be replaced before it is deleted"]);
+    s.unchanged(APPLY, 1);
 }
 
 #[test]
@@ -1175,6 +1400,29 @@ fn saved_removed_row_rejects_released_ownerless_generation() {
         &text,
         &["mock.test.resource.r", "no current owner", "new plan"],
     );
+    s.deposed_is("r", &old);
+    assert!(!s.rows().iter().any(|row| row["identity"] == "n"));
+}
+
+#[test]
+fn saved_removed_row_rejects_reacquired_old_value_before_any_write() {
+    let (s, old) = Scenario::kept("32/removed saved used again");
+    s.external("e", "comment", json!("ext"));
+    s.write("main.crn", removed_configuration());
+    let text = s.unchanged(SAVE, 0);
+    s.saved_deletes_are(&[identifier(&old)]);
+    assert_eq!(s.saved_effects("Remove").len(), 1);
+    assert!(
+        !text.contains("removed from state without deleting it"),
+        "{text}"
+    );
+    s.external(
+        "e",
+        "comment",
+        old["current"]["attributes"]["identifier"].clone(),
+    );
+    let text = s.unchanged(SAVED_APPLY, 1);
+    used_again_error(&text);
     s.deposed_is("r", &old);
     assert!(!s.rows().iter().any(|row| row["identity"] == "n"));
 }

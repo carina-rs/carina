@@ -356,7 +356,7 @@ pub enum PlanErrorKind {
     #[serde(skip)]
     RemovedResourceStillUsed(crate::live_readers::RemovedResourceUse),
     #[serde(skip)]
-    KeptObjectNameConflict(crate::live_readers::KeptObject),
+    KeptObjectNameConflict(crate::live_readers::KeptObject, CreateBeforeDestroyError),
     #[serde(skip)]
     SavedObjectStillUsed(crate::live_readers::KeptObject),
     #[serde(skip)]
@@ -911,7 +911,7 @@ impl PlanErrorKind {
             self,
             Self::InputRule { .. }
                 | Self::RemovedResourceStillUsed(_)
-                | Self::KeptObjectNameConflict(_)
+                | Self::KeptObjectNameConflict(..)
                 | Self::SavedObjectStillUsed(_)
                 | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
@@ -954,7 +954,7 @@ impl PlanErrorKind {
             Self::RemovedResourceStillUsed(usage) => {
                 fmt_removed_resource_use(f, usage, project_dir)
             }
-            Self::KeptObjectNameConflict(object) => f.write_str(&object.conflict()),
+            Self::KeptObjectNameConflict(object, cause) => f.write_str(&object.conflict(cause)),
             Self::SavedObjectStillUsed(object) => write!(
                 f,
                 "the old object of `{}` is used again since the plan was saved, because {}; create a new plan",
@@ -1192,7 +1192,7 @@ impl PlanError {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }
             kind @ (PlanErrorKind::UnchangedUniqueName(_)
-            | PlanErrorKind::KeptObjectNameConflict(_)) => {
+            | PlanErrorKind::KeptObjectNameConflict(..)) => {
                 write!(f, "{} ", self.resource_id)?;
                 kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
@@ -2981,7 +2981,17 @@ mod tests {
             disposition: crate::live_readers::KeptObjectDisposition::Kept,
         };
         for (kind, separator) in [
-            (PlanErrorKind::KeptObjectNameConflict(object.clone()), " "),
+            (
+                PlanErrorKind::KeptObjectNameConflict(
+                    object.clone(),
+                    UnchangedUniqueNameError {
+                        attribute: "name".into(),
+                        value: "r".into(),
+                    }
+                    .into(),
+                ),
+                " ",
+            ),
             (PlanErrorKind::SavedObjectStillUsed(object), ": "),
             (PlanErrorKind::ForgottenObjectNoLongerUsed, ": "),
         ] {

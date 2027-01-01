@@ -578,7 +578,7 @@ impl ReplacementAdmissionError {
 
     pub(crate) fn into_plan_error(self) -> crate::plan::PlanError {
         let kind = if let Some(kept) = self.kept {
-            crate::plan::PlanErrorKind::KeptObjectNameConflict(*kept)
+            crate::plan::PlanErrorKind::KeptObjectNameConflict(*kept, self.cause)
         } else {
             match self.required_by {
                 Some(dependents) => {
