@@ -595,6 +595,35 @@ fn fmt_issued_names(
     Ok(())
 }
 
+fn fmt_released_reader_advice(
+    f: &mut std::fmt::Formatter<'_>,
+    resource_id: &ResourceId,
+    dependents: &crate::replacement::Dependents,
+) -> std::fmt::Result {
+    let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+    for advice in dependents.released_reader_advice() {
+        let paths = advice
+            .ignored_paths
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (value, reference, verb) = if advice.ignored_paths.len() == 1 {
+            ("value", "reference", "is")
+        } else {
+            ("values", "references", "are")
+        };
+        text.push_str("\n  ");
+        text.push_inline_str(&format!(
+            "If `{}` no longer uses `{resource_id}`, write the {value} that the real resource has at {paths} \
+             instead of the {reference}, and apply. The {value} {verb} not sent, because {paths} \
+             {verb} in `ignore_changes`. You can write the {reference} again after the apply.",
+            advice.reader,
+        ));
+    }
+    write!(f, "{}", text.finish())
+}
+
 fn fmt_removed_resource_use(
     f: &mut std::fmt::Formatter<'_>,
     usage: &crate::live_readers::RemovedResourceUse,
@@ -995,15 +1024,18 @@ impl PlanErrorKind {
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
             Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None, project_dir),
             Self::PriorValueNowThroughWait(error) => write!(f, "{error}"),
-            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => match cause {
-                CreateBeforeDestroyError::UnchangedUniqueName(err) => {
-                    err.fmt_replacement(f, Some(dependents), project_dir)
+            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => {
+                match cause {
+                    CreateBeforeDestroyError::UnchangedUniqueName(err) => {
+                        err.fmt_replacement(f, Some(dependents), project_dir)?;
+                    }
+                    CreateBeforeDestroyError::SchemaNotRegistered(_)
+                    | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
+                        write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))?;
+                    }
                 }
-                CreateBeforeDestroyError::SchemaNotRegistered(_)
-                | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
-                    write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))
-                }
-            },
+                fmt_released_reader_advice(f, resource_id, dependents)
+            }
             Self::MissingProviderIdentifier => f.write_str(
                 "saved state has no provider identifier; add a `removed` block for this resource and apply it, then add an `import` block with the provider identifier to restore management",
             ),
@@ -2580,6 +2612,13 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         F: FnMut(&PlanError) -> bool,
     {
         self.errors.retain(f);
+    }
+
+    pub(crate) fn retain_errors_mut<F>(&mut self, f: F)
+    where
+        F: FnMut(&mut PlanError) -> bool,
+    {
+        self.errors.retain_mut(f);
     }
 
     /// Record one deposed generation to forget without a provider delete.

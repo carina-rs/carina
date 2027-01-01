@@ -336,7 +336,7 @@ fn value_at_segments<'a, P: super::ValueKind>(
     Some(value)
 }
 
-fn set_leaf<P: super::ValueKind>(
+pub(crate) fn set_leaf<P: super::ValueKind>(
     value: &mut Value<P>,
     segments: &[LeafPathSegment],
     replacement: Option<Value<P>>,

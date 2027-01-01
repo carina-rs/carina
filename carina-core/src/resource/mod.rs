@@ -105,11 +105,11 @@ pub use enum_value::{
 };
 pub(crate) use enum_value::{enum_value_comparison_key, enum_values_equal};
 pub(crate) use ignore_changes::MaskedComparisonAttributes;
-pub(crate) use ignore_changes::value_at_leaf;
 pub use ignore_changes::{
     IgnoreChangeError, ParsedIgnorePath, ParsedIgnorePathSegment, ResolvedIgnoreChanges,
     ResolvedIgnorePath, resolve_ignore_changes,
 };
+pub(crate) use ignore_changes::{set_leaf, value_at_leaf};
 pub use loop_origin::{
     ForLoopElement, LoopElementOrigin, LoopKind, LoopOriginKind, LoopProvenance, LoopSource,
     UnboundLoopTemplate,

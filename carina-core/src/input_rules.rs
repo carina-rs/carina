@@ -912,7 +912,8 @@ impl<S> FinalizedPlan<S> {
         }
         // Earlier previews had no live-use evidence. Final admission replaces
         // their order diagnostics for these rows with the kept-object decision.
-        self.plan.retain_errors(|error| {
+        self.plan.retain_errors_mut(|error| {
+            readers.add_released_reader_advice(error, &kept);
             !kept.iter().any(|(_, object)| {
                 crate::replacement::same_state_row(
                     &object.resource_id,

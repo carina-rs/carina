@@ -565,6 +565,11 @@ object.
   not come from the resource, take it out of `ignore_changes`, and apply. Then
   replace the resource. With the same name, `plan` also stops after another tool
   has changed the value, as long as the configuration refers to the resource.
+  If the real resource no longer uses the old object, write the value that it
+  has now at the ignored path instead of the reference, and apply. The value is
+  not sent, because the path is ignored, and the old object is deleted before
+  the new one is created. You can write the reference again after the apply. If
+  the real resource still uses the old object, this stops too.
 - Objects of its type cannot exist at the same time. The second way above applies.
 - You remove the definition while an old object is still used.
 - You remove the definition of another resource that the old object uses.

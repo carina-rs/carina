@@ -48,6 +48,7 @@ struct DependentEvidence {
     prior_not_recorded: BTreeSet<PriorNotRecordedDependency>,
     prior_value_now_through_wait:
         BTreeMap<(ResolvedResourceId, ResolvedResourceId), BTreeSet<AbsoluteBindingAddress>>,
+    released_readers: Vec<crate::live_readers::ReleasedReaderAdvice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,6 +97,24 @@ impl Dependents {
             .insert(PriorNotRecordedDependency { consumer, resource });
     }
 
+    pub(crate) fn set_released_reader_advice(
+        &mut self,
+        advice: Vec<crate::live_readers::ReleasedReaderAdvice>,
+    ) {
+        if advice.is_empty() && self.evidence.is_none() {
+            return;
+        }
+        self.evidence
+            .get_or_insert_with(Default::default)
+            .released_readers = advice;
+    }
+
+    pub(crate) fn released_reader_advice(&self) -> &[crate::live_readers::ReleasedReaderAdvice] {
+        self.evidence
+            .as_ref()
+            .map_or(&[], |evidence| &evidence.released_readers)
+    }
+
     pub(crate) fn record_prior_value_now_through_wait(
         &mut self,
         consumer: ResolvedResourceId,
@@ -137,7 +156,7 @@ impl Dependents {
             )
             .collect();
         let ordinary = Self::try_from(ordinary).ok().map(|mut ordinary| {
-            if !evidence.prior_not_recorded.is_empty() {
+            if !evidence.prior_not_recorded.is_empty() || !evidence.released_readers.is_empty() {
                 ordinary.evidence = Some(evidence);
             }
             ordinary
@@ -295,6 +314,29 @@ mod tests {
             serde_json::from_str::<Dependents>(r#""binding-name""#).is_err(),
             "there is no legacy string decoder"
         );
+    }
+
+    #[test]
+    fn released_reader_advice_is_run_local() {
+        let e = dependent("e", None);
+        let mut dependents = Dependents::from(e.clone());
+        assert!(dependents.released_reader_advice().is_empty());
+        let wire = serde_json::to_value(&dependents).unwrap();
+        let advice = crate::live_readers::ReleasedReaderAdvice {
+            reader: e.resource_id().clone(),
+            ignored_paths: vec!["comment".into(), "tags[\"parent\"]".into()],
+        };
+        dependents.set_released_reader_advice(vec![advice.clone()]);
+        assert_eq!(
+            dependents.clone().released_reader_advice(),
+            std::slice::from_ref(&advice),
+        );
+        assert_eq!(serde_json::to_value(&dependents).unwrap(), wire);
+        let decoded = serde_json::from_value::<Dependents>(wire).unwrap();
+        assert!(decoded.released_reader_advice().is_empty());
+        let (ordinary, errors) = dependents.split_prior_value_wait_errors();
+        assert!(errors.is_empty());
+        assert_eq!(ordinary.unwrap().released_reader_advice(), &[advice]);
     }
 
     #[test]
