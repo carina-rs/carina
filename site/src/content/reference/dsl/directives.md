@@ -449,6 +449,23 @@ in these cases, and deletes the resource:
   }
   ```
 
+- The value came through another resource. Here the function holds the ID that
+  `proxy` once got from `old`, but it refers only to `proxy`:
+
+  ```crn
+  let proxy = cloud.crypto.Alias {
+    key_id = old.id
+  }
+
+  cloud.function.Function {
+    key_id = proxy.key_id
+
+    directives {
+      ignore_changes = [key_id]
+    }
+  }
+  ```
+
 - The value is an optional setting that you left out and the provider filled in:
 
   ```crn
