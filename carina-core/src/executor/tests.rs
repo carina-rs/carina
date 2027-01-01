@@ -1944,7 +1944,7 @@ fn empty_execution_result() -> ExecutionResult {
 }
 
 #[test]
-fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
+fn carried_metadata_require_dispatch_evidence_and_map_retained_addresses() {
     use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
     let id = |name: &'static str| {
         ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None)
@@ -1952,6 +1952,8 @@ fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
     let (a, b, n, d, old_d) = (id("a"), id("b"), id("n"), id("d"), id("old_d"));
     let recorded = StateDestroyDependencies::from_graph_projection([a.clone()], Kind::NotRecorded);
     let desired = StateDestroyDependencies::from_graph_projection([n.clone()], Kind::Value);
+    let desired_prefixes = BTreeMap::from([("name".into(), "q-".into())]);
+    let evidenced_prefixes = BTreeMap::from([("name".into(), "q-observed-".into())]);
     for mutation in [false, true] {
         for sent in [false, true] {
             let mut result = empty_execution_result();
@@ -1982,7 +1984,7 @@ fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
             if sent {
                 result.sent_updates.insert(d.as_inner().clone());
             }
-            let evidence = result.carried_dependencies(&plan, d.as_inner());
+            let evidence = result.carried_metadata(&plan, d.as_inner());
             let values = evidence.value_dependencies(&recorded, &desired);
             let explicit =
                 evidence.explicit_dependencies(&recorded.to_persisted(), &desired.to_persisted());
@@ -1990,12 +1992,20 @@ fn carried_dependencies_require_dispatch_evidence_and_map_retained_addresses() {
             assert_eq!(values.contains(&n), !mutation || sent);
             assert!(!values.contains(&a));
             assert_eq!(values.to_persisted(), explicit);
+            assert_eq!(
+                evidence.prefixes(&desired_prefixes, &evidenced_prefixes),
+                if !mutation {
+                    desired_prefixes.clone()
+                } else {
+                    evidenced_prefixes.clone()
+                }
+            );
         }
     }
 }
 
 #[test]
-fn carried_dependencies_keep_recorded_edges_for_deferred_child_moves() {
+fn carried_metadata_keep_recorded_edges_for_deferred_child_moves() {
     use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
 
     let child = ResolvedResourceId::with_identity("test", "validation_records[0]");
@@ -2023,7 +2033,7 @@ fn carried_dependencies_keep_recorded_edges_for_deferred_child_moves() {
         if sent {
             result.sent_updates.insert(child.as_inner().clone());
         }
-        let evidence = result.carried_dependencies(&plan, child.as_inner());
+        let evidence = result.carried_metadata(&plan, child.as_inner());
         let mut expected = recorded.clone();
         if sent {
             expected.extend_projected(&desired);
@@ -2037,7 +2047,7 @@ fn carried_dependencies_keep_recorded_edges_for_deferred_child_moves() {
 }
 
 #[test]
-fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
+fn carried_metadata_keep_recorded_addresses_when_move_mapping_is_invalid() {
     use crate::resource::{StateDependencyKind as Kind, StateDestroyDependencies};
 
     let old = ResolvedResourceId::with_provider_identity("mock", "test.resource", "old", None);
@@ -2046,11 +2056,8 @@ fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
     let recorded =
         StateDestroyDependencies::from_graph_projection([old.clone()], Kind::NotRecorded);
     let desired = StateDestroyDependencies::from_graph_projection([desired_target], Kind::Value);
-    for policy in [
-        CarriedDependencyPolicy::NotSent,
-        CarriedDependencyPolicy::SentUpdate,
-    ] {
-        let dependencies = CarriedDependencies {
+    for policy in [CarriedPolicy::NotSent, CarriedPolicy::SentUpdate] {
+        let dependencies = CarriedMetadata {
             policy,
             moves: HashMap::from([(
                 old.as_inner().clone(),
@@ -2059,7 +2066,7 @@ fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
             )]),
         };
         let mut expected = recorded.clone();
-        if matches!(policy, CarriedDependencyPolicy::SentUpdate) {
+        if matches!(policy, CarriedPolicy::SentUpdate) {
             expected.extend_projected(&desired);
         }
         assert_eq!(
@@ -2074,7 +2081,7 @@ fn carried_dependencies_keep_recorded_addresses_when_move_mapping_is_invalid() {
 }
 
 #[test]
-fn carried_dependencies_use_desired_edges_for_a_deposed_delete_only_row() {
+fn carried_metadata_use_desired_edges_for_a_deposed_delete_only_row() {
     use crate::resource::{DeposedKey, StateDependencyKind as Kind, StateDestroyDependencies};
 
     let id = |name: &'static str| {
@@ -2095,7 +2102,7 @@ fn carried_dependencies_use_desired_edges_for_a_deposed_delete_only_row() {
         blocked_by_updates: Default::default(),
     });
 
-    let dependencies = empty_execution_result().carried_dependencies(&plan, row.as_inner());
+    let dependencies = empty_execution_result().carried_metadata(&plan, row.as_inner());
     assert_eq!(
         dependencies.value_dependencies(&recorded, &desired),
         desired
@@ -10917,8 +10924,8 @@ async fn test_update_effect_binding_map_propagation() {
     assert!(result.applied_states.contains_key(&ra_id));
     assert!(result.sent_updates.contains(&ra_id));
     assert!(matches!(
-        result.carried_dependencies(&plan, &ra_id).policy,
-        CarriedDependencyPolicy::SentUpdate
+        result.carried_metadata(&plan, &ra_id).policy,
+        CarriedPolicy::SentUpdate
     ));
 
     let events = observer.events();
