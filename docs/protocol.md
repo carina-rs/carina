@@ -1390,8 +1390,9 @@ object. It also stops when a deposed generation to delete or forget is no longer
 recorded, when another row now holds a deposed object to delete, when a
 generation to forget has no row left that holds its object, or when the plan
 imports an object that it also deletes. The plan must then be created again.
-This includes a saved plan that was already applied in part: once one of its
-deletes has succeeded, the same plan is refused. Saved-plan and state formats
+This includes a saved plan that was already applied in part: once a delete or
+the create of a create-before-destroy replacement has changed what those rows
+record, the same plan is refused. Saved-plan and state formats
 are unchanged.
 
 The only legitimate persisted managed row without a current identifier is an

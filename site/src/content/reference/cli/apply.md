@@ -51,6 +51,8 @@ carina apply plan.json
 
 When applying a saved plan, Carina checks the state lineage and serial number against the current state to detect drift since the plan was created.
 
+Every object the plan deletes must still be recorded in state where the plan found it. Otherwise nothing is changed, and Carina asks for a new plan. This also applies to a plan that was already applied in part: if it deleted one resource and then failed to create another, run `carina plan --out` again and apply the new plan to create the missing one.
+
 A saved plan also records the providers it was computed with: for each provider, the SHA-256 of its WebAssembly component with its locked source and version (or `file` for a `file://` source), and a fingerprint of the schema of every resource type the plan touches. `carina apply <plan>` loads the providers named in the plan and compares both before it reads any resource or runs any effect. If a provider was re-installed or rebuilt since the plan was made (for example after `carina init --upgrade`, with a different lock file, or after rebuilding a `file://` component), or a resource type's schema changed, apply stops with `Provider artifact mismatch` or `Provider schema mismatch` and shows the `carina plan --out` command to re-run.
 
 Saved plans are tied to the plan-file format of the Carina version that wrote them. A plan written by another version is rejected with `Unsupported plan file version`; create it again with `carina plan --out`.

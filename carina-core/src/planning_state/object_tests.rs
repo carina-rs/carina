@@ -468,6 +468,31 @@ fn saved_current_delete_rejects_rows_without_an_applied_current_object() {
 }
 
 #[test]
+fn saved_current_delete_rejects_its_deposed_object_while_create_is_in_flight() {
+    for shape in [
+        DeleteShape::Orphan,
+        DeleteShape::Replacement(false),
+        DeleteShape::Replacement(true),
+        DeleteShape::DeferredReplacement(false),
+    ] {
+        let plan = saved(deleting_plan(shape));
+        let mut creating = row(id("a", None), PlanningCurrentKind::CreateInFlight, None);
+        creating.deposed = old_row("object", None).deposed;
+        let error = validate_saved_plan_objects(&plan, &rows([creating]))
+            .expect_err("an old generation does not authorize a saved current delete");
+        assert!(
+            matches!(error, SavedPlanObjectChange::CurrentDeleteUnrecorded { .. }),
+            "{shape:?}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "State no longer records identifier 'object' as the current object of mock.test.resource.a",
+            "{shape:?}"
+        );
+    }
+}
+
+#[test]
 fn saved_current_delete_checks_persisted_identity_before_refresh_observations() {
     let mut plan = Plan::new();
     plan.add_delete(current_delete(id("a", None)));
@@ -661,6 +686,15 @@ fn saved_deferred_replacement_checks_absorbed_current_and_deposed_deletes() {
                 result,
                 Err(SavedPlanObjectChange::CurrentDeleteUnrecorded { .. })
             ));
+            validate_saved_plan_objects(
+                &plan,
+                &rows([row(
+                    id("a", None),
+                    PlanningCurrentKind::Applied,
+                    Some("object"),
+                )]),
+            )
+            .unwrap();
         }
         state.0.push(row(
             id("n", None),

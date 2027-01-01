@@ -417,7 +417,8 @@ fn p_destroy_deletes_last_unowned_old_generation_and_prunes_row_with_address_met
 fn assert_unrecorded_z_delete(text: &str, identifier: &str) {
     for expected in [
         "Saved plan objects changed. Nothing was changed.",
-        "no longer recorded in state",
+        "State no longer records identifier",
+        "as the current object of mock.test.resource.z",
         "carina plan",
     ] {
         assert!(text.contains(expected), "missing {expected:?}:\n{text}");

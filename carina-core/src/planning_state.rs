@@ -463,7 +463,7 @@ pub enum SavedPlanObjectChange {
         recorded_identifier: AppliedIdentifier,
     },
     #[error(
-        "The object of {id} (identifier {}) is no longer recorded in state",
+        "State no longer records identifier {} as the current object of {id}",
         crate::provider_text::quoted_provider_identifier(.identifier),
     )]
     CurrentDeleteUnrecorded {
