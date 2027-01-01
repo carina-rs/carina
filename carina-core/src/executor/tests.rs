@@ -6,6 +6,8 @@ mod admission_resolution_tests;
 mod create_record_tests;
 #[path = "deferred_child_tests.rs"]
 mod deferred_child_tests;
+#[path = "import_tests.rs"]
+mod import_tests;
 #[path = "input_discharge_tests.rs"]
 mod input_discharge_tests;
 use crate::schema::{
@@ -2791,11 +2793,9 @@ impl Provider for ControlledReadyCreateProvider {
 fn execution_outcome_completed_and_cancelled_are_matchable() {
     let completed = ExecutionOutcome::Completed(crate::test_utils::execution_writeback(
         empty_execution_result(),
-        ExecutionCheckpointSink::noop(),
     ));
     let cancelled = ExecutionOutcome::Cancelled(crate::test_utils::execution_writeback(
         empty_execution_result(),
-        ExecutionCheckpointSink::noop(),
     ));
 
     match completed {
@@ -4375,7 +4375,7 @@ async fn preserved_resume_failure_does_not_promise_that_the_next_apply_resumes()
         assert_eq!(
             effect_failure_event(&events, &source_id),
             format!(
-                "failed:{source_id}:resume window has passed; later applies will not resume it\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed: 1) check whether the cloud resource that this create requested exists (in a replacement, the old one exists too; never import that one); 2) give the definition a new `let` name and update the references to it; 3) add removed {{ from = {resource_type} \"source\" }}, which also deletes any old generation left by an unfinished replacement; 4) if the requested resource exists, add import {{ to = {resource_type} \"<new address>\" id = \"…\" }}; 5) run plan, and if it would delete anything you still need, such as other children of the same loop or other calls of the same module, add `moved` blocks for them; 6) apply, and if a resource that reads it fails, apply again. Do not take the definition out instead: the plan can then delete existing resources that read it. See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create",
+                "failed:{source_id}:resume window has passed; later applies will not resume it\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed: 1) check whether the cloud resource that this create requested exists (in a replacement, the old one exists too; never import that one); 2) give the definition a new `let` name and update the references to it; 3) add removed {{ from = {resource_type} \"source\" }}, which also deletes any old generation left by an unfinished replacement; 4) if the requested resource exists, add import {{ to = {resource_type} \"<new address>\" id = \"…\" }}; 5) run plan, and if it would delete anything you still need, such as other children of the same loop or other calls of the same module, add `moved` blocks for them; 6) apply. Do not take the definition out instead: the plan can then delete existing resources that read it. See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create",
                 resource_type = source_id.display_type(),
             )
         );
@@ -4426,7 +4426,7 @@ async fn in_flight_failure_records_pending() {
     assert_eq!(
         effect_failure_event(&events, &source_id),
         format!(
-            "failed:{source_id}:create fixture remains in flight\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed: 1) check whether the cloud resource that this create requested exists (in a replacement, the old one exists too; never import that one); 2) give the definition a new `let` name and update the references to it; 3) add removed {{ from = {resource_type} \"source\" }}, which also deletes any old generation left by an unfinished replacement; 4) if the requested resource exists, add import {{ to = {resource_type} \"<new address>\" id = \"…\" }}; 5) run plan, and if it would delete anything you still need, such as other children of the same loop or other calls of the same module, add `moved` blocks for them; 6) apply, and if a resource that reads it fails, apply again. Do not take the definition out instead: the plan can then delete existing resources that read it. See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create",
+            "failed:{source_id}:create fixture remains in flight\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed: 1) check whether the cloud resource that this create requested exists (in a replacement, the old one exists too; never import that one); 2) give the definition a new `let` name and update the references to it; 3) add removed {{ from = {resource_type} \"source\" }}, which also deletes any old generation left by an unfinished replacement; 4) if the requested resource exists, add import {{ to = {resource_type} \"<new address>\" id = \"…\" }}; 5) run plan, and if it would delete anything you still need, such as other children of the same loop or other calls of the same module, add `moved` blocks for them; 6) apply. Do not take the definition out instead: the plan can then delete existing resources that read it. See https://carina-rs.dev/guides/state-management/#recovering-from-an-unfinished-create",
             resource_type = source_id.display_type(),
         )
     );

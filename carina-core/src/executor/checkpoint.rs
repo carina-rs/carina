@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::Notify;
 
 use super::{
-    AcceptedRequest, CreateWriteback, EffectFailure, EffectFailureKind, ExecutionObserver,
-    ExecutionResult, FailureEventContext, FailureReport, ImportOutcome, ProgressCounter,
+    AcceptedRequest, CreateWriteback, EffectFailure, EffectFailureKind, ExecutionResult,
     complete_create_for_writeback,
 };
 use crate::provider::{
@@ -889,41 +888,14 @@ impl<S> std::fmt::Debug for ExecutionCheckpointSink<S> {
     }
 }
 
-/// The single owner of the cumulative result and its publisher during imports.
-///
-/// ```compile_fail,E0599
-/// use carina_core::executor::{ExecutionResult, ExecutionWriteback};
-/// fn import_cannot_publish_another_result(owner: &mut ExecutionWriteback, other: ExecutionResult) { owner.publish(&other); }
-/// ```
-///
-/// ```compile_fail,E0599
-/// use carina_core::executor::ExecutionWriteback;
-/// fn import_cannot_clone_result_owner(owner: ExecutionWriteback) { let _ = owner.clone(); }
-/// ```
-///
-/// ```compile_fail,E0616
-/// use carina_core::executor::ExecutionWriteback;
-/// fn import_cannot_extract_publisher(owner: ExecutionWriteback) { let _ = owner.publisher; }
-/// ```
-///
-/// ```compile_fail,E0382
-/// use carina_core::{effect::ImportEffect, executor::{ExecutionWriteback, ImportOutcome, ExecutionObserver, ProgressCounter}, resource::ModuleSource};
-/// fn import_cannot_publish_after_finish(mut owner: ExecutionWriteback, import: ImportEffect<'_, ModuleSource>, outcome: ImportOutcome, observer: &dyn ExecutionObserver, counter: &ProgressCounter) {
-///     let _ = owner.finish();
-///     owner.record_import_outcome(import, outcome, observer, counter);
-/// }
-/// ```
+/// The completed scheduler result, retained for diagnostics and final writeback.
 pub struct ExecutionWriteback<S = ModuleSource> {
     result: ExecutionResult<S>,
-    publisher: ExecutionCheckpointSink<S>,
 }
 
 impl<S> ExecutionWriteback<S> {
-    pub(super) fn from_execution(
-        result: ExecutionResult<S>,
-        publisher: ExecutionCheckpointSink<S>,
-    ) -> Self {
-        Self { result, publisher }
+    pub(super) fn from_execution(result: ExecutionResult<S>) -> Self {
+        Self { result }
     }
     pub(super) fn record_type_check_diagnostics(
         &mut self,
@@ -960,68 +932,14 @@ impl<S> ExecutionWriteback<S> {
     }
 }
 
-impl<S: Clone> ExecutionWriteback<S> {
-    pub fn record_import_outcome(
-        &mut self,
-        import: crate::effect::ImportEffect<'_, S>,
-        outcome: ImportOutcome,
-        observer: &dyn ExecutionObserver<S>,
-        counter: &ProgressCounter,
-    ) {
-        let effect = import.effect();
-        let outcome = match outcome {
-            ImportOutcome::Imported(state) if effect.resource_id() != &state.id => {
-                ImportOutcome::Failed(EffectFailureKind::message(format!(
-                    "provider returned import outcome for {} instead of {}",
-                    state.id,
-                    effect.resource_id(),
-                )))
-            }
-            outcome => outcome,
-        };
-        match outcome {
-            ImportOutcome::Imported(state) => {
-                self.result
-                    .applied_states
-                    .insert(state.id.clone(), super::Applied::Imported(state));
-                self.result.success_count += 1;
-                counter.emit_terminal(|_| {});
-            }
-            ImportOutcome::Failed(kind) => counter.emit_terminal(|progress| {
-                self.result.failure_sink().record(
-                    observer,
-                    FailureReport::Effect {
-                        effect,
-                        kind,
-                        context: FailureEventContext {
-                            recovery: None,
-                            duration: crate::provider_call_time::ProviderCallTime::not_called(),
-                            progress,
-                        },
-                    },
-                );
-            }),
-            ImportOutcome::Interrupted => return,
-        }
-        self.publisher
-            .publish_checkpoint(ExecutionCheckpoint::from_cumulative(
-                self.result.clone(),
-                Vec::new(),
-            ));
-    }
-}
-
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn checkpoint_for_test<S>(result: ExecutionResult<S>) -> ExecutionCheckpoint<S> {
     ExecutionCheckpoint::from_cumulative(result, Vec::new())
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn writeback_for_test<S>(
-    result: ExecutionResult<S>,
-    sink: ExecutionCheckpointSink<S>,
-) -> ExecutionWriteback<S> {
-    ExecutionWriteback::from_execution(result, sink)
+pub(crate) fn writeback_for_test<S>(result: ExecutionResult<S>) -> ExecutionWriteback<S> {
+    ExecutionWriteback::from_execution(result)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
