@@ -1468,46 +1468,10 @@ fn assert_unresumable_rename_recovery(cloud_object_exists: bool) {
     }
     scenario.write("recovery.crn", &recovery);
     scenario.clear_operations();
-    let first = unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]);
-    if let Some(imported) = &imported {
-        // Imports currently publish their value after the dependent update's resolution.
-        let text = assert_recovery_preserves_old_generation(&scenario, &old, &first);
-        assert!(
-            text.contains(
-                "attribute `comment` references `n.identifier` which has not been published yet"
-            ),
-            "{text}"
-        );
-        let state = scenario.state();
-        assert_eq!(identifier(row(&state, "n")), imported);
-        assert_eq!(row(&state, "n")["current"]["kind"], "applied");
-        let operations = scenario.operations();
-        assert!(
-            operations.iter().all(|line| !line.starts_with("create ")),
-            "{operations:?}"
-        );
-        for _ in 0..2 {
-            scenario.clear_operations();
-            let output = scenario.carina_with_modes_and_env(
-                &["apply", ".", "--auto-approve"],
-                "success",
-                "unchanged",
-                &[("CARINA_MOCK_UPDATE_FAIL_FOR", "test.resource.d")],
-            );
-            let text = assert_recovery_preserves_old_generation(&scenario, &old, &output);
-            assert!(
-                text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested update failure"),
-                "{text}"
-            );
-        }
-        scenario.clear_operations();
-        assert_success(
-            "retry dependent update after import",
-            &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
-        );
-    } else {
-        assert_success("recover renamed unfinished replacement", &first);
-    }
+    assert_success(
+        "recover renamed unfinished replacement in one apply",
+        &unresumable_carina(&scenario, &["apply", ".", "--auto-approve"]),
+    );
 
     let operations = scenario.operations();
     let position = |expected: &str| {
@@ -1528,6 +1492,10 @@ fn assert_unresumable_rename_recovery(cloud_object_exists: bool) {
         "{operations:?}"
     );
     if imported.is_some() {
+        assert!(
+            position("read test.resource.n") < position("update test.resource.d"),
+            "{operations:?}"
+        );
         assert!(
             operations.iter().all(|line| !line.starts_with("create ")),
             "{operations:?}"

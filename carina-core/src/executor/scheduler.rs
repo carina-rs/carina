@@ -672,13 +672,13 @@ pub(super) fn failure_display_name<S>(effect: &Effect<S>) -> Option<String> {
     match effect {
         Effect::DeferredCreate(payload) => Some(payload.template.target().display_name()),
         Effect::DeferredReplace(payload) => Some(payload.template.target().display_name()),
+        Effect::Import { id, .. } => Some(id.binding_address().to_string()),
         Effect::ReleaseListKeys { .. } => None,
         Effect::Read { .. }
         | Effect::Create(_)
         | Effect::ResumeCreate { .. }
         | Effect::Update { .. }
         | Effect::Delete { .. }
-        | Effect::Import { .. }
         | Effect::Remove { .. }
         | Effect::Move(_)
         | Effect::Wait { .. } => effect.binding_address().map(|binding| binding.to_string()),

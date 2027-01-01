@@ -24,6 +24,11 @@ pub(super) enum SingleEffectResult<'a, S> {
         outcome: Result<Option<SnapshotState>, super::EffectFailureKind>,
         duration: ProviderCallTime,
     },
+    Import {
+        started: StartedEffect<'a, S>,
+        outcome: super::import::ImportOutcome,
+        duration: ProviderCallTime,
+    },
     /// Create/Update/Delete completed (wraps BasicEffectResult)
     Basic(Box<StartedBasicEffectResult<'a, S>>),
     ReadNoOp,

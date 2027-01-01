@@ -221,7 +221,7 @@ impl WaitDependencyEdges {
                 let requirement = if values.contains(&dependency)
                     && effects.iter().any(|effect| {
                         effect.as_ref().resource_id() == target_id.as_inner()
-                            && effect.as_ref().can_change_remote_attributes()
+                            && effect.as_ref().requires_apply_time_wait_value()
                     }) {
                     ValueRequirement::ValueAtApply
                 } else {
@@ -1472,6 +1472,59 @@ mod tests {
         ]));
         assert_eq!(analyzer.lookup_by_id(&managed), Some(0));
         assert_eq!(analyzer.lookup_by_id(&wait), Some(1));
+    }
+
+    #[test]
+    fn imported_wait_target_gates_reader_preparation_on_the_wait() {
+        let wait_id = crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready"));
+        let target = ResolvedResource::from_id(test_id("n"));
+        let mut resource = Resource::new("test", "reader").with_root_binding("reader");
+        resource.set_attr("id", root_resource_ref("ready", "id"));
+        let reader = ResolvedResource::from_resolved_parts(
+            resource.with_dependency_phase(()),
+            [wait_id.as_resolved().clone()].into_iter().collect(),
+            Default::default(),
+        );
+        let wait = Effect::Wait {
+            id: wait_id.as_resolved().clone(),
+            target_id: crate::wait::ManagedWaitTarget::new(&target),
+            until: crate::wait::predicate::WaitPredicate::equals(
+                crate::wait::predicate::AttrPath::single("ready"),
+                serde_json::from_value::<crate::wait::WaitRhs>(serde_json::json!({"Bool": true}))
+                    .unwrap(),
+            )
+            .unwrap(),
+            until_surface: "n.ready == true".into(),
+            timeout: std::time::Duration::from_secs(1),
+            interval: std::time::Duration::from_millis(1),
+            explicit_dependencies: Default::default(),
+        };
+        let mut effects = vec![wait, Effect::Create(reader)];
+        let dependencies = HashMap::from([(1, BTreeSet::from([0]))]);
+        assert_eq!(
+            WaitDependencyEdges::from_effects(&effects).requirement(1, 0),
+            ValueRequirement::ValueKnownAtPlan
+        );
+        assert!(
+            PreparationPrerequisites::from_plan(&effects, &dependencies)
+                .of(1)
+                .is_empty()
+        );
+
+        effects.push(Effect::Import {
+            id: target.resolved_id(),
+            identifier: Value::Concrete(crate::resource::ExpandedConcreteValue::String(
+                "existing-id".into(),
+            )),
+        });
+        assert_eq!(
+            WaitDependencyEdges::from_effects(&effects).requirement(1, 0),
+            ValueRequirement::ValueAtApply
+        );
+        assert_eq!(
+            PreparationPrerequisites::from_plan(&effects, &dependencies).of(1),
+            BTreeSet::from([0])
+        );
     }
 
     #[test]

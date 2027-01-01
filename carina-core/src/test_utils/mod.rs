@@ -7,17 +7,16 @@ pub fn execution_checkpoint<S>(
     crate::executor::checkpoint::checkpoint_for_test(result)
 }
 
-/// Retain a complete fixture result with its sole publisher for import tests.
+/// Retain a complete fixture result for final writeback tests.
 pub fn execution_writeback<S>(
     result: crate::executor::ExecutionResult<S>,
-    sink: crate::executor::ExecutionCheckpointSink<S>,
 ) -> crate::executor::ExecutionWriteback<S> {
-    crate::executor::checkpoint::writeback_for_test(result, sink)
+    crate::executor::checkpoint::writeback_for_test(result)
 }
 
 pub mod configuration;
 
-/// Consume the import owner when a fixture needs to inspect an owned raw result.
+/// Consume the writeback wrapper to inspect an owned fixture result.
 pub fn execution_result<S>(
     owner: crate::executor::ExecutionWriteback<S>,
 ) -> crate::executor::ExecutionResult<S> {

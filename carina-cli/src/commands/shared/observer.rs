@@ -398,6 +398,44 @@ mod tests {
             String::from_utf8(output.0.lock().unwrap().clone()).unwrap(),
             "  <- Importing mock.test.resource.rs[0] (id: resolved-id)...\n"
         );
+        let observer = CliObserver {
+            progress: backend,
+            project_dir: Path::new("test-project").to_path_buf(),
+            color_mode,
+        };
+        let counter = carina_core::executor::ProgressCounter::new(2);
+        counter.emit_terminal(|progress| {
+            observer.on_event(&ExecutionEvent::EffectSucceeded {
+                effect: &effect,
+                state: None,
+                duration: carina_core::provider_call_time::ProviderCallTime::not_called(),
+                progress,
+            })
+        });
+        let mut failures = carina_core::executor::FailureSink::default();
+        counter.emit_terminal(|progress| {
+            failures.record(
+                &observer,
+                carina_core::executor::FailureReport::Effect {
+                    effect: &effect,
+                    kind: carina_core::executor::EffectFailureKind::message(
+                        "fixture import failure",
+                    ),
+                    context: carina_core::executor::FailureEventContext {
+                        recovery: None,
+                        duration: carina_core::provider_call_time::ProviderCallTime::not_called(),
+                        progress,
+                    },
+                },
+            )
+        });
+        let rendered = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("✓ Imported mock.test.resource.rs[0]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains('✗'), "{rendered}");
+        assert!(rendered.contains("fixture import failure"), "{rendered}");
     }
 
     fn dummy_create_effect() -> Effect {

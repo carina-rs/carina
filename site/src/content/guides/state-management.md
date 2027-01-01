@@ -461,6 +461,10 @@ let main_vpc = awscc.ec2.Vpc {
 
 Run `carina plan` to verify the import matches the resource definition, then `carina apply` to record it in state.
 
+`apply` runs an import before the resources, data sources and `wait` blocks that read the imported resource. If the import fails, they are skipped.
+
+An import only records the existing resource; it does not change it. If an attribute in your definition differs from the cloud resource, a resource that reads that attribute gets the value from your definition, and the next `carina apply` updates the imported resource to match.
+
 A resource address can be the `to` of at most one block, counting `import` and `moved` blocks together across all files of the directory. `carina validate` reports a second one, even when two `import` blocks have the same `id`. Delete one of the two blocks.
 
 ## Moving resources in state
@@ -663,8 +667,8 @@ Run `carina plan` and check that it deletes nothing you still need. Then run
 `carina apply`.
 
 - Without the `import` block, the resource is created again.
-- With the `import` block, a resource that reads the imported one can fail in
-  the first apply, because the import runs after it. Run `carina apply` again.
+- With the `import` block, the requested cloud resource is imported, and then the
+  resources that read it are updated.
 - If the unfinished create was part of a replacement, state still holds the old
   generation, and the `removed` block also deletes it. The resources that read
   the new address are updated first. The plan marks the old generation as

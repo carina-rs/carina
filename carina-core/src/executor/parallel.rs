@@ -24,6 +24,7 @@ use super::deferred_dispatch::{
     DeferredAnonymousIdentityGuard, DeferredChildAction, DeferredMaterialization, PureMetaCtx,
     execute_deferred_takeover,
 };
+use super::import::{ImportOutcome, execute_import_timed};
 use super::input_discharge::ExecutionInputChecks;
 use super::provider_ready::ProviderPreparationContext;
 use super::replace::SingleEffectResult;
@@ -60,13 +61,11 @@ pub(super) fn is_runtime_noop<S: Clone>(
 ) -> bool {
     match effect {
         Effect::Read { .. } => !is_deferred_read(effect, data_source_values),
-        Effect::Import { .. }
-        | Effect::Remove { .. }
-        | Effect::Move(_)
-        | Effect::ReleaseListKeys { .. } => true,
+        Effect::Remove { .. } | Effect::Move(_) | Effect::ReleaseListKeys { .. } => true,
         Effect::Create(_)
         | Effect::ResumeCreate { .. }
         | Effect::Update { .. }
+        | Effect::Import { .. }
         | Effect::Delete { .. }
         | Effect::Wait { .. }
         | Effect::DeferredCreate(_)
@@ -1199,9 +1198,25 @@ pub(super) async fn execute_effects_sequential<
                                 duration,
                             }
                         }
+                        Effect::Import { id, identifier } => {
+                            let mut started = in_flight_start.emit_started(
+                                observer,
+                                &effect_for_future,
+                                progress_ref,
+                            );
+                            let (outcome, duration) =
+                                execute_import_timed(id, identifier, provider, shutdown, |shown| {
+                                    started.import_reading(shown)
+                                })
+                                .await;
+                            SingleEffectResult::Import {
+                                started,
+                                outcome,
+                                duration,
+                            }
+                        }
                         // State operations are handled separately during apply
-                        Effect::Import { .. }
-                        | Effect::Remove { .. }
+                        Effect::Remove { .. }
                         | Effect::Move(_)
                         | Effect::ReleaseListKeys { .. } => SingleEffectResult::ReadNoOp,
                         Effect::DeferredCreate(_) => unreachable!(
@@ -1518,6 +1533,38 @@ pub(super) async fn execute_effects_sequential<
                 dispatched.remove(&finished_idx);
                 completed_indices.remove(&finished_idx);
             }
+            SingleEffectResult::Import {
+                started,
+                outcome,
+                duration,
+            } => match outcome {
+                ImportOutcome::Imported(state) => {
+                    let Effect::Import { id, .. } = started.effect() else {
+                        unreachable!("import completion must own an import effect")
+                    };
+                    accumulated.mutate(|result| {
+                        result.success_count += 1;
+                        result.bindings.record_imported(id, &state, input.schemas);
+                    });
+                    accumulated.insert_published(
+                        id.as_inner().clone(),
+                        Applied::Imported(state.clone()),
+                        &state,
+                    );
+                    started.succeeded(Some(&state), duration);
+                }
+                ImportOutcome::Failed(failure) => {
+                    started.failed(&mut accumulated, failure, duration);
+                    failed_indices.insert(finished_idx);
+                }
+                ImportOutcome::Interrupted => {
+                    started.skipped(SKIP_REASON_CANCELLED);
+                    accumulated.mutate(|result| result.skip_count += 1);
+                    failed_indices.insert(finished_idx);
+                    cancelled = true;
+                    in_flight.signal_in_flight_waits();
+                }
+            },
             SingleEffectResult::Basic(basic) => {
                 let completion = process_basic_result(
                     *basic,
