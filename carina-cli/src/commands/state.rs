@@ -6557,8 +6557,8 @@ mod tests {
             to: desired.clone(),
             changed_attributes,
         });
-        let dependencies =
-            carina_core::executor::ExecutionResult::empty().carried_dependencies(&failed_plan, &id);
+        let metadata =
+            carina_core::executor::ExecutionResult::empty().carried_metadata(&failed_plan, &id);
 
         // A failed update has no Applied result, so apply writeback carries the
         // fresh pre-update provider state against the new desired resource.
@@ -6567,7 +6567,7 @@ mod tests {
             &provider_state,
             Some(&prior),
             None,
-            RowBasis::Carried(&dependencies),
+            RowBasis::Carried(&metadata),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
