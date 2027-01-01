@@ -145,7 +145,7 @@ fn creation_admission_exempts_noncreating_effects_and_adoption() {
     let mut plan = Plan::new();
     plan.add(Effect::Import {
         id: resource.resolved_id().clone(),
-        identifier: string("old-id"),
+        identifier: string("imported-id"),
     });
     plan.add(Effect::Update {
         from: Box::new(
