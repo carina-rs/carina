@@ -105,30 +105,28 @@ async fn fresh_create_results_retain_their_own_slot_record() {
     }
 }
 
-#[test]
-fn import_answer_for_another_id_records_a_failed_import() {
+#[tokio::test]
+async fn import_answer_for_another_id_records_a_failed_import() {
     let effect: Effect = Effect::Import {
         id: resolved(make_resource("expected", &[])).resolved_id(),
         identifier: Value::Concrete(ConcreteValue::String("import-id".into())),
     };
-    let mut owner = crate::test_utils::execution_writeback(
-        ExecutionResult::empty(),
-        ExecutionCheckpointSink::noop(),
+    let mut plan = Plan::new();
+    plan.add(effect.clone());
+    let provider = MockProvider::new();
+    provider.push_read(Ok(ok_state(&make_resource("other", &[]).id)));
+    let result = execute_lifecycle_fixture(&provider, &plan, HashMap::new()).await;
+    assert_eq!(result.failure_count(), 1);
+    assert_eq!(result.success_count, 0);
+    assert!(result.applied_states.is_empty());
+    assert!(
+        result.failures()[0]
+            .kind()
+            .to_string()
+            .contains("provider returned import outcome for")
     );
-    owner.record_import_outcome(
-        effect.as_import().unwrap(),
-        ImportOutcome::Imported(ok_state(&make_resource("other", &[]).id)),
-        &NoopExecutionObserver,
-        &ProgressCounter::new(1),
-    );
-    assert_eq!(owner.result().failure_count(), 1);
-    assert_eq!(owner.result().success_count, 0);
-    assert!(owner.result().applied_states.is_empty());
     assert_eq!(
-        owner.result().failures()[0]
-            .endpoint()
-            .unwrap()
-            .resource_id(),
+        result.failures()[0].endpoint().unwrap().resource_id(),
         effect.resource_id()
     );
 }
@@ -1521,6 +1519,16 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
     plan.add(Effect::DeferredCreate(crate::test_support::compiled_loop(
         Box::new(template),
     )));
+    let imported = resolved(make_resource("external", &[]));
+    plan.add(Effect::Import {
+        id: imported.resolved_id(),
+        identifier: Value::Concrete(ConcreteValue::String("external-id".into())),
+    });
+    let failed_import = resolved(make_resource("failed-import", &[]));
+    plan.add(Effect::Import {
+        id: failed_import.resolved_id(),
+        identifier: Value::Concrete(ConcreteValue::String("missing-id".into())),
+    });
     let checked = plan
         .clone()
         .admit(&schemas)
@@ -1531,6 +1539,11 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
     provider.push_delete(Ok(()));
     provider.push_delete(Ok(()));
     provider.push_classified_create(ClassifiedCreateFixture::OutcomeUnknown);
+    provider.push_read(Ok(ok_state(&imported.id)));
+    provider.push_read(Err(ProviderError::not_found("import failed")));
+    // Finish imports after the replacement's pre-send record has been published.
+    provider.push_read_timing(Duration::from_secs(1), Duration::ZERO);
+    provider.push_read_timing(Duration::from_secs(1), Duration::ZERO);
     let expected_deletes = HashSet::from([
         DeletedInstanceKey::current(id.clone(), "old-child"),
         DeletedInstanceKey::new(
@@ -1555,6 +1568,30 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
     );
     tokio::pin!(execution);
     let mut record_seen = None;
+    let mut import_snapshots = 0;
+    let mut count_import_outcomes = |result: &ExecutionResult| {
+        let import_outcomes = usize::from(result.applied_states.contains_key(&imported.id))
+            + usize::from(result.failures().iter().any(|failure| {
+                failure
+                    .endpoint()
+                    .is_some_and(|endpoint| endpoint.resource_id() == &failed_import.id)
+            }));
+        if import_outcomes > import_snapshots {
+            assert!(
+                matches!(
+                    result.applied_states.get(&id),
+                    Some(Applied::CreateOutcomeUnknown(_))
+                ),
+                "imports must retain the outstanding create record"
+            );
+            assert_eq!(
+                import_outcomes,
+                import_snapshots + 1,
+                "each import outcome must publish its cumulative result"
+            );
+            import_snapshots = import_outcomes;
+        }
+    };
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
@@ -1576,41 +1613,19 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
                     } else {
                         assert!(record_seen.is_none(), "an unknown reply must not drop its record");
                     }
+                    count_import_outcomes(result);
                     crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref()).expect("simulated state write contains its record rows");
                 }
                 outcome = execution.as_mut() => break outcome,
             }
         }
     }).await.expect("runtime replacement must finish after write acknowledgements");
-    let mut writeback = completed_writeback(outcome);
+    let writeback = completed_writeback(outcome);
     let record = record_seen.expect("the prepared runtime child must publish a pre-send record");
     assert_eq!(unknown(writeback.result(), &id), &record);
 
-    let imported = resolved(make_resource("external", &[]));
-    let import = Effect::Import {
-        id: imported.resolved_id(),
-        identifier: Value::Concrete(ConcreteValue::String("external-id".into())),
-    };
-    let import_counter = ProgressCounter::with_completed(3, 5);
-    writeback.record_import_outcome(
-        import.as_import().expect("import fixture"),
-        ImportOutcome::Imported(ok_state(&imported.id)),
-        &observer,
-        &import_counter,
-    );
-    let failed_import = Effect::Import {
-        id: resolved(make_resource("failed-import", &[])).resolved_id(),
-        identifier: Value::Concrete(ConcreteValue::String("missing-id".into())),
-    };
-    writeback.record_import_outcome(
-        failed_import.as_import().expect("import fixture"),
-        ImportOutcome::Failed(EffectFailureKind::message("import failed")),
-        &observer,
-        &import_counter,
-    );
     let final_checkpoint: ExecutionCheckpoint = writeback.finish();
     let result = final_checkpoint.result();
-    let mut import_snapshots = 0;
     while let Ok(checkpoint) = receiver.try_recv() {
         let saved = checkpoint.result();
         assert_eq!(unknown(saved, &id), &record);
@@ -1627,12 +1642,12 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
                 .any(|replacement| replacement.target().as_inner() == &id)
         );
         assert_eq!(saved.successfully_deleted, expected_deletes);
-        import_snapshots += 1;
+        count_import_outcomes(saved);
         crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref())
             .expect("simulated state write contains its record rows");
     }
-    assert!(
-        import_snapshots >= 2,
+    assert_eq!(
+        import_snapshots, 2,
         "both import outcomes must publish the same cumulative result"
     );
     assert_eq!(unknown(result, &id), &record);

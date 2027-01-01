@@ -8,12 +8,11 @@ pub struct ProgressCounter {
 
 impl ProgressCounter {
     pub fn new(total: usize) -> Self {
-        Self::with_completed(0, total)
-    }
-
-    pub fn with_completed(completed: usize, total: usize) -> Self {
         Self {
-            state: Arc::new(Mutex::new(ProgressInfo { completed, total })),
+            state: Arc::new(Mutex::new(ProgressInfo {
+                completed: 0,
+                total,
+            })),
         }
     }
 
@@ -90,7 +89,8 @@ mod tests {
 
     #[test]
     fn poisoned_counter_numbers_the_next_emission() {
-        let counter = ProgressCounter::with_completed(1, 3);
+        let counter = ProgressCounter::new(3);
+        counter.emit_terminal(|_| {});
         assert!(
             catch_unwind(|| {
                 let _guard = counter.state.lock().unwrap();

@@ -3441,18 +3441,13 @@ impl ResolvedBindings {
                     crate::resource::Current::Absent(_absent) => {}
                     crate::resource::Current::Present(present) => {
                         completeness = managed_knowledge.completeness(&resource.id);
-                        for (k, v) in &present.state().attributes {
-                            if changed_attributes.contains(k) && !definitive_attributes.contains(k)
-                            {
-                                // The update removes this authored key. Do
-                                // not resurrect its refreshed prior value.
-                                if crate::value::contains_secret(v) {
-                                    removed_sensitive_attributes.insert(k.clone());
-                                }
-                                continue;
-                            }
-                            merged.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
+                        Self::merge_managed_observation(
+                            &mut merged,
+                            present.state(),
+                            &changed_attributes,
+                            &definitive_attributes,
+                            &mut removed_sensitive_attributes,
+                        );
                     }
                     crate::resource::Current::CreateInFlight(_pending) => {}
                     crate::resource::Current::CreateOutcomeUnknown(_unknown) => {}
@@ -3902,6 +3897,53 @@ impl ResolvedBindings {
         } else {
             crate::resource::AccessMissPolicy::Defer
         }
+    }
+
+    fn merge_managed_observation(
+        attributes: &mut BTreeMap<String, crate::resource::SnapshotValue>,
+        state: &crate::resource::SnapshotState,
+        changed_attributes: &HashSet<String>,
+        definitive_attributes: &HashSet<String>,
+        removed_sensitive_attributes: &mut HashSet<String>,
+    ) {
+        for (key, value) in &state.attributes {
+            if changed_attributes.contains(key) && !definitive_attributes.contains(key) {
+                // An update removes this authored key; do not restore its prior value.
+                if crate::value::contains_secret(value) {
+                    removed_sensitive_attributes.insert(key.clone());
+                }
+                continue;
+            }
+            attributes
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
+    /// Import sends no authored values, so retain the configured binding and
+    /// fill only missing attributes, as for a present pre-apply observation.
+    pub(crate) fn record_imported(
+        &mut self,
+        id: &crate::resource::ResolvedResourceId,
+        state: &crate::resource::SnapshotState,
+        schemas: &SchemaRegistry,
+    ) {
+        let Some(binding) = self.by_name.get_mut(id.binding_address().as_str()) else {
+            return;
+        };
+        Self::merge_managed_observation(
+            &mut binding.attributes,
+            state,
+            &binding.changed_attributes,
+            &binding.definitive_attributes,
+            &mut binding.removed_sensitive_attributes,
+        );
+        binding.completeness = BindingCompleteness::Complete;
+        binding.attribute_modes = ManagedAttributeModes::from_schema(
+            schemas
+                .get(&id.provider, &id.resource_type, SchemaKind::Resource)
+                .map(|schema| schema.schema()),
+        );
     }
 
     /// Record (or refresh) a binding after a `Create` / `Update` effect
@@ -7672,6 +7714,83 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 Some(&BindingCompleteness::Replaced)
             );
         }
+    }
+
+    #[test]
+    fn record_imported_keeps_authored_values_and_fills_observed_attributes() {
+        let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        let resources = [make_resource(
+            "n",
+            Some("n"),
+            vec![("name", string("authored"))],
+        )];
+        let mut bindings = ResolvedBindings::pre_apply_live(LivePreApplyInputs {
+            managed: &resources,
+            compositions: &[],
+            managed_current: &HashMap::new(),
+            data_source_values: &DataSourceValues::empty(),
+            remote_bindings: &Default::default(),
+            wait_aliases: &[],
+        });
+        let id = crate::resource::ResolvedResourceId::new(resources[0].id.clone());
+        let state = State::existing(
+            id.as_inner().clone(),
+            BTreeMap::from([
+                ("name".into(), string("observed").to_snapshot()),
+                ("computed".into(), string("filled").to_snapshot()),
+            ]),
+        );
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            &id.provider,
+            crate::schema::PatternResourceSchema::new(id.resource_type.clone())
+                .attribute(
+                    crate::schema::PatternAttributeSchema::optional(
+                        "name",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .attribute(
+                    crate::schema::PatternAttributeSchema::provider_populated(
+                        "computed",
+                        crate::schema::PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        bindings.record_imported(&id, &state, &schemas);
+
+        let binding = &bindings.by_name["n"];
+        crate::assert_differ_eq!(binding.attributes["name"], string("authored").to_snapshot());
+        crate::assert_differ_eq!(
+            binding.attributes["computed"],
+            string("filled").to_snapshot()
+        );
+        assert_eq!(binding.completeness, BindingCompleteness::Complete);
+        assert_eq!(
+            binding.definitive_attributes,
+            HashSet::from(["name".into()])
+        );
+        assert_eq!(
+            binding.attribute_modes.get("computed"),
+            ManagedAttributeInputMode::ProviderPopulated
+        );
+        assert_eq!(
+            binding.attribute_modes.get("name"),
+            ManagedAttributeInputMode::UserSettable
+        );
+    }
+
+    #[test]
+    fn record_imported_without_a_binding_entry_is_a_noop() {
+        let mut bindings = ResolvedBindings::default();
+        let id = crate::resource::ResolvedResourceId::with_identity("test.resource", "anonymous");
+        let state = State::existing(id.as_inner().clone(), BTreeMap::new());
+        bindings.record_imported(&id, &state, &SchemaRegistry::new());
+        assert!(bindings.by_name.is_empty());
     }
 
     #[test]

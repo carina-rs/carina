@@ -55,7 +55,6 @@ use crate::commands::plan::{
     PlanFileDecodeError, ReloadedPlanFile, ResolvedProviderInputs, SavedDataSourceValue,
     load_and_resolve_provider_configs,
 };
-use crate::commands::shared::effect_execution::execute_import_effects;
 use crate::commands::shared::finalize::{
     FinalizationContext, StatePersistence, finalize_after_execute,
 };
@@ -2499,18 +2498,8 @@ async fn run_apply_locked_owned(
                         },
                     )
                     .await;
-                    let (mut result, cancelled) = split_execution_outcome(outcome);
+                    let (result, cancelled) = split_execution_outcome(outcome);
 
-                    // Execute import effects: read imported resources from the provider
-                    execute_import_effects(
-                        color_mode,
-                        execution_plan,
-                        provider.as_ref(),
-                        &mut result,
-                        &cancel,
-                        observer.as_ref(),
-                    )
-                    .await;
                     (result.finish(), cancelled)
                 },
             )
@@ -4026,18 +4015,8 @@ async fn run_apply_from_plan_locked_owned(
                 },
             )
             .await;
-            let (mut result, cancelled) = split_execution_outcome(outcome);
+            let (result, cancelled) = split_execution_outcome(outcome);
 
-            // Execute import effects: read imported resources from the provider
-            execute_import_effects(
-                color_mode,
-                plan,
-                provider.as_ref(),
-                &mut result,
-                &cancel,
-                observer.as_ref(),
-            )
-            .await;
             (result.finish(), cancelled)
                 },
             ).await;
