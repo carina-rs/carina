@@ -6,10 +6,79 @@ use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
 
-fn unchanged_dependencies(id: &ResourceId) -> CarriedDependencies {
+fn unchanged_dependencies(id: &ResourceId) -> CarriedMetadata {
     let result: carina_core::executor::ExecutionResult =
         carina_core::executor::ExecutionResult::empty();
-    result.carried_dependencies(&carina_core::plan::Plan::new(), id)
+    result.carried_metadata(&carina_core::plan::Plan::new(), id)
+}
+
+#[test]
+fn refreshed_prefixes_require_changed_plain_strings_matching_the_desired_prefix() {
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    let secret = |value: &str| {
+        Value::Deferred(carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(string(value)),
+        ))
+    };
+    for (case, previous, current, proven) in [
+        ("unchanged", string("p-old"), Some(string("p-old")), false),
+        ("matching", string("p-old"), Some(string("q-new")), true),
+        ("different", string("p-old"), Some(string("r-new")), false),
+        ("absent", string("p-old"), None, false),
+        (
+            "already-matching",
+            string("q-old"),
+            Some(string("q-old")),
+            false,
+        ),
+        ("secret", string("p-old"), Some(secret("q-new")), false),
+        (
+            "recorded-secret",
+            secret("p-old"),
+            Some(string("q-new")),
+            false,
+        ),
+    ] {
+        for recorded_prefix in [None, Some("p-")] {
+            let mut desired = Resource::with_provider("mock", "test.resource", "d", None);
+            desired.prefixes.insert("name".into(), "q-".into());
+            desired.set_attr("name", string("q-new"));
+            let desired = resolved(&desired);
+            let mut prior = ResourceState::try_applied("test.resource", "d", "mock", "d-id")
+                .unwrap()
+                .with_attribute(
+                    "name",
+                    PersistedValue::encode_desired_value(&previous, None)
+                        .unwrap()
+                        .as_json()
+                        .clone(),
+                );
+            // A removed desired prefix still describes the old stored value.
+            prior.prefixes.insert("other".into(), "recorded-".into());
+            if let Some(prefix) = recorded_prefix {
+                prior.prefixes.insert("name".into(), prefix.into());
+            }
+            let state: State = State::existing(
+                desired.id.clone(),
+                current.clone().map(|value| ("name".into(), value)),
+            )
+            .with_identifier("d-id");
+            let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+                &desired,
+                &state,
+                Some(&prior),
+                None,
+                RowBasis::Refreshed,
+                None,
+            )
+            .unwrap();
+            let mut expected = prior.prefixes.clone();
+            if proven {
+                expected.insert("name".into(), "q-".into());
+            }
+            assert_eq!(row.prefixes(), &expected, "{case}/{recorded_prefix:?}");
+        }
+    }
 }
 
 #[test]

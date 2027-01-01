@@ -1572,26 +1572,41 @@ pub struct ExecutionResult<S = ModuleSource> {
     sent_updates: HashSet<ResourceId>,
 }
 
-/// Dependency authority for a row without a completed provider write.
+/// Metadata authority for a row without a completed provider write.
 ///
 /// ```compile_fail,E0599
-/// use carina_core::executor::CarriedDependencies;
-/// let forged = CarriedDependencies::Unchanged;
+/// use carina_core::executor::CarriedMetadata;
+/// let forged = CarriedMetadata::Unchanged;
 /// ```
 #[derive(Debug, Clone)]
-pub struct CarriedDependencies {
-    policy: CarriedDependencyPolicy,
+pub struct CarriedMetadata {
+    policy: CarriedPolicy,
     moves: HashMap<ResourceId, ResourceId>,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum CarriedDependencyPolicy {
+enum CarriedPolicy {
     Unchanged,
     NotSent,
     SentUpdate,
 }
 
-impl CarriedDependencies {
+impl CarriedMetadata {
+    /// Select desired prefixes only for unchanged rows, and proven prefixes
+    /// after a dispatched update. An unsent write retains the entire record.
+    pub fn prefixes(
+        &self,
+        recorded: &BTreeMap<String, String>,
+        desired: &BTreeMap<String, String>,
+        proven_after_update: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        match self.policy {
+            CarriedPolicy::Unchanged => desired.clone(),
+            CarriedPolicy::NotSent => recorded.clone(),
+            CarriedPolicy::SentUpdate => proven_after_update.clone(),
+        }
+    }
+
     fn mapped_address(
         &self,
         id: ResolvedResourceId,
@@ -1609,14 +1624,14 @@ impl CarriedDependencies {
         recorded: &crate::resource::StateDestroyDependencies,
         desired: &crate::resource::StateDestroyDependencies,
     ) -> crate::resource::StateDestroyDependencies {
-        if matches!(self.policy, CarriedDependencyPolicy::Unchanged) {
+        if matches!(self.policy, CarriedPolicy::Unchanged) {
             return desired.clone();
         }
         let mut dependencies = recorded
             .clone()
             .try_map_addresses(|id| self.mapped_address(id))
             .unwrap_or_else(|_| recorded.clone());
-        if matches!(self.policy, CarriedDependencyPolicy::SentUpdate) {
+        if matches!(self.policy, CarriedPolicy::SentUpdate) {
             dependencies.extend_projected(desired);
         }
         dependencies
@@ -1627,14 +1642,14 @@ impl CarriedDependencies {
         recorded: &crate::resource::PersistedDestroyDependencies,
         desired: &crate::resource::PersistedDestroyDependencies,
     ) -> crate::resource::PersistedDestroyDependencies {
-        if matches!(self.policy, CarriedDependencyPolicy::Unchanged) {
+        if matches!(self.policy, CarriedPolicy::Unchanged) {
             return desired.clone();
         }
         let mut dependencies = recorded
             .clone()
             .try_map_addresses(|id| self.mapped_address(id))
             .unwrap_or_else(|_| recorded.clone());
-        if matches!(self.policy, CarriedDependencyPolicy::SentUpdate) {
+        if matches!(self.policy, CarriedPolicy::SentUpdate) {
             dependencies.extend_projected(desired);
         }
         dependencies
@@ -1668,7 +1683,7 @@ impl<S> ExecutionResult<S> {
         }
     }
 
-    pub fn carried_dependencies(&self, plan: &Plan<S>, id: &ResourceId) -> CarriedDependencies {
+    pub fn carried_metadata(&self, plan: &Plan<S>, id: &ResourceId) -> CarriedMetadata {
         let policy = if !plan.effects().iter().any(|effect| {
             (effect.resource_id() == id && effect.mutates_current())
                 || effect
@@ -1677,13 +1692,13 @@ impl<S> ExecutionResult<S> {
                     .filter_map(|operation| operation.move_authority())
                     .any(|movement| movement.to() == id)
         }) {
-            CarriedDependencyPolicy::Unchanged
+            CarriedPolicy::Unchanged
         } else if self.sent_updates.contains(id) {
-            CarriedDependencyPolicy::SentUpdate
+            CarriedPolicy::SentUpdate
         } else {
-            CarriedDependencyPolicy::NotSent
+            CarriedPolicy::NotSent
         };
-        CarriedDependencies {
+        CarriedMetadata {
             policy,
             moves: plan
                 .move_authorities()

@@ -2880,12 +2880,12 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                         }
                         UpsertSource::CurrentPresent(state)
                         | UpsertSource::CurrentMissingIdentifier(state) => {
-                            let dependencies = cumulative.carried_dependencies(plan, id);
+                            let metadata = cumulative.carried_metadata(plan, id);
                             crate::wiring::write_resource_state(
                                 resource,
                                 carina_state::ResourceStateWrite::Provider {
                                     state,
-                                    basis: RowBasis::Carried(&dependencies),
+                                    basis: RowBasis::Carried(&metadata),
                                 },
                                 existing,
                                 schema,
