@@ -630,9 +630,8 @@ fn resolve_row_metadata<S>(
                 dependency_bindings: evidence
                     .value_dependencies(&existing.dependency_bindings, desired_dependencies),
                 prefixes: evidence.prefixes(
-                    &existing.prefixes,
                     &resource.prefixes,
-                    &proven_prefixes(existing, &resource.prefixes, stored_attributes),
+                    &evidenced_prefixes(existing, &resource.prefixes, stored_attributes),
                 ),
             }
         }
@@ -666,23 +665,37 @@ fn resolve_row_metadata<S>(
             RowMetadata {
                 directives,
                 dependency_bindings,
-                prefixes: proven_prefixes(existing, &resource.prefixes, stored_attributes),
+                prefixes: evidenced_prefixes(existing, &resource.prefixes, stored_attributes),
             }
         }
     }
 }
 
-fn proven_prefixes(
+/// Keep recorded prefixes when equal to desired or without changed plain-string
+/// evidence. Change means a different prior plain string, or an absent attribute
+/// without a recorded prefix. Changed values prove a matching desired prefix;
+/// otherwise retain only a recorded prefix they still match.
+fn evidenced_prefixes(
     existing: &ResourceState,
     desired: &BTreeMap<String, String>,
     stored_attributes: &BTreeMap<String, SnapshotValue>,
 ) -> BTreeMap<String, String> {
-    let previous = existing
-        .persisted_attributes()
+    let previous_attributes = existing.persisted_attributes();
+    let previous = previous_attributes
         .map(PersistedAttributes::plain_string_values)
         .unwrap_or_default();
     let mut prefixes = existing.prefixes.clone();
-    for (attribute, prefix) in desired {
+    for attribute in existing
+        .prefixes
+        .keys()
+        .chain(desired.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let recorded = existing.prefixes.get(attribute);
+        let desired = desired.get(attribute);
+        if recorded == desired {
+            continue;
+        }
         let Some(Value::Concrete(ConcreteValue::String(value))) = stored_attributes
             .get(attribute)
             .and_then(|value| value.to_value_at(attribute).ok())
@@ -690,11 +703,17 @@ fn proven_prefixes(
             continue;
         };
         let value = value.into_plaintext();
-        if previous
-            .get(attribute)
-            .is_some_and(|old| old != &value && value.starts_with(prefix))
-        {
+        let changed = previous.get(attribute).is_some_and(|old| old != &value)
+            || (recorded.is_none()
+                && !previous_attributes
+                    .is_some_and(|attributes| attributes.contains_key(attribute)));
+        if !changed {
+            continue;
+        }
+        if let Some(prefix) = desired.filter(|prefix| value.starts_with(prefix.as_str())) {
             prefixes.insert(attribute.clone(), prefix.clone());
+        } else if !recorded.is_some_and(|prefix| value.starts_with(prefix)) {
+            prefixes.remove(attribute);
         }
     }
     prefixes

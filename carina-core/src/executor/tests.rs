@@ -1952,9 +1952,8 @@ fn carried_metadata_require_dispatch_evidence_and_map_retained_addresses() {
     let (a, b, n, d, old_d) = (id("a"), id("b"), id("n"), id("d"), id("old_d"));
     let recorded = StateDestroyDependencies::from_graph_projection([a.clone()], Kind::NotRecorded);
     let desired = StateDestroyDependencies::from_graph_projection([n.clone()], Kind::Value);
-    let recorded_prefixes = BTreeMap::from([("name".into(), "p-".into())]);
     let desired_prefixes = BTreeMap::from([("name".into(), "q-".into())]);
-    let proven_prefixes = BTreeMap::from([("name".into(), "q-applied-".into())]);
+    let evidenced_prefixes = BTreeMap::from([("name".into(), "q-observed-".into())]);
     for mutation in [false, true] {
         for sent in [false, true] {
             let mut result = empty_execution_result();
@@ -1994,13 +1993,11 @@ fn carried_metadata_require_dispatch_evidence_and_map_retained_addresses() {
             assert!(!values.contains(&a));
             assert_eq!(values.to_persisted(), explicit);
             assert_eq!(
-                evidence.prefixes(&recorded_prefixes, &desired_prefixes, &proven_prefixes),
+                evidence.prefixes(&desired_prefixes, &evidenced_prefixes),
                 if !mutation {
                     desired_prefixes.clone()
-                } else if sent {
-                    proven_prefixes.clone()
                 } else {
-                    recorded_prefixes.clone()
+                    evidenced_prefixes.clone()
                 }
             );
         }

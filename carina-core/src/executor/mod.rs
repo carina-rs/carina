@@ -1592,18 +1592,16 @@ enum CarriedPolicy {
 }
 
 impl CarriedMetadata {
-    /// Select desired prefixes only for unchanged rows, and proven prefixes
-    /// after a dispatched update. An unsent write retains the entire record.
+    /// Select desired prefixes for unchanged rows; otherwise use prefixes
+    /// evidenced by stored values, whether or not an update was dispatched.
     pub fn prefixes(
         &self,
-        recorded: &BTreeMap<String, String>,
         desired: &BTreeMap<String, String>,
-        proven_after_update: &BTreeMap<String, String>,
+        evidenced: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
         match self.policy {
             CarriedPolicy::Unchanged => desired.clone(),
-            CarriedPolicy::NotSent => recorded.clone(),
-            CarriedPolicy::SentUpdate => proven_after_update.clone(),
+            CarriedPolicy::NotSent | CarriedPolicy::SentUpdate => evidenced.clone(),
         }
     }
 

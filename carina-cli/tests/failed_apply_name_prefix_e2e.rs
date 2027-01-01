@@ -233,6 +233,44 @@ fn refresh_does_not_record_an_unapplied_prefix_edit() {
 }
 
 #[test]
+fn refresh_and_failed_apply_remove_stale_prefixes_after_literal_drift() {
+    let prefixed = "let d = mock.test.resource { name = 'd' comment_prefix = 'p-' }\n";
+    for failed_apply in [false, true] {
+        let s = Scenario::new(prefixed);
+        s.prefixed("comment", "p-");
+        let before = s.row();
+        let identifier = before["current"]["identifier"].as_str().unwrap();
+        s.write(
+            "main.crn",
+            if failed_apply {
+                "let n = mock.test.resource { name = 'n' }\n\
+                 let d = mock.test.resource { name = 'd' comment = 'lit' parent = n.identifier }\n"
+            } else {
+                "let d = mock.test.resource { name = 'd' comment = 'lit' }\n"
+            },
+        );
+        let mut mock = s.json(MOCK);
+        mock["states"][identifier]["comment"] = "lit".into();
+        s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+
+        if failed_apply {
+            s.apply(false, Some((CREATE, "test.resource.n")));
+        } else {
+            s.run(&["state", "refresh", "."], None, 0);
+        }
+        let row = s.row();
+        assert_eq!(row["current"]["attributes"]["comment"], "lit");
+        assert!(row["prefixes"].get("comment").is_none(), "{row}");
+        s.write("main.crn", prefixed);
+        let text = s.plan();
+        assert!(text.contains("~ mock.test.resource d"), "{text}");
+        s.apply(false, None);
+        s.prefixed("comment", "p-");
+        s.no_changes();
+    }
+}
+
+#[test]
 fn failed_updates_keep_the_prefix_of_the_stored_attribute() {
     for saved in [false, true] {
         let config = |prefix| {
