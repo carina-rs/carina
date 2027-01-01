@@ -4,6 +4,7 @@ use crate::resource::{PersistedDirectives, ResolvedDependencies};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::effect::deps::ApplyGraphInputs;
+use crate::explicit::PriorAuthoring;
 use crate::identifier::OtherInstanceMatches;
 
 use crate::effect::{
@@ -1204,6 +1205,7 @@ pub fn create_plan_with_cascades(
         managed.authored(),
         &dependents,
         &managed_current,
+        prev_explicit,
         registry,
         provider,
         outcome_unknown_import_replacements,
@@ -1477,7 +1479,8 @@ fn create_plan_parts(
                     .cloned()
                     .unwrap_or_else(|| PlanInputCurrent::absent(resource.id.clone()));
                 let saved = comparison_saved.get(&resource.id);
-                let prev_explicit_for_resource = prev_explicit.get(&resource.id);
+                let prev_explicit_for_resource =
+                    PriorAuthoring::from_plan(prev_explicit, &resource.id);
                 let Some(judged) = judge_current(
                     &mut plan,
                     current.current(),
@@ -1524,7 +1527,7 @@ fn create_plan_parts(
                                         saved,
                                         nested_write_only: saved_attrs
                                             .nested_write_only(&resource.id),
-                                        prev_explicit: prev_explicit_for_resource,
+                                        prev_explicit: &prev_explicit_for_resource,
                                         schema: Some(schema),
                                         context,
                                         observations: &context.observation(),
@@ -2121,6 +2124,7 @@ fn cascade_dependent_updates(
     managed: &[ResolvedResource],
     dependents: &CascadeDependents<'_>,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     registry: &SchemaRegistry,
     comparison_provider: &ProviderRouter,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
@@ -2142,6 +2146,7 @@ fn cascade_dependent_updates(
             // template attributes with create-only producer references.
             dependents.managed,
             current_states,
+            prev_explicit,
             registry,
             comparison_provider,
             outcome_unknown_import_replacements,
@@ -2278,6 +2283,7 @@ fn promote_pending_replaces_for_dependents(
     managed: &[ResolvedResource],
     unresolved_managed: &[CascadeSource],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
     registry: &SchemaRegistry,
     comparison_provider: &ProviderRouter,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
@@ -2322,10 +2328,11 @@ fn promote_pending_replaces_for_dependents(
                 |context| {
                     let views = super::comparison::project_authored_attribute_views(
                         &masked,
-                        None,
+                        &PriorAuthoring::from_plan(prev_explicit, &resource.id),
                         Some(schema),
                         context,
                     );
+                    let projected_context = context.with_left_origins(&views.current_origins);
                     let ref_attrs = cascade_ref_attrs(resource, dependency, &masked)
                         .into_iter()
                         .filter(|reference| {
@@ -2344,7 +2351,7 @@ fn promote_pending_replaces_for_dependents(
                                         .get(&reference.attribute)
                                         .map(|attribute| attribute.attr_type()),
                                     schema.defs(),
-                                    &context.at_path(&reference.attribute),
+                                    &projected_context.at_path(&reference.attribute),
                                 ),
                                 _ => true,
                             }
@@ -2766,6 +2773,7 @@ mod review_fix_tests {
                 &crate::data_source_value::DataSourceValues::empty(),
             ),
             &current,
+            &HashMap::new(),
             &schemas,
             &provider,
             &HashSet::new(),
