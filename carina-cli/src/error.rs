@@ -2181,9 +2181,16 @@ impl From<Box<carina_core::name_override::NameOverrideAdmissionError>> for AppEr
     }
 }
 
-impl From<carina_core::replacement::ReplacementAdmissionError> for AppError {
-    fn from(error: carina_core::replacement::ReplacementAdmissionError) -> Self {
-        Self::ReplacementAdmission(Box::new(error))
+impl From<carina_core::plan::PlanAdmissionError> for AppError {
+    fn from(error: carina_core::plan::PlanAdmissionError) -> Self {
+        match error {
+            carina_core::plan::PlanAdmissionError::Replacement(error) => {
+                Self::ReplacementAdmission(Box::new(error))
+            }
+            carina_core::plan::PlanAdmissionError::DeleteCycles(cycles) => {
+                Self::Config(cycles.to_string())
+            }
+        }
     }
 }
 

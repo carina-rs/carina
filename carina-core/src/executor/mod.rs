@@ -40,6 +40,7 @@ pub use checkpoint::{
 pub use deferred_dispatch::{
     AnonymousIdentityCollisionSource, DeferredChildOperation, DeferredCreateFailure,
 };
+pub(crate) use delete::delete_dependencies;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use delete::delete_permit_for_test;
@@ -54,6 +55,7 @@ use import::execute_import;
 pub use input_discharge::PreparedRequest;
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
+pub(crate) use parallel::dependency_cycle_components;
 pub use wait::StartMarker;
 
 pub use crate::data_source_value::UnresolvedDataSourceInput;

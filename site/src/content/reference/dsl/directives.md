@@ -438,6 +438,38 @@ remain. To continue, do one of these:
 If another tool has already changed the value to something else, nothing uses
 the old resource and Carina deletes it as usual.
 
+Two resources can also use each other. Here the real function still holds the
+ARN of `old_key`, because the path is ignored, and `old_key` now refers to the
+function:
+
+```crn
+let old_key = cloud.crypto.Key {
+  name        = 'old'
+  description = api.arn
+}
+
+let new_key = cloud.crypto.Key {
+  name = 'new'
+}
+
+let api = cloud.function.Function {
+  name    = 'api'
+  key_arn = new_key.arn     // the real function still holds the ARN of 'old'
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+If you remove both definitions, neither resource can be deleted first, so `plan`
+and `apply` stop with an error that lists them, and nothing changes. `destroy`
+stops too. Keep the definitions, take the path out of `ignore_changes`, and
+apply. Then remove both. If that apply reports no changes, the record of the old
+use stays, even when another tool has already changed the value: change one
+attribute of any resource and apply again. `plan` also stops when you replace
+both resources at once and no other resource still uses one of them.
+
 Carina compares the value that the provider returns with the values that
 identify the removed resource: its identifier, the values the provider decides,
 such as an ARN, and the attribute that the resource type declares as its unique
