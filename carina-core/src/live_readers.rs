@@ -942,7 +942,6 @@ impl LiveReaders {
         else {
             return;
         };
-        dependents.set_released_reader_advice(Vec::new());
         if !matches!(
             cause,
             CreateBeforeDestroyError::UnchangedUniqueName(_)
@@ -983,7 +982,10 @@ impl LiveReaders {
                     if !roots.iter().any(is_replaced) {
                         continue;
                     }
-                    if path.is_write_only() || !roots.iter().all(is_replaced) {
+                    if path.is_write_only()
+                        || crate::value::contains_secret(value)
+                        || !roots.iter().all(is_replaced)
+                    {
                         return None;
                     }
                     for observed in leaves.0.iter().filter(|observed| {
@@ -3122,6 +3124,7 @@ mod tests {
             SecretReference,
             Coalesce,
             IgnoredMapOtherRoot,
+            IgnoredMapSecret,
             ForChild,
             ForMember,
             UnboundForChild,
@@ -3202,6 +3205,7 @@ mod tests {
             Case::SecretReference,
             Case::Coalesce,
             Case::IgnoredMapOtherRoot,
+            Case::IgnoredMapSecret,
             Case::ForChild,
             Case::ForMember,
             Case::UnboundForChild,
@@ -3386,26 +3390,37 @@ mod tests {
                         }),
                     );
                 }
-                Case::IgnoredMapOtherRoot => {
+                Case::IgnoredMapOtherRoot | Case::IgnoredMapSecret => {
                     e.attributes.shift_remove("comment");
                     observed.remove("comment");
                     e.directives.ignore_changes =
                         resource("e", &["tags"]).directives.ignore_changes;
+                    let q = if matches!(case, Case::IgnoredMapSecret) {
+                        Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+                            text("private-secret"),
+                        )))
+                    } else {
+                        Value::root_resource_ref("u", "identifier", vec![])
+                    };
                     e.attributes.insert(
                         "tags".into(),
                         Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
                             ("p".into(), reference()),
-                            (
-                                "q".into(),
-                                Value::root_resource_ref("u", "identifier", vec![]),
-                            ),
+                            ("q".into(), q),
                         ]))),
                     );
                     observed.insert(
                         "tags".into(),
                         Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
                             ("p".into(), text("private-observed")),
-                            ("q".into(), text("u-old")),
+                            (
+                                "q".into(),
+                                text(if matches!(case, Case::IgnoredMapSecret) {
+                                    "public-observed"
+                                } else {
+                                    "u-old"
+                                }),
+                            ),
                         ]))),
                     );
                 }
@@ -3827,6 +3842,7 @@ mod tests {
                 "{case:?}: {rendered}"
             );
             assert!(!rendered.contains("private-token"), "{case:?}: {rendered}");
+            assert!(!rendered.contains("private-secret"), "{case:?}: {rendered}");
             if matches!(
                 case,
                 Case::Eligible
@@ -3862,7 +3878,7 @@ mod tests {
                     let advice = format!(
                         "If `mock.Test.{reader}` no longer uses `mock.Test.r`, write the {value} that the real resource has at {paths} \
                          instead of the {reference}, and apply. {check} is still a value of `mock.Test.r`, such as its identifier, \
-                         do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} {verb} in `ignore_changes`. \
+                         even in another spelling, do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} {verb} in `ignore_changes`. \
                          You can write the {reference} again after the apply."
                     );
                     assert_eq!(rendered.matches(&advice).count(), 1, "{case:?}: {rendered}");
@@ -3876,6 +3892,7 @@ mod tests {
                 );
             } else {
                 for phrase in [
+                    "no longer uses",
                     "write the value that the real resource has",
                     "The value is not sent",
                     "You can write the reference again",

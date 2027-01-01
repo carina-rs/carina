@@ -112,7 +112,7 @@ fn released_reader_advice(text: &str, reader: &str) {
     let advice = format!(
         "If `{reader}` no longer uses `mock.test.resource.r`, write the value that the real resource has at `comment` \
          instead of the reference, and apply. Check that value first: if it is still a value of `mock.test.resource.r`, such as its identifier, \
-         do not write it, because the apply would then delete a resource that is in use. The value is not sent, because `comment` is in `ignore_changes`. \
+         even in another spelling, do not write it, because the apply would then delete a resource that is in use. The value is not sent, because `comment` is in `ignore_changes`. \
          You can write the reference again after the apply."
     );
     mentions(text, &[&advice]);
@@ -1390,6 +1390,7 @@ fn released_reader_advice_respects_parsed_reader_sources() {
                 released_reader_advice(&text, &format!("mock.test.resource.{}", readers[0]));
             } else {
                 for phrase in [
+                    "no longer uses",
                     "write the value that the real resource has",
                     "The value is not sent",
                     "You can write the reference again",

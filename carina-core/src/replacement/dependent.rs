@@ -101,7 +101,7 @@ impl Dependents {
         &mut self,
         advice: Vec<crate::live_readers::ReleasedReaderAdvice>,
     ) {
-        if advice.is_empty() && self.evidence.is_none() {
+        if advice.is_empty() {
             return;
         }
         self.evidence
