@@ -10,10 +10,13 @@ pub use create_rows::{
 use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
-use carina_core::executor::{AcceptedRequest, AcceptedRequestKind, CarriedMetadata};
+use carina_core::executor::{
+    AcceptedRequest, AcceptedRequestKind, CarriedMetadata, CreateProvenance,
+};
 use carina_core::explicit::{
     self, DesiredAuthoringBasis, ExplicitFieldsView, PriorStoredAuthoring, StoredExplicit,
 };
+use carina_core::live_readers::{IdentifyingStrings, RowLeaves};
 pub use carina_core::name_override::NameOverride;
 use carina_core::name_override::NameOverrideSource;
 use carina_core::parser::StateBlockAddress;
@@ -574,8 +577,9 @@ pub struct PrefixReconciliationError {
 /// elements.
 #[derive(Debug, Clone, Copy)]
 pub enum RowBasis<'a> {
-    /// A provider accepted this create or update request.
-    Applied(&'a AcceptedRequest),
+    /// A provider accepted this create or update request. Metadata carries the
+    /// plan's move projection for any recorded value edges still in use.
+    Applied(&'a AcceptedRequest, &'a CarriedMetadata),
     /// Import established the desired authoring record without sending values.
     Imported,
     /// No desired write completed; rebuild desired metadata while retaining
@@ -586,8 +590,28 @@ pub enum RowBasis<'a> {
     Refreshed,
 }
 
+/// Producer generations from the state before a row write. Every desired row
+/// writer must supply these, including writers that cannot retire old edges.
+#[derive(Clone, Copy)]
+pub struct DependencyTargetRows<'a> {
+    state: &'a StateFile,
+    schemas: &'a SchemaRegistry,
+}
+
+#[derive(Clone, Copy)]
+struct RowRead<'a> {
+    attributes: &'a BTreeMap<String, SnapshotValue>,
+    observed: bool,
+}
+
 enum MetadataBasis<'a> {
-    Desired,
+    /// The desired values were sent to create a new object.
+    FreshCreate,
+    /// A previously recorded create may still hold its original input values.
+    ResumedCreate(&'a CarriedMetadata),
+    /// The update completed; ignored values were not part of that update.
+    Updated(&'a CarriedMetadata),
+    Imported,
     Carried(&'a CarriedMetadata),
     Refreshed(Option<&'a FinalDesiredAttributes>),
 }
@@ -602,9 +626,12 @@ fn resolve_row_metadata<S>(
     basis: MetadataBasis<'_>,
     existing: Option<&ResourceState>,
     resource: &ResolvedResource<S>,
-    stored_attributes: &BTreeMap<String, SnapshotValue>,
+    read: RowRead<'_>,
+    written: &ResourceState,
     schema: Option<&ResourceSchema>,
+    targets: DependencyTargetRows<'_>,
 ) -> RowMetadata {
+    let stored_attributes = read.attributes;
     // force_delete, create_before_destroy and prevent_destroy steer Carina's
     // own deletion, are not sent to a provider, and follow configuration at once.
     let mut directives = PersistedDirectives::desired_for(resource);
@@ -616,10 +643,115 @@ fn resolve_row_metadata<S>(
             prefixes: resource.prefixes.clone(),
         };
     };
+    let retained_dependencies = |evidence: &CarriedMetadata, all_leaves: bool| {
+        let values = written
+            .persisted_attributes()
+            .map(PersistedAttributes::to_values)
+            .unwrap_or_default();
+        let leaves = RowLeaves::new(
+            &values,
+            written.nested_write_only(),
+            targets
+                .schemas
+                .get(
+                    &resource.id.provider,
+                    &resource.id.resource_type,
+                    SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema()),
+            resource,
+        );
+        let incomplete = !read.observed
+            || !matches!(
+                written.current,
+                CurrentInstance::Applied { .. } | CurrentInstance::MissingIdentifier { .. }
+            )
+            || written.partial_read().is_some_and(|marker| {
+                all_leaves
+                    || resource
+                        .ignore_changes()
+                        .iter()
+                        .any(|ignored| marker.missing_attributes().contains(ignored.attribute()))
+            });
+        let mut recorded = existing.dependency_bindings.clone();
+        recorded.retain(|id| {
+            let mapped = evidence
+                .mapped_address(id.clone())
+                .unwrap_or_else(|_| id.clone());
+            if desired_dependencies.contains(&mapped) {
+                return true;
+            }
+            // Look up the recorded address, before projecting moves. A target's
+            // replacement may have changed both its identifier and its values.
+            let Some(target) = targets.state.find_resource_for_id(id.as_inner()) else {
+                return false;
+            };
+            if incomplete {
+                return true;
+            }
+            let target_schema = targets
+                .schemas
+                .get(
+                    &target.provider,
+                    &target.resource_type,
+                    SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema());
+            let current_values = target
+                .persisted_attributes()
+                .map(PersistedAttributes::to_values)
+                .unwrap_or_default();
+            let generations = std::iter::once((
+                target.identifier().map_or("", AppliedIdentifier::as_str),
+                current_values,
+            ))
+            .chain(target.deposed.iter().map(|generation| {
+                (
+                    generation.identifier.as_str(),
+                    generation.persisted_attributes().to_values(),
+                )
+            }))
+            .map(|(identifier, attributes)| {
+                IdentifyingStrings::from_attributes(identifier, &attributes, target_schema)
+            })
+            .collect::<Vec<_>>();
+            // This edge is non-desired, so desired leaves cannot come from its
+            // target. Known equal desired leaves can release it here without
+            // the plan-time provenance check; unknown values cannot compare equal.
+            generations.iter().all(IdentifyingStrings::is_empty)
+                || !leaves
+                    .retained_paths(
+                        (!all_leaves).then_some(resource.ignore_changes()),
+                        &BTreeSet::new(),
+                        &generations,
+                    )
+                    .is_empty()
+        });
+        let mut dependencies = recorded
+            .clone()
+            .try_map_addresses(|id| evidence.mapped_address(id))
+            .unwrap_or(recorded);
+        dependencies.extend_projected(desired_dependencies);
+        dependencies
+    };
     match basis {
-        MetadataBasis::Desired => RowMetadata {
+        MetadataBasis::FreshCreate | MetadataBasis::Imported => RowMetadata {
             directives,
             dependency_bindings: desired_dependencies.clone(),
+            prefixes: resource.prefixes.clone(),
+        },
+        MetadataBasis::ResumedCreate(evidence) => RowMetadata {
+            directives,
+            dependency_bindings: retained_dependencies(evidence, true),
+            prefixes: resource.prefixes.clone(),
+        },
+        MetadataBasis::Updated(evidence) => RowMetadata {
+            directives,
+            dependency_bindings: if resource.ignore_changes().is_empty() {
+                desired_dependencies.clone()
+            } else {
+                retained_dependencies(evidence, false)
+            },
             prefixes: resource.prefixes.clone(),
         },
         MetadataBasis::Carried(evidence) => {
@@ -627,8 +759,13 @@ fn resolve_row_metadata<S>(
                 .explicit_dependencies(&existing.directives.depends_on, &directives.depends_on);
             RowMetadata {
                 directives,
-                dependency_bindings: evidence
-                    .value_dependencies(&existing.dependency_bindings, desired_dependencies),
+                dependency_bindings: if evidence.is_unchanged()
+                    && !resource.ignore_changes().is_empty()
+                {
+                    retained_dependencies(evidence, false)
+                } else {
+                    evidence.value_dependencies(&existing.dependency_bindings, desired_dependencies)
+                },
                 prefixes: evidence.prefixes(
                     &resource.prefixes,
                     &evidenced_prefixes(existing, &resource.prefixes, stored_attributes),
@@ -726,7 +863,7 @@ pub enum ResourceStateWrite<'a> {
         state: &'a SnapshotState,
         basis: RowBasis<'a>,
     },
-    Observation(&'a HostIdentifiedCreate),
+    Observation(&'a HostIdentifiedCreate, &'a CarriedMetadata),
 }
 
 /// Published values retained until source-key selection and admission.
@@ -1246,6 +1383,83 @@ impl StateFile {
         &self.resources
     }
 
+    pub fn dependency_target_rows<'a>(
+        &'a self,
+        schemas: &'a SchemaRegistry,
+    ) -> DependencyTargetRows<'a> {
+        DependencyTargetRows {
+            state: self,
+            schemas,
+        }
+    }
+
+    /// Map every row and historical generation through completed moves.
+    /// Admitted moves have disjoint endpoints, so projection is idempotent.
+    pub fn map_unwritten_value_dependencies(
+        &mut self,
+        moves: &BTreeMap<ResolvedResourceId, ResolvedResourceId>,
+    ) {
+        let project = |edges: &StateDestroyDependencies| {
+            edges
+                .clone()
+                .try_map_addresses(|id| {
+                    Ok::<_, carina_core::resource::NotAManagedRow>(
+                        moves.get(&id).cloned().unwrap_or(id),
+                    )
+                })
+                .unwrap_or_else(|_| edges.clone())
+        };
+        for row in &mut self.resources {
+            row.dependency_bindings = project(&row.dependency_bindings);
+            for generation in &mut row.deposed {
+                generation.dependency_bindings = project(&generation.dependency_bindings);
+            }
+        }
+    }
+
+    fn dependency_addresses(&self) -> BTreeSet<ResolvedResourceId> {
+        let mut addresses = BTreeSet::new();
+        for row in &self.resources {
+            addresses.insert(row.id());
+            for generation in &row.deposed {
+                addresses.insert(ResolvedResourceId::with_provider_identity(
+                    row.provider.clone(),
+                    row.resource_type.clone(),
+                    row.identity.clone(),
+                    generation.provider_instance.clone(),
+                ));
+            }
+        }
+        addresses
+    }
+
+    /// Retire value edges only after all row removals and recovery are settled.
+    /// A deposed-only address is still present. Desired edges are kept even if
+    /// their target has not been written yet (for example, after a failed create).
+    /// Pre-existing dangling edges have no removal evidence and are preserved.
+    pub fn prune_absent_value_dependencies(
+        &mut self,
+        prior: &StateFile,
+        desired: &BTreeMap<ResolvedResourceId, StateDestroyDependencies>,
+    ) {
+        let present = self.dependency_addresses();
+        let retired: BTreeSet<_> = prior
+            .dependency_addresses()
+            .difference(&present)
+            .cloned()
+            .collect();
+        for row in &mut self.resources {
+            let desired = desired.get(&row.id());
+            let keep = |id: &ResolvedResourceId| {
+                !retired.contains(id) || desired.is_some_and(|edges| edges.contains(id))
+            };
+            row.dependency_bindings.retain(keep);
+            for generation in &mut row.deposed {
+                generation.dependency_bindings.retain(keep);
+            }
+        }
+    }
+
     /// Insert already-encoded export JSON in cross-crate tests while still
     /// enforcing the current persisted-value invariant.
     #[cfg(any(test, feature = "test-utils"))]
@@ -1527,12 +1741,25 @@ impl StateFile {
         resource: &ResolvedResource<S>,
         record: &UnknownCreateOutcome,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         old: impl IntoIterator<Item = DeposedInstance>,
     ) {
         let mut row = ResourceState::from_failed_create_record(record, existing);
-        row.update_directives(PersistedDirectives::desired_for(resource));
+        let metadata = resolve_row_metadata(
+            MetadataBasis::FreshCreate,
+            existing,
+            resource,
+            RowRead {
+                attributes: &BTreeMap::new(),
+                observed: false,
+            },
+            &row,
+            None,
+            targets,
+        );
+        row.update_directives(metadata.directives);
         row.binding = resource.binding.clone();
-        row.dependency_bindings = resource.state_value_destroy_dependencies().clone();
+        row.dependency_bindings = metadata.dependency_bindings;
         for mut old in old {
             if let Some(position) = row.deposed.iter().position(|generation| {
                 generation.identifier == old.identifier
@@ -3340,12 +3567,14 @@ impl ResourceState {
         &mut self,
         resource: &ResolvedResource<S>,
         existing: Option<&ResourceState>,
-        stored_attributes: &BTreeMap<String, SnapshotValue>,
+        read: RowRead<'_>,
         schema: Option<&ResourceSchema>,
         authoring_basis: DesiredAuthoringBasis<'_>,
         metadata_basis: MetadataBasis<'_>,
         comparison: &ComparisonContext<'_, R>,
+        targets: DependencyTargetRows<'_>,
     ) {
+        let stored_attributes = read.attributes;
         if let Some(existing) = existing {
             self.protected = existing.protected;
             self.name_overrides = existing.name_overrides.clone();
@@ -3359,8 +3588,10 @@ impl ResourceState {
             metadata_basis,
             existing,
             resource,
-            stored_attributes,
+            read,
+            self,
             schema,
+            targets,
         );
         self.update_directives(directives);
         self.dependency_bindings = dependency_bindings;
@@ -3396,21 +3627,26 @@ impl ResourceState {
     /// selected strictly as observed, then sent, then absent. Desired state
     /// controls masking but cannot introduce an unsent value. The create
     /// establishes the current desired resource as the authoring baseline.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_observation<S: Clone, R: ReferenceEquality>(
         resource: &ResolvedResource<S>,
         identified: &HostIdentifiedCreate,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         preferred_hashes: Option<&PersistedAttributes>,
+        metadata: &CarriedMetadata,
         comparison: &ComparisonContext<'_, R>,
     ) -> Result<Self, ResourceStateEncodingError> {
         Self::from_observation_with_final_desired(
             resource,
             identified,
             existing,
+            targets,
             schema,
             None,
             preferred_hashes,
+            metadata,
             comparison,
         )
     }
@@ -3422,6 +3658,7 @@ impl ResourceState {
         resource: &ResolvedResource<S>,
         source: ResourceStateWrite<'_>,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         final_desired: Option<&FinalDesiredValues>,
         preferred_hashes: Option<&PersistedAttributes>,
@@ -3433,6 +3670,7 @@ impl ResourceState {
                     resource,
                     state,
                     existing,
+                    targets,
                     schema,
                     basis,
                     final_desired,
@@ -3440,15 +3678,19 @@ impl ResourceState {
                     comparison,
                 )
             }
-            ResourceStateWrite::Observation(observed) => Self::from_observation_with_final_desired(
-                resource,
-                observed,
-                existing,
-                schema,
-                final_desired,
-                preferred_hashes,
-                comparison,
-            ),
+            ResourceStateWrite::Observation(observed, metadata) => {
+                Self::from_observation_with_final_desired(
+                    resource,
+                    observed,
+                    existing,
+                    targets,
+                    schema,
+                    final_desired,
+                    preferred_hashes,
+                    metadata,
+                    comparison,
+                )
+            }
         }
     }
 
@@ -3459,9 +3701,11 @@ impl ResourceState {
         resource: &ResolvedResource<S>,
         identified: &HostIdentifiedCreate,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         final_desired: Option<&FinalDesiredValues>,
         preferred_hashes: Option<&PersistedAttributes>,
+        metadata: &CarriedMetadata,
         comparison: &ComparisonContext<'_, R>,
     ) -> Result<Self, ResourceStateEncodingError> {
         let applied_desired =
@@ -3576,11 +3820,18 @@ impl ResourceState {
         row.populate_desired_metadata(
             resource,
             existing,
-            &stored_attributes,
+            RowRead {
+                attributes: &stored_attributes,
+                observed: matches!(identified.observation(), HostCreateObservation::Observed(_)),
+            },
             schema,
             authoring_basis,
-            MetadataBasis::Desired,
+            match identified.writeback().provenance() {
+                CreateProvenance::Fresh(_) => MetadataBasis::FreshCreate,
+                CreateProvenance::Resumed => MetadataBasis::ResumedCreate(metadata),
+            },
             comparison,
+            targets,
         );
         Ok(row)
     }
@@ -3590,6 +3841,8 @@ impl ResourceState {
     /// known authoring record. A legacy `Unrecorded` authoring record is seeded
     /// from desired keys. A freshly sent create encodes sent write-only and
     /// secret values and establishes the current desired authoring baseline.
+    /// Resumed value dependencies are resolved against both recorded and
+    /// desired metadata even when the rest of the prior row is carried.
     /// The desired resource and record cannot be supplied separately:
     ///
     /// ```compile_fail,E0061
@@ -3602,8 +3855,10 @@ impl ResourceState {
     pub fn from_in_flight<S: Clone, R: ReferenceEquality>(
         paired: InFlightResource<'_, S>,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         preferred_hashes: Option<&PersistedAttributes>,
+        metadata: &CarriedMetadata,
         comparison: &ComparisonContext<'_, R>,
     ) -> Result<Self, ResourceStateEncodingError> {
         let InFlightResource {
@@ -3623,15 +3878,28 @@ impl ResourceState {
             InFlightPersistence::Persisted => {
                 if let Some(existing) = existing {
                     let mut row = existing.clone();
-                    // A re-pend normally keeps the loaded row byte-for-byte,
+                    // A re-pend keeps the loaded values and authoring record,
                     // but a `moved` block deliberately changes the address
-                    // that owns it. Write the cloned metadata under the
+                    // that owns them. Write the cloned metadata under the
                     // desired/pending address so Move cleanup cannot delete
                     // the continuation we just preserved.
                     row.current = CurrentInstance::CreateInFlight {
                         pending: pending.clone(),
                     };
                     row.bind_to_id(&id);
+                    row.dependency_bindings = resolve_row_metadata(
+                        MetadataBasis::ResumedCreate(metadata),
+                        Some(existing),
+                        resource,
+                        RowRead {
+                            attributes: &BTreeMap::new(),
+                            observed: false,
+                        },
+                        &row,
+                        schema,
+                        targets,
+                    )
+                    .dependency_bindings;
                     row.prefixes = pending.prefixes().clone();
                     // A persisted continuation has no fresh provider
                     // attributes with which to reconcile completed versus
@@ -3686,11 +3954,21 @@ impl ResourceState {
         row.populate_desired_metadata(
             resource,
             existing,
-            &BTreeMap::new(),
+            RowRead {
+                attributes: &BTreeMap::new(),
+                observed: false,
+            },
             schema,
             authoring_basis,
-            MetadataBasis::Desired,
+            match pending.persistence() {
+                InFlightPersistence::Fresh(fresh) => match fresh.writeback().provenance() {
+                    CreateProvenance::Fresh(_) => MetadataBasis::FreshCreate,
+                    CreateProvenance::Resumed => MetadataBasis::ResumedCreate(metadata),
+                },
+                InFlightPersistence::Persisted => MetadataBasis::ResumedCreate(metadata),
+            },
             comparison,
+            targets,
         );
         row.bind_to_id(&id);
         row.prefixes = pending.prefixes().clone();
@@ -3710,6 +3988,7 @@ impl ResourceState {
     pub fn from_unknown_create_outcome<S, R: ReferenceEquality>(
         paired: UnknownCreateResource<'_, S>,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         comparison: &ComparisonContext<'_, R>,
     ) -> Self {
@@ -3732,11 +4011,15 @@ impl ResourceState {
         row.populate_desired_metadata(
             resource,
             existing,
-            &BTreeMap::new(),
+            RowRead {
+                attributes: &BTreeMap::new(),
+                observed: false,
+            },
             schema,
             DesiredAuthoringBasis::DesiredRead,
-            MetadataBasis::Desired,
+            MetadataBasis::FreshCreate,
             comparison,
+            targets,
         );
         row.bind_to_id(&id);
         row.prefixes = unknown.prefixes().clone();
@@ -3770,6 +4053,7 @@ impl ResourceState {
     /// preserved by the row-write path.
     ///
     /// Returns an error if any provider attribute value cannot be converted to JSON.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_provider_state_for_resource_and_schema<
         S: Clone,
         R: ReferenceEquality,
@@ -3778,6 +4062,7 @@ impl ResourceState {
         resource: &ResolvedResource<S>,
         state: &State<P>,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         row_basis: RowBasis<'_>,
         preferred_hashes: Option<&PersistedAttributes>,
@@ -3787,6 +4072,7 @@ impl ResourceState {
             resource,
             state,
             existing,
+            targets,
             schema,
             row_basis,
             None,
@@ -3807,6 +4093,7 @@ impl ResourceState {
         resource: &ResolvedResource<S>,
         state: &State<P>,
         existing: Option<&ResourceState>,
+        targets: DependencyTargetRows<'_>,
         schema: Option<&ResourceSchema>,
         row_basis: RowBasis<'_>,
         final_desired: Option<&FinalDesiredValues>,
@@ -3818,7 +4105,7 @@ impl ResourceState {
         // desired values that were actually accepted, or a secret selected by a
         // coalesce/function/interpolation can be persisted as provider plaintext.
         let applied_desired = match row_basis {
-            RowBasis::Applied(request) => Some(resource_with_secret_shape_union(
+            RowBasis::Applied(request, _) => Some(resource_with_secret_shape_union(
                 resource,
                 request.resolved_desired_attributes(),
             )?),
@@ -3837,7 +4124,7 @@ impl ResourceState {
             .unwrap_or_default();
         let mut accepted = BTreeSet::new();
         match row_basis {
-            RowBasis::Applied(request) => match request.kind() {
+            RowBasis::Applied(request, _) => match request.kind() {
                 AcceptedRequestKind::Create(_) => {
                     accepted.extend(
                         request
@@ -3867,7 +4154,7 @@ impl ResourceState {
                 .cloned(),
         );
         let desired_fallback = match row_basis {
-            RowBasis::Applied(request) => Self::selected_sent_attributes(
+            RowBasis::Applied(request, _) => Self::selected_sent_attributes(
                 writeback_resource,
                 request.sent_attributes(),
                 &desired_fallback,
@@ -3898,7 +4185,7 @@ impl ResourceState {
             } else {
                 let carries_previous = match row_basis {
                     RowBasis::Imported | RowBasis::Carried(_) | RowBasis::Refreshed => true,
-                    RowBasis::Applied(request) => match request.kind() {
+                    RowBasis::Applied(request, _) => match request.kind() {
                         AcceptedRequestKind::Create(_) => false,
                         AcceptedRequestKind::Update { removed, .. } => !removed.contains(key),
                     },
@@ -3914,7 +4201,7 @@ impl ResourceState {
         }
 
         let previous_hash_authority = match (previous, row_basis) {
-            (Some(previous), RowBasis::Applied(request)) => {
+            (Some(previous), RowBasis::Applied(request, _)) => {
                 // Rule 1 reads only the accepted request projection and sent set.
                 // Rule 2 uses the final plan witness, including for unsent keys.
                 let request_attributes = Cow::Owned(
@@ -3958,7 +4245,7 @@ impl ResourceState {
             .cloned()
             .unwrap_or_default();
         let (mut nested_write_only, keys_to_record) = match row_basis {
-            RowBasis::Applied(request) => match request.kind() {
+            RowBasis::Applied(request, _) => match request.kind() {
                 AcceptedRequestKind::Create(_) => (
                     NestedWriteOnlyRecord::default(),
                     request
@@ -4009,14 +4296,23 @@ impl ResourceState {
             },
         };
         let authoring_basis = match row_basis {
-            RowBasis::Applied(request) => {
+            RowBasis::Applied(request, _) => {
                 DesiredAuthoringBasis::Sent(request.sent_desired_attributes())
             }
             RowBasis::Imported => DesiredAuthoringBasis::DesiredRead,
             RowBasis::Carried(_) | RowBasis::Refreshed => DesiredAuthoringBasis::CarriedRead,
         };
         let metadata_basis = match row_basis {
-            RowBasis::Applied(_) | RowBasis::Imported => MetadataBasis::Desired,
+            RowBasis::Applied(request, evidence) => match request.kind() {
+                AcceptedRequestKind::Create(CreateProvenance::Fresh(_)) => {
+                    MetadataBasis::FreshCreate
+                }
+                AcceptedRequestKind::Create(CreateProvenance::Resumed) => {
+                    MetadataBasis::ResumedCreate(evidence)
+                }
+                AcceptedRequestKind::Update { .. } => MetadataBasis::Updated(evidence),
+            },
+            RowBasis::Imported => MetadataBasis::Imported,
             RowBasis::Carried(evidence) => MetadataBasis::Carried(evidence),
             RowBasis::Refreshed => {
                 MetadataBasis::Refreshed(final_desired.and_then(|values| values.get(&resource.id)))
@@ -4025,11 +4321,15 @@ impl ResourceState {
         rs.populate_desired_metadata(
             resource,
             existing,
-            &state.to_snapshot().attributes,
+            RowRead {
+                attributes: &state.to_snapshot().attributes,
+                observed: true,
+            },
             schema,
             authoring_basis,
             metadata_basis,
             comparison,
+            targets,
         );
         Ok(rs)
     }

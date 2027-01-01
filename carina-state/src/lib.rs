@@ -98,8 +98,8 @@ pub use backends::{local_backend_for_test, s3_backend_for_test};
 pub use heartbeat::{HeartbeatGuard, LockHeartbeat, LockLost, LockedStateWriter};
 pub use lock::{HeldLock, LockInfo};
 pub use state::{
-    CreateRowResources, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey,
-    DuplicateCreateResource, ImportTargetDisposition, InFlightResource, LoadedOrphans,
+    CreateRowResources, CurrentInstance, DependencyTargetRows, DeposedAttributes, DeposedInstance,
+    DeposedKey, DuplicateCreateResource, ImportTargetDisposition, InFlightResource, LoadedOrphans,
     NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind, ObservationStateAuthority,
     ObservedStateFile, OutcomeUnknownRow, PrefixReconciliationError, PreparedStateWrite,
     PublishedExports, ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis,

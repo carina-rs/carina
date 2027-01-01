@@ -2586,6 +2586,7 @@ fn diff_display_update_resource_with_provider(
                                 basis: RowBasis::Refreshed,
                             },
                             Some(existing_rs),
+                            state.dependency_target_rows(schemas),
                             resource_schema,
                             final_desired,
                             None,
@@ -5045,8 +5046,11 @@ mod tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("in-flight fixture must be encodable");
@@ -6523,8 +6527,13 @@ mod tests {
             &applied,
             &provider_state,
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
-            RowBasis::Applied(&accepted_create),
+            RowBasis::Applied(
+                &accepted_create,
+                &carina_core::executor::CarriedMetadata::unchanged_for_test(),
+            ),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
@@ -6566,6 +6575,8 @@ mod tests {
             &desired,
             &provider_state,
             Some(&prior),
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             RowBasis::Carried(&metadata),
             None,

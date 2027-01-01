@@ -439,6 +439,8 @@ async fn assert_public_desired_commands(shape: PublicDesiredCase) {
             &resolved,
             &prior,
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             carina_state::RowBasis::Imported,
             None,

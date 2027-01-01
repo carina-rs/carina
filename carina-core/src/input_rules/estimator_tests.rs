@@ -1734,7 +1734,12 @@ fn estimator_cannot_derive_proof_from_an_erased_final_value_without_source() {
     ));
     assert_eq!(
         FinalizedPlan::new(plan)
-            .check_inputs_with_types(&registry, &HashMap::new(), &InputTypeContext::empty())
+            .check_inputs_with_types(
+                &registry,
+                &HashMap::new(),
+                &InputTypeContext::empty(),
+                &crate::live_readers::LiveReaders::without_persisted_rows(),
+            )
             .unwrap()
             .pending_inputs()
             .len(),

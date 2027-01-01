@@ -3355,6 +3355,7 @@ mod historical_display_tests {
                 &carina_state::ObservedStateFile::for_test(None),
                 &self.schemas,
                 &carina_core::input_rules::InputTypeContext::empty(),
+                &carina_core::live_readers::LiveReaders::without_persisted_rows(),
                 &HashMap::new(),
                 &self.provider,
             )
@@ -4592,6 +4593,8 @@ mod managed_current_serde_tests {
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         );
@@ -4723,8 +4726,11 @@ mod managed_current_serde_tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("in-flight fixture must encode");
@@ -4779,8 +4785,11 @@ mod managed_current_serde_tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("in-flight fixture must encode");
@@ -4821,8 +4830,11 @@ mod managed_current_serde_tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("in-flight fixture must encode");
@@ -4888,6 +4900,8 @@ mod managed_current_serde_tests {
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         );

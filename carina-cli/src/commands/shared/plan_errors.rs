@@ -54,6 +54,8 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             }
             PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::AttributeRemoval(_)
+            | PlanErrorKind::RemovedResourceStillUsed(_)
+            | PlanErrorKind::MissingDeleteSnapshot
             | PlanErrorKind::InputRule { .. }
             | PlanErrorKind::ReplacementCannotCoexist(_)
             | PlanErrorKind::UnchangedUniqueName(_)

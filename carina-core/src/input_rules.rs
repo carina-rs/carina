@@ -840,6 +840,7 @@ impl<S> FinalizedPlan<S> {
     /// Admit every final desired write and resend-capable continuation. Existing
     /// diagnostics are retained; new diagnostics are sorted by routed address,
     /// path and code independently of declaration order.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn check_inputs(
         self,
         schemas: &SchemaRegistry,
@@ -848,15 +849,22 @@ impl<S> FinalizedPlan<S> {
     where
         S: Clone,
     {
-        self.check_inputs_with_types(schemas, current, &InputTypeContext::empty())
+        self.check_inputs_with_types(
+            schemas,
+            current,
+            &InputTypeContext::empty(),
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
     }
 
-    /// Admit using the one immutable declaration context retained for this plan.
+    /// Admit writes and removed-resource deletes using immutable declaration
+    /// context and live-reader evidence from the current invocation.
     pub fn check_inputs_with_types(
         mut self,
         schemas: &SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
         types: &InputTypeContext<S>,
+        readers: &crate::live_readers::LiveReaders,
     ) -> Result<InputCheckedPlan<S>, InputAdmissionFailure<S>>
     where
         S: Clone,
@@ -978,6 +986,9 @@ impl<S> FinalizedPlan<S> {
                     context,
                 },
             ));
+        }
+        for error in readers.errors(&self.plan, schemas) {
+            self.plan.add_error(error);
         }
         if self.plan.has_errors() {
             Err(InputAdmissionFailure {
@@ -1788,7 +1799,12 @@ impl<S: Clone> crate::plan::AdmittedPlan<S> {
         schemas: &SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
     ) -> Result<InputCheckedPlan<S>, InputAdmissionFailure<S>> {
-        self.check_inputs_with_types(schemas, current, &InputTypeContext::empty())
+        self.check_inputs_with_types(
+            schemas,
+            current,
+            &InputTypeContext::empty(),
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
     }
 
     /// Finalize the admitted effects and check them against retained declarations.
@@ -1797,8 +1813,10 @@ impl<S: Clone> crate::plan::AdmittedPlan<S> {
         schemas: &SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
         types: &InputTypeContext<S>,
+        readers: &crate::live_readers::LiveReaders,
     ) -> Result<InputCheckedPlan<S>, InputAdmissionFailure<S>> {
-        FinalizedPlan::new(self.into_unadmitted()).check_inputs_with_types(schemas, current, types)
+        FinalizedPlan::new(self.into_unadmitted())
+            .check_inputs_with_types(schemas, current, types, readers)
     }
 }
 

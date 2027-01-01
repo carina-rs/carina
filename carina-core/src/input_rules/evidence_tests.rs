@@ -1776,7 +1776,12 @@ fn suffix_estimation_uses_the_expression_bound_after_list_reordering() {
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved_input_fixture(actual, &schemas)));
     let rejected = FinalizedPlan::new(plan)
-        .check_inputs_with_types(&schemas, &HashMap::new(), &types)
+        .check_inputs_with_types(
+            &schemas,
+            &HashMap::new(),
+            &types,
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
         .unwrap_err();
     let paths = rejected
         .errors()
@@ -1871,7 +1876,12 @@ fn erased_reordered_instances_do_not_use_unmatched_authored_expressions() {
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved_input_fixture(actual, &schemas)));
     let checked = FinalizedPlan::new(plan)
-        .check_inputs_with_types(&schemas, &HashMap::new(), &types)
+        .check_inputs_with_types(
+            &schemas,
+            &HashMap::new(),
+            &types,
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
         .expect("unmatched authored instances cannot reject a valid normalized create");
     assert_eq!(checked.pending_inputs().len(), 1);
     let rows = checked.pending_rows(0);
@@ -2109,7 +2119,12 @@ fn possible_default_tags_keep_plan_absence_conditions_pending() {
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved_input_fixture(target, &schemas)));
     let checked = FinalizedPlan::new(plan)
-        .check_inputs_with_types(&schemas, &HashMap::new(), &types)
+        .check_inputs_with_types(
+            &schemas,
+            &HashMap::new(),
+            &types,
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
         .expect("possible default tags must not establish absence");
     assert_eq!(checked.pending_inputs().len(), 1);
 }

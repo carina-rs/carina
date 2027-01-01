@@ -2357,6 +2357,12 @@ impl NestedWriteOnlyRecord {
         self.0.get(key).map(Vec::as_slice)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[(LeafPath, PersistedValue)])> {
+        self.0
+            .iter()
+            .map(|(key, leaves)| (key.as_str(), leaves.as_slice()))
+    }
+
     /// Restore accepted leaves without consulting the current configuration.
     pub(crate) fn extend_observed_attributes(
         &self,

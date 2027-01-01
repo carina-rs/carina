@@ -397,3 +397,130 @@ not replace it for an ignored leaf.
 If another change replaces the resource, the replacement is a new create.
 Carina therefore sends the currently configured values for every path,
 including paths listed in `ignore_changes`.
+
+### Removing a resource that an ignored path still uses
+
+An ignored path may refer to another resource. Carina sends the value when it
+creates the resource and does not change it later, so the value can outlive the
+definition it came from:
+
+```crn
+let old_key = cloud.crypto.Key {
+  name = 'old'
+}
+
+cloud.function.Function {
+  name    = 'api'
+  key_arn = old_key.arn
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+If you remove the definition of `old_key` and refer to a new key instead, the
+function still uses the old one, so Carina does not delete it. `plan` and
+`apply` stop with an error that names the resources and the ignored paths, and
+nothing changes. This check does not cover a resource that is replaced under
+the same definition. To continue, do one of these:
+
+- Put the definition of the removed resource back.
+- Take the path out of `ignore_changes` and apply. This sends the configured
+  value, or replaces the resource if the value cannot be changed in place, so
+  first check that no other tool manages it. You can add the path to
+  `ignore_changes` again afterward.
+- Add a `removed` block for the resource to stop managing it without deleting
+  it.
+- Remove the definitions of the resources that use it too.
+
+If another tool has already changed the value to something else, nothing uses
+the old resource and Carina deletes it as usual.
+
+Carina compares the value that the provider returns with the values that
+identify the removed resource: its identifier, the values the provider decides,
+such as an ARN, and the attribute that the resource type declares as its unique
+name. It also finds the identifier, or an ARN that contains the identifier or
+the unique name, inside a longer value. For a write-only path it uses the last
+value it sent, because the provider does not return it. Carina cannot find a use
+in these cases, and deletes the resource:
+
+- The value was changed on the way, for example with `upper(...)`.
+- The value contains a name that you chose, as in `"role/${old.name}"`.
+- The value was written with `secret(...)` and the plan does not read it from
+  the provider, as with `--refresh=false`.
+- The value is a setting of the removed resource that does not identify it,
+  such as a tag, or the name of a type that does not declare a unique name:
+
+  ```crn
+  let old = cloud.queue.Queue {
+    name = 'old'      // the type does not declare `name` as unique
+  }
+
+  cloud.function.Function {
+    description = old.name
+
+    directives {
+      ignore_changes = [description]
+    }
+  }
+  ```
+
+- The value came through another resource. Here the function holds the ID that
+  `proxy` once got from `old`, but it refers only to `proxy`:
+
+  ```crn
+  let proxy = cloud.crypto.Alias {
+    key_id = old.id
+  }
+
+  cloud.function.Function {
+    key_id = proxy.key_id
+
+    directives {
+      ignore_changes = [key_id]
+    }
+  }
+  ```
+
+- The value is an optional setting that you left out and the provider filled in:
+
+  ```crn
+  let old = cloud.crypto.Key {
+    name = 'old'      // `alias` is left out; the provider chooses one
+  }
+
+  cloud.function.Function {
+    key_alias = old.alias
+
+    directives {
+      ignore_changes = [key_alias]
+    }
+  }
+  ```
+
+The check can also stop when nothing needs the resource. This happens when the
+provider decides the same value for several resources, such as an account
+number. Here the definition of `old`, which the function referred to before, was
+replaced by `new`. Both keys have the same owner, but `new` does not exist yet,
+so Carina sees only that the function holds the owner of `old`:
+
+```crn
+let new = cloud.crypto.Key {
+  name = 'new'
+}
+
+cloud.function.Function {
+  owner_id = new.owner_id
+
+  directives {
+    ignore_changes = [owner_id]
+  }
+}
+```
+
+Use one of the ways above to continue.
+
+The same rule applies to a resource whose creation did not finish. It may
+already exist with a value of the removed resource, so `plan` stops until the
+creation is resolved.

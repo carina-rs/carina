@@ -5,11 +5,260 @@ use carina_core::row_protection::DeclaredProtections;
 use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
+mod row_metadata;
 
 fn unchanged_dependencies(id: &ResourceId) -> CarriedMetadata {
     let result: carina_core::executor::ExecutionResult =
         carina_core::executor::ExecutionResult::empty();
     result.carried_metadata(&carina_core::plan::Plan::new(), id)
+}
+
+fn assert_row_metadata_basis(case: &str, retained_edges: [bool; 2]) {
+    use carina_core::effect::{Effect, MoveEdge};
+    use carina_core::resource::StateDependencyKind as Kind;
+
+    let id = |name| ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None);
+    let (a, old, b, n) = (id("a"), id("old"), id("b"), id("n"));
+    let context =
+        carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.resource")
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let mut targets = StateFile::new();
+    for name in ["a", "old"] {
+        targets
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", name, "mock", format!("{name}-id"))
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    for (ignored, retained) in [(false, retained_edges[0]), (true, retained_edges[1])] {
+        let ignore = if ignored {
+            "ignore_changes = [comment]"
+        } else {
+            ""
+        };
+        let parsed = carina_core::parser::parse_file(
+            &format!(
+                "let n = mock.test.resource {{}}\nlet d = mock.test.resource {{ \
+                 comment = n.identifier directives {{ depends_on = [n] {ignore} }} }}"
+            ),
+            std::path::Path::new("test.crn"),
+            &context,
+        )
+        .unwrap()
+        .into_expanded(&schemas, &context)
+        .unwrap();
+        let graph =
+            carina_core::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+        let mut desired_resource = parsed.resources[1].clone();
+        desired_resource
+            .prefixes
+            .insert("name".into(), "desired-".into());
+        let resource = graph.resolve_resource(desired_resource, &schemas).unwrap();
+        let mut existing: ResourceState = serde_json::from_value(serde_json::json!({
+            "provider": "mock", "resource_type": "test.resource", "identity": "d",
+            "current": {"kind": "applied", "identifier": "d-id",
+                        "attributes": {"comment": "a-id/old-id"}, "nested_write_only": {}},
+            "dependency_bindings": [
+                {"provider": "mock", "resource_type": "test.resource", "identity": "a",
+                 "kind": "Value"},
+                {"provider": "mock", "resource_type": "test.resource", "identity": "old",
+                 "kind": "OrderOnlyThroughWait"},
+                {"provider": "mock", "resource_type": "test.resource", "identity": "n",
+                 "kind": "OrderOnlyThroughWait"},
+            ],
+        }))
+        .unwrap();
+        existing.directives.depends_on =
+            StateDestroyDependencies::from_test_dependencies([a.clone()]).to_persisted();
+        existing.prefixes.insert("name".into(), "recorded-".into());
+        let mut plan = carina_core::plan::Plan::new();
+        plan.add(Effect::Move(MoveEdge::for_test(
+            old.clone(),
+            b.clone(),
+            None,
+        )));
+        let result: carina_core::executor::ExecutionResult =
+            carina_core::executor::ExecutionResult::empty();
+        let metadata = result.carried_metadata(&plan, &resource.id);
+        let basis = || match case {
+            "fresh" => MetadataBasis::FreshCreate,
+            "resumed" => MetadataBasis::ResumedCreate(&metadata),
+            "updated" => MetadataBasis::Updated(&metadata),
+            "imported" => MetadataBasis::Imported,
+            "unchanged" => MetadataBasis::Carried(&metadata),
+            _ => unreachable!(),
+        };
+        let row = resolve_row_metadata(
+            basis(),
+            Some(&existing),
+            &resource,
+            RowRead {
+                attributes: &BTreeMap::new(),
+                observed: true,
+            },
+            &existing,
+            None,
+            targets.dependency_target_rows(&schemas),
+        );
+        let expected = if retained {
+            BTreeSet::from([a.clone(), b.clone(), n.clone()])
+        } else {
+            BTreeSet::from([n.clone()])
+        };
+        assert_eq!(
+            row.dependency_bindings
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            expected,
+            "{case}/{ignored}"
+        );
+        assert_eq!(row.dependency_bindings.kind(&n), Some(Kind::Value));
+        if retained {
+            assert_eq!(row.dependency_bindings.kind(&a), Some(Kind::Value));
+            assert_eq!(
+                row.dependency_bindings.kind(&b),
+                Some(Kind::OrderOnlyThroughWait)
+            );
+        }
+        assert_eq!(
+            row.directives.depends_on,
+            resource.persisted_explicit_destroy_dependencies()
+        );
+        if case == "unchanged" {
+            assert_eq!(row.prefixes, resource.prefixes);
+        }
+        let new_row = resolve_row_metadata(
+            basis(),
+            None,
+            &resource,
+            RowRead {
+                attributes: &BTreeMap::new(),
+                observed: true,
+            },
+            &existing,
+            None,
+            targets.dependency_target_rows(&schemas),
+        );
+        assert_eq!(
+            new_row.dependency_bindings,
+            *resource.state_value_destroy_dependencies()
+        );
+    }
+}
+
+#[test]
+fn fresh_create_metadata_uses_only_desired_edges() {
+    assert_row_metadata_basis("fresh", [false, false]);
+}
+
+#[test]
+fn resumed_create_metadata_keeps_mapped_recorded_and_desired_edges() {
+    assert_row_metadata_basis("resumed", [true, true]);
+}
+
+#[test]
+fn updated_metadata_keeps_recorded_edges_only_with_ignore_changes() {
+    assert_row_metadata_basis("updated", [false, true]);
+}
+
+#[test]
+fn imported_metadata_uses_only_desired_edges() {
+    assert_row_metadata_basis("imported", [false, false]);
+}
+
+#[test]
+fn unchanged_metadata_keeps_recorded_edges_only_with_ignore_changes() {
+    assert_row_metadata_basis("unchanged", [false, true]);
+}
+
+#[test]
+fn absent_value_edges_are_pruned_after_the_last_target_generation_is_removed() {
+    let id = |name, route| {
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", name, route)
+    };
+    let (a, n, desired_missing, absent) = (
+        id("a", None),
+        id("n", None),
+        id("desired-missing", None),
+        id("absent", None),
+    );
+    let old_route = id("a", Some("old-route".into()));
+    let mut state = StateFile::new();
+    let producer: ResourceState = serde_json::from_value(serde_json::json!({
+        "provider": "mock", "resource_type": "test.resource", "identity": "a",
+        "current": {"kind": "applied", "identifier": "a-id", "attributes": {},
+                    "nested_write_only": {}},
+        "deposed": [{
+            "key": "old-a", "identifier": "old-a-id", "provider_instance": "old-route",
+            "attributes": {}, "dependency_bindings": [],
+        }],
+    }))
+    .unwrap();
+    let dependencies = StateDestroyDependencies::from_test_dependencies([
+        a.clone(),
+        old_route.clone(),
+        n.clone(),
+        desired_missing.clone(),
+        absent.clone(),
+    ]);
+    let mut reader: ResourceState = serde_json::from_value(serde_json::json!({
+        "provider": "mock", "resource_type": "test.resource", "identity": "d",
+        "current": {"kind": "applied", "identifier": "d-id", "attributes": {},
+                    "nested_write_only": {}},
+        "dependency_bindings": dependencies,
+        "deposed": [{
+            "key": "old-d", "identifier": "old-d-id", "attributes": {},
+            "dependency_bindings": dependencies,
+        }],
+    }))
+    .unwrap();
+    reader.directives.depends_on = dependencies.to_persisted();
+    let reader_id = reader.id();
+    let explicit = reader.directives.depends_on.clone();
+    state.upsert_resource(producer).unwrap();
+    state.upsert_resource(reader).unwrap();
+    state
+        .upsert_resource(ResourceState::try_applied("test.resource", "n", "mock", "n-id").unwrap())
+        .unwrap();
+    let desired = BTreeMap::from([(
+        reader_id.clone(),
+        StateDestroyDependencies::from_test_dependencies([n.clone(), desired_missing.clone()]),
+    )]);
+    state.prune_absent_value_dependencies(&state.clone(), &desired);
+    let row = state.find_resource_for_id(reader_id.as_inner()).unwrap();
+    // An edge already dangling at load has no evidence of a completed removal.
+    assert!(row.dependency_bindings.contains(&absent));
+    assert_eq!(row.dependency_bindings, row.deposed[0].dependency_bindings);
+    // Removing the current generation still leaves a row with a live deposed a.
+    let prior = state.clone();
+    state.remove_resource("mock", "test.resource", "a");
+    state.prune_absent_value_dependencies(&prior, &desired);
+    let row = state.find_resource_for_id(reader_id.as_inner()).unwrap();
+    assert!(row.dependency_bindings.contains(&a));
+    assert!(row.dependency_bindings.contains(&old_route));
+    let key = state.find_resource_for_id(a.as_inner()).unwrap().deposed[0]
+        .key
+        .clone();
+    let prior = state.clone();
+    state.remove_deposed_generation("mock", "test.resource", "a", &key);
+    state.prune_absent_value_dependencies(&prior, &desired);
+    let row = state.find_resource_for_id(reader_id.as_inner()).unwrap();
+    let mut expected = desired[&reader_id].clone();
+    expected.extend_projected(&StateDestroyDependencies::from_test_dependencies([absent]));
+    assert_eq!(row.dependency_bindings, expected);
+    assert_eq!(row.deposed[0].dependency_bindings, expected);
+    assert_eq!(row.directives.depends_on, explicit);
 }
 
 #[test]
@@ -176,6 +425,7 @@ fn refreshed_dependencies_require_every_referencing_attribute_to_match() {
             &resource,
             &provider,
             Some(&prior),
+            StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
             None,
             RowBasis::Refreshed,
             (case != "no-witness").then_some(&desired),
@@ -1076,6 +1326,7 @@ fn resource_state_from_provider_state_for_resource_and_schema_for_test<
         resource,
         state,
         existing,
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         schema,
         row_basis,
         Some(&final_desired),
@@ -1097,9 +1348,11 @@ fn resource_state_from_observation_for_test<S: Clone>(
         resource,
         identified,
         existing,
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         schema,
         Some(&final_desired),
         preferred_hashes,
+        &CarriedMetadata::unchanged_for_test(),
         &exact_comparison_context(),
     )
 }
@@ -1301,6 +1554,7 @@ fn create_outcome_unknown_row_retains_recorded_issued_names() {
                 .outcome_unknown(&unknown)
                 .unwrap(),
             Some(&state.resources()[0]),
+            StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
             None,
             &exact_comparison_context(),
         );
@@ -3119,7 +3373,7 @@ fn from_provider_state_aligns_reordered_nested_and_provider_added_list_elements(
         &provider_state,
         None,
         None,
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .unwrap();
@@ -3199,9 +3453,12 @@ fn state_writeback_uses_explicit_basis_per_sent_top_level_attribute() {
         &prior_provider,
         None,
         None,
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &prepared_write::create_permit(&resource),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(&prepared_write::create_permit(
+                &resource,
+            )),
+            &CarriedMetadata::unchanged_for_test(),
+        ),
         None,
     )
     .expect("create writeback records the server default");
@@ -3246,7 +3503,7 @@ fn state_writeback_uses_explicit_basis_per_sent_top_level_attribute() {
         &updated_provider,
         Some(&prior),
         None,
-        RowBasis::Applied(&update),
+        RowBasis::Applied(&update, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("update writeback");
@@ -3527,7 +3784,7 @@ fn state_writer_accepted_remove_clears_authored_and_pending_returned_defaults() 
             &fresh,
             Some(&prior),
             None,
-            RowBasis::Applied(&accepted),
+            RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
             None,
         )
         .unwrap();
@@ -3672,7 +3929,7 @@ fn state_writer_reauthored_paths_clear_pending_on_applied_and_carried_rows() {
         read.attributes
             .insert("settings".to_string(), list_rule(read_port, Some("old")));
         for basis in [
-            RowBasis::Applied(&accepted),
+            RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
             RowBasis::Carried(&unchanged_dependencies(&desired.id)),
         ] {
             let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
@@ -4503,7 +4760,7 @@ fn carried_whole_value_clears_when_readded_field_has_a_unique_pair() {
         &provider,
         Some(&refreshed),
         Some(&schema),
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("successful apply rebuilds the authoring record");
@@ -7445,7 +7702,7 @@ fn accepted_create_records_write_only_attributes() {
         &provider_state,
         None,
         Some(&schema),
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .unwrap();
@@ -7575,9 +7832,12 @@ fn accepted_create_does_not_record_write_only_attribute_absent_from_desired() {
         &provider_state,
         None,
         Some(&schema),
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &prepared_write::create_permit(&resource),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(&prepared_write::create_permit(
+                &resource,
+            )),
+            &CarriedMetadata::unchanged_for_test(),
+        ),
         None,
     )
     .unwrap();
@@ -7635,9 +7895,12 @@ fn accepted_write_only_does_not_overwrite_protected_provider_value() {
         &provider_state,
         None,
         Some(&schema),
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &prepared_write::create_permit(&resource),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(&prepared_write::create_permit(
+                &resource,
+            )),
+            &CarriedMetadata::unchanged_for_test(),
+        ),
         None,
     )
     .unwrap();
@@ -8244,8 +8507,9 @@ fn previous_secret_hash_grafted_map_row(
         &resource,
         &state,
         Some(&existing),
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         None,
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         None,
         None,
         &exact_comparison_context(),
@@ -8329,8 +8593,9 @@ fn previous_secret_hash_grafted_leaf_with_desired_secret_sibling_is_protected() 
         &resource,
         &state,
         Some(&existing),
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         None,
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         None,
         None,
         &exact_comparison_context(),
@@ -8628,8 +8893,9 @@ fn previous_secret_hash_opaque_ancestor_with_desired_secret_sibling_is_protected
                 &resource,
                 &state,
                 Some(&existing),
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 None,
-                RowBasis::Applied(&request),
+                RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
                 witness,
                 None,
                 &exact_comparison_context(),
@@ -8687,8 +8953,9 @@ fn previous_secret_hash_wholly_ignored_key_is_protected() {
             &resource,
             &state,
             Some(&existing),
+            StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
             None,
-            RowBasis::Applied(&request),
+            RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
             witness,
             None,
             &exact_comparison_context(),
@@ -8995,6 +9262,7 @@ fn previous_secret_hash_carried_imported_release_uses_only_final_desired() {
                 &resource,
                 &state,
                 Some(&existing),
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 None,
                 basis,
                 witness,
@@ -9054,8 +9322,9 @@ fn previous_secret_hash_unsent_update_uses_final_plan_desired() {
         &resource,
         &state,
         Some(&existing),
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         None,
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         Some(&desired),
         None,
         &exact_comparison_context(),
@@ -9410,8 +9679,10 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
             .in_flight(&pending)
             .unwrap(),
         None,
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         Some(schema.as_schema()),
         None,
+        &CarriedMetadata::unchanged_for_test(),
         &exact_comparison_context(),
     )
     .unwrap();
@@ -9419,8 +9690,10 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
         &resource,
         &identified,
         None,
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         Some(schema.as_schema()),
         None,
+        &CarriedMetadata::unchanged_for_test(),
         &exact_comparison_context(),
     )
     .unwrap();
@@ -9429,7 +9702,7 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
         &observed,
         None,
         Some(schema.as_schema()),
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .unwrap();
@@ -9617,8 +9890,10 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
                     .in_flight(&pending)
                     .unwrap(),
                 None,
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 None,
                 None,
+                &CarriedMetadata::unchanged_for_test(),
                 &exact_comparison_context(),
             )
             .unwrap();
@@ -9725,8 +10000,10 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
             .in_flight(&pending)
             .unwrap(),
         None,
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         Some(schema.as_schema()),
         None,
+        &CarriedMetadata::unchanged_for_test(),
         &exact_comparison_context(),
     )
     .unwrap();
@@ -9735,7 +10012,7 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
         &observed,
         None,
         Some(schema.as_schema()),
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .unwrap();
@@ -10097,9 +10374,12 @@ fn accepted_write_only_keeps_raw_legacy_shaped_text_plain() {
         .with_identifier("plain-id"),
         None,
         Some(&schema),
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &prepared_write::create_permit(&resource),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(&prepared_write::create_permit(
+                &resource,
+            )),
+            &CarriedMetadata::unchanged_for_test(),
+        ),
         None,
     )
     .expect("marker-shaped desired plaintext is ordinary text");
@@ -10190,7 +10470,7 @@ fn nested_write_only_record_lifecycle_hashes_sent_secrets_and_clears_on_remove()
         &provider_state(&added_resource),
         None,
         Some(&schema),
-        RowBasis::Applied(&add),
+        RowBasis::Applied(&add, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("sent nested write-only attribute records provenance");
@@ -10229,7 +10509,7 @@ fn nested_write_only_record_lifecycle_hashes_sent_secrets_and_clears_on_remove()
         &provider_state(&replaced_resource),
         Some(&added),
         Some(&schema),
-        RowBasis::Applied(&replace),
+        RowBasis::Applied(&replace, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("replace refreshes nested write-only provenance");
@@ -10251,7 +10531,7 @@ fn nested_write_only_record_lifecycle_hashes_sent_secrets_and_clears_on_remove()
         &provider_state(&replaced_resource),
         Some(&replaced),
         Some(&schema),
-        RowBasis::Applied(&reassert),
+        RowBasis::Applied(&reassert, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("reassert refreshes nested write-only provenance");
@@ -10276,7 +10556,7 @@ fn nested_write_only_record_lifecycle_hashes_sent_secrets_and_clears_on_remove()
         .with_identifier("resource-id"),
         Some(&reasserted),
         Some(&schema),
-        RowBasis::Applied(&remove),
+        RowBasis::Applied(&remove, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("remove clears nested write-only provenance");
@@ -10347,7 +10627,7 @@ fn nested_write_only_record_hashes_leaf_under_secret_wrapped_struct() {
         &provider_state,
         None,
         Some(&schema),
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("secret-wrapped nested write-only leaf is persistable");
@@ -11021,7 +11301,7 @@ fn from_provider_state_imported_demotion_releases_only_equal_public_value() {
             &provider,
             Some(&imported),
             None,
-            RowBasis::Applied(&request),
+            RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
             None,
         )
         .unwrap();
@@ -11082,7 +11362,7 @@ fn write_only_secret_to_plain_demotion_merges_plain_desired_value() {
         &provider_state,
         Some(&existing),
         Some(&schema),
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("provider state should serialize");
@@ -11137,7 +11417,7 @@ fn accepted_update_keeps_unsent_write_only_value_with_request_only_key() {
         .with_identifier("resource-id"),
         Some(&existing),
         Some(&schema),
-        RowBasis::Applied(&request),
+        RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .expect("non-write-only normalized patch keys must not fail state writeback");
@@ -12181,7 +12461,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
         &current,
         Some(row),
         None,
-        RowBasis::Applied(&accepted),
+        RowBasis::Applied(&accepted, &CarriedMetadata::unchanged_for_test()),
         None,
     )
     .unwrap();
@@ -12804,7 +13084,7 @@ fn previous_secret_hash_omitted_public_value_keeps_root_and_nested_hashes() {
         for basis in [
             RowBasis::Carried(&unchanged_dependencies(&resource.id)),
             RowBasis::Imported,
-            RowBasis::Applied(&request),
+            RowBasis::Applied(&request, &CarriedMetadata::unchanged_for_test()),
         ] {
             let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
                 &resource,
@@ -12904,6 +13184,7 @@ fn previous_secret_hash_carried_float_uses_fresh_plan_numeric_comparison() {
         &resource,
         &provider,
         Some(&previous),
+        StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
         Some(schema.as_schema()),
         RowBasis::Carried(&unchanged_dependencies(&resource.id)),
         Some(&final_desired),
@@ -13044,6 +13325,7 @@ fn previous_secret_hash_release_follows_fresh_plan_comparison() {
                 &resource,
                 &provider,
                 Some(&existing),
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 schema.as_ref().map(|schema| schema.as_schema()),
                 basis,
                 Some(&desired),
@@ -13206,6 +13488,7 @@ fn previous_secret_hash_release_empty_structs_follow_fresh_plan_comparison() {
                 &resource,
                 &provider,
                 Some(&existing),
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 Some(schema.as_schema()),
                 basis,
                 Some(&desired),
@@ -13420,6 +13703,7 @@ fn previous_secret_hash_release_uses_prepared_final_comparison() {
                 &resource,
                 &provider,
                 Some(&previous),
+                StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                 Some(schema.as_schema()),
                 basis,
                 Some(&final_desired),
