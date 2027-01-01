@@ -482,6 +482,9 @@ fn ignored_values_stop_removed_producer_before_mutations() {
         s.run(APPLY, 0);
         case.write(&s, true);
         s.stopped_all(case.readers, Some(case.path));
+        if case.label == "01" {
+            s.stopped(&["plan", ".", "--refresh=false"], "d", Some(case.path));
+        }
     }
 }
 
@@ -526,48 +529,80 @@ fn unfinished_creates_stop_removed_producer_before_resume() {
 
 #[test]
 fn unrelated_ignored_values_allow_removal() {
-    for (label, fields, ignored, external_comment) in [
-        ("08", "comment = SOURCE.identifier", "comment", Some("ext")),
+    for (label, producer_fields, fields, ignored, external) in [
+        (
+            "08",
+            "",
+            "comment = SOURCE.identifier",
+            "comment",
+            vec![("d", "comment", json!("ext"))],
+        ),
         (
             "13",
+            "",
             "comment = 'img:v1' parent = SOURCE.identifier",
             "comment",
-            Some("img:v2"),
+            vec![("d", "comment", json!("img:v2"))],
         ),
         (
             "13b",
+            "tags = { env = 'prod' }",
             "comment = 'img:v1' parent = SOURCE.identifier tags = { env = 'prod' }",
             "tags, comment",
-            Some("img:v2"),
+            vec![("d", "comment", json!("img:v2"))],
         ),
         (
             "13c",
+            "",
             "comment = 'img:v1' parent = SOURCE.identifier tags = { own = 'd' }",
             "tags, comment",
-            Some("img:v2"),
+            vec![
+                ("d", "comment", json!("img:v2")),
+                ("d", "tags", json!({ "own": "d", "env": "prod" })),
+                ("a", "tags", json!({ "env": "prod" })),
+            ],
         ),
         (
             "13d",
+            "",
             "comment = 'a' parent = SOURCE.identifier",
             "comment",
-            None,
+            vec![],
+        ),
+        (
+            "13e",
+            "domain_validation_options = ['s3:ListBucket', 's3:GetObject']",
+            "parent = SOURCE.identifier domain_validation_options = ['s3:ListBucket', 's3:GetObject']",
+            "domain_validation_options",
+            vec![(
+                "d",
+                "domain_validation_options",
+                json!(["s3:GetObject", "s3:ListBucket"]),
+            )],
+        ),
+        (
+            "13f",
+            "tags = { owner = 'prod' }",
+            "parent = SOURCE.identifier tags = { env = 'dev' }",
+            "tags",
+            vec![("d", "tags", json!({ "env": "prod" }))],
+        ),
+        (
+            "13g",
+            "comment = 'img:v2'",
+            "comment = 'img:v1' parent = SOURCE.identifier",
+            "comment",
+            vec![("d", "comment", json!("img:v2"))],
         ),
     ] {
         let config = |source| {
-            let mut main = configuration(source, fields, ignored);
-            if label == "13b" {
-                main = main.replacen("name = 'a'", "name = 'a' tags = { env = 'prod' }", 1);
-            }
-            main
+            resource(source, source, producer_fields)
+                + &reader(&fields.replace("SOURCE", source), ignored)
         };
         let s = Scenario::applied(label, &config("a"));
         let a = s.row("a");
-        if let Some(comment) = external_comment {
-            s.external("d", "comment", json!(comment));
-        }
-        if label == "13c" {
-            s.external("d", "tags", json!({ "own": "d", "env": "prod" }));
-            s.external("a", "tags", json!({ "env": "prod" }));
+        for (identity, attribute, value) in external {
+            s.external(identity, attribute, value);
         }
         let d = s.actual("d");
         s.write("main.crn", config("n"));
@@ -587,18 +622,47 @@ fn unrelated_ignored_values_allow_removal() {
             let actual = s.actual("d");
             assert_eq!(actual["comment"], d["comment"], "{label}");
             assert_eq!(actual["parent"], s.actual("n")["identifier"], "{label}");
-            if label == "13b" {
-                assert_eq!(actual["tags"], json!({ "env": "prod" }), "{label}");
-            } else if label == "13c" {
-                assert_eq!(
-                    actual["tags"],
-                    json!({ "own": "d", "env": "prod" }),
-                    "{label}"
-                );
+            for attribute in ["tags", "domain_validation_options"] {
+                assert_eq!(actual[attribute], d[attribute], "{label}: {attribute}");
             }
         }
         s.gone("a", &a);
     }
+
+    // The shared value identifies v, which stays; it does not identify a.
+    let s = Scenario::applied(
+        "13h",
+        &(producer("v")
+            + &resource("a", "a", "parent = v.identifier")
+            + &reader("comment = v.identifier parent = a.identifier", "comment")),
+    );
+    let (a, v, actual_v, d) = (s.row("a"), s.row("v"), s.actual("v"), s.actual("d"));
+    s.write(
+        "main.crn",
+        producer("v")
+            + &producer("w")
+            + &configuration(
+                "n",
+                "comment = w.identifier parent = SOURCE.identifier",
+                "comment",
+            ),
+    );
+    s.unchanged(PLAN, 0);
+    s.run(APPLY, 0);
+    s.mutations_are(&[
+        "create test.resource.n",
+        "create test.resource.w",
+        "update test.resource.d",
+        "delete test.resource.a",
+    ]);
+    s.before("create test.resource.n", "update test.resource.d");
+    s.before("update test.resource.d", "delete test.resource.a");
+    assert_eq!(s.row("v")["current"], v["current"]);
+    assert_eq!(s.actual("v"), actual_v);
+    assert_eq!(s.actual("d")["comment"], d["comment"]);
+    assert_eq!(s.actual("d")["comment"], actual_v["identifier"]);
+    assert_eq!(s.actual("d")["parent"], s.actual("n")["identifier"]);
+    s.gone("a", &a);
 }
 
 #[test]

@@ -380,3 +380,57 @@ not replace it for an ignored leaf.
 If another change replaces the resource, the replacement is a new create.
 Carina therefore sends the currently configured values for every path,
 including paths listed in `ignore_changes`.
+
+### Removing a resource that an ignored path still uses
+
+An ignored path may refer to another resource. Carina sends the value when it
+creates the resource and does not change it later, so the value can outlive the
+definition it came from:
+
+```crn
+let old_key = cloud.crypto.Key {
+  name = 'old'
+}
+
+cloud.function.Function {
+  name    = 'api'
+  key_arn = old_key.arn
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+If you replace `old_key` with a new key in the configuration, the function
+still uses the old one. Carina does not delete a resource in that state.
+`plan` and `apply` stop with an error that names the resources and the ignored
+paths, and nothing changes. To continue, do one of these:
+
+- Put the definition of the removed resource back.
+- Take the path out of `ignore_changes` and apply. This sends the configured
+  value, or replaces the resource if the value cannot be changed in place, so
+  first check that no other tool manages it. You can add the path to
+  `ignore_changes` again afterward.
+- Add a `removed` block for the resource to stop managing it without deleting
+  it.
+- Remove the definitions of the resources that use it too.
+
+If another tool has already changed the value to something else, nothing uses
+the old resource and Carina deletes it as usual.
+
+Carina compares the value that the provider returns with the values of the
+removed resource. It uses the last value it sent for a write-only path, because
+the provider does not return it. It cannot find a use in these cases, and
+deletes the resource:
+
+- The value was changed on the way, for example with `upper(...)`.
+- The value contains a name that you chose, as in `"role/${old.name}"`.
+- The value is some other setting of the removed resource, such as a tag, that
+  does not identify it.
+- The value was written with `secret(...)` and the plan does not read it from
+  the provider, as with `--refresh=false`.
+
+The same rule applies to a resource whose creation did not finish. It may
+already exist with a value of the removed resource, so `plan` stops until the
+creation is resolved.

@@ -13,6 +13,7 @@ use crate::{
     },
     schema::{
         EffectiveType, LeafPath, LeafPathSegment, SchemaKind, SchemaRegistry, ShapeWalkBudget,
+        UniqueNameSpec, ValidatedResourceSchema,
     },
 };
 
@@ -50,11 +51,10 @@ impl IgnoredValue {
     fn retains(
         &self,
         deleted: &BTreeSet<ResolvedResourceId>,
-        identifier: &str,
-        producer: &[StringLeaf],
+        producer: &IdentifyingStrings<'_>,
     ) -> bool {
         let independent = self.desired_equal && self.desired_dependencies.is_disjoint(deleted);
-        retained_use(&self.leaf, independent, identifier, producer)
+        retained_use(&self.leaf.value, independent, producer)
     }
 }
 
@@ -94,6 +94,7 @@ pub struct LiveReaderPath {
 
 impl LiveReaders {
     /// Explicit evidence for a plan with no persisted resource rows.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn without_persisted_rows() -> Self {
         Self {
             desired: BTreeSet::new(),
@@ -354,6 +355,7 @@ impl LiveReaders {
                     )
                 })
                 .collect::<Vec<_>>();
+            let producer = IdentifyingStrings::new(identifier.as_str(), &producer, schema);
             let mut uses = Vec::new();
             for reader in readers {
                 let usage = if reader.unfinished {
@@ -361,7 +363,7 @@ impl LiveReaders {
                 } else {
                     let mut paths = BTreeMap::<String, bool>::new();
                     for ignored in &reader.ignored {
-                        if ignored.retains(&deleted, identifier.as_str(), &producer) {
+                        if ignored.retains(&deleted, &producer) {
                             *paths.entry(ignored.path.clone()).or_default() |= ignored.write_only;
                         }
                     }
@@ -644,75 +646,105 @@ fn leaf_is_write_only(
 }
 
 fn token_contains(text: &str, token: &str) -> bool {
-    let text = text.as_bytes();
-    let token = token.as_bytes();
-    !token.is_empty()
-        && text
-            .windows(token.len())
-            .enumerate()
-            .any(|(start, candidate)| {
-                if candidate != token {
-                    return false;
-                }
-                let end = start + token.len();
-                (start == 0 || !text[start - 1].is_ascii_alphanumeric())
-                    && (end == text.len() || !text[end].is_ascii_alphanumeric())
-            })
-}
-
-fn retained_use(
-    reader: &StringLeaf,
-    independent_desired: bool,
-    identifier: &str,
-    producer: &[StringLeaf],
-) -> bool {
-    if independent_desired || reader.value.is_empty() {
+    if !token.chars().any(char::is_alphanumeric) {
         return false;
     }
-    let configured = producer
-        .iter()
-        .filter(|leaf| !leaf.populated)
-        .map(|leaf| leaf.value.as_str())
-        .collect::<BTreeSet<_>>();
-    if reader.value == identifier && !identifier.is_empty() {
-        return true;
-    }
-    producer.iter().any(|leaf| {
-        // Equal keys of the same free-form map are labels, not references.
-        let same_label = reader.attribute == leaf.attribute
-            && reader.path == leaf.path
-            && leaf
-                .path
-                .segments()
-                .iter()
-                .any(|segment| matches!(segment, LeafPathSegment::MapKey(_)));
-        if same_label {
-            return false;
-        }
-        reader.value == leaf.value
-            || (leaf.populated
-                && !configured.contains(leaf.value.as_str())
-                && (token_contains(&leaf.value, identifier)
-                    || configured
+    let text = text.as_bytes();
+    let token = token.as_bytes();
+    text.windows(token.len())
+        .enumerate()
+        .any(|(start, candidate)| {
+            if candidate != token {
+                return false;
+            }
+            let end = start + token.len();
+            (start == 0 || !text[start - 1].is_ascii_alphanumeric())
+                && (end == text.len() || !text[end].is_ascii_alphanumeric())
+        })
+}
+
+/// Computed once per deleted resource, shared by all of its ignored readers.
+struct IdentifyingStrings<'a> {
+    equality: BTreeSet<&'a str>,
+    substring: BTreeSet<&'a str>,
+}
+
+impl<'a> IdentifyingStrings<'a> {
+    fn new(
+        identifier: &'a str,
+        producer: &'a [StringLeaf],
+        schema: Option<&ValidatedResourceSchema>,
+    ) -> Self {
+        let unique_name = schema.and_then(|schema| match schema.as_schema().unique_name() {
+            UniqueNameSpec::Attribute(attribute) => Some(attribute.as_str()),
+            _ => None,
+        });
+        let configured = producer
+            .iter()
+            .filter(|leaf| !leaf.populated)
+            .map(|leaf| leaf.value.as_str())
+            .collect::<BTreeSet<_>>();
+        let populated = producer
+            .iter()
+            .filter(|leaf| leaf.populated)
+            .map(|leaf| leaf.value.as_str())
+            .collect::<BTreeSet<_>>();
+        let identifying_configured = producer
+            .iter()
+            .filter(|leaf| !leaf.populated)
+            .filter(|leaf| {
+                (unique_name == Some(leaf.attribute.as_str()) && leaf.path.segments().is_empty())
+                    || token_contains(identifier, &leaf.value)
+                    || populated
                         .iter()
-                        .any(|value| token_contains(&leaf.value, value)))
-                && token_contains(&reader.value, &leaf.value))
-    }) || (!configured.contains(identifier) && token_contains(&reader.value, identifier))
+                        .any(|value| token_contains(value, &leaf.value))
+            })
+            .map(|leaf| leaf.value.as_str())
+            .collect::<BTreeSet<_>>();
+        let equality = std::iter::once(identifier)
+            .chain(populated.iter().copied())
+            .chain(identifying_configured.iter().copied())
+            .filter(|value| !value.is_empty())
+            .collect();
+        let substring = std::iter::once(identifier)
+            .chain(populated.iter().copied().filter(|value| {
+                token_contains(value, identifier)
+                    || identifying_configured
+                        .iter()
+                        .any(|configured| token_contains(value, configured))
+            }))
+            // Configured strings, including provider echoes, are equality-only evidence.
+            .filter(|value| !configured.contains(*value))
+            .collect();
+        Self {
+            equality,
+            substring,
+        }
+    }
+}
+
+fn retained_use(value: &str, independent_desired: bool, producer: &IdentifyingStrings<'_>) -> bool {
+    !independent_desired
+        && (producer.equality.contains(value)
+            || producer
+                .substring
+                .iter()
+                .any(|token| token_contains(value, token)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        effect::DeferredReplaceDelete,
+        effect::{DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes},
         input_rules::{FinalizedPlan, InputTypeContext},
         planning_state::PlanningStateRow,
-        provider::{AppliedIdentifier, RawSavedAttrs},
+        provider::{AppliedIdentifier, NestedWriteOnlyRecord, RawSavedAttrs},
         resource::{
             ParsedIgnorePath, ParsedIgnorePathSegment, PersistedDestroyDependencies, Resource,
             ResourceIdentity, StateDependencyKind, StateDestroyDependencies,
         },
-        schema::{AttributeSchema, AttributeType, ResourceSchema},
+        schema::{AttributeSchema, AttributeType, ResourceSchema, StructField},
     };
 
     fn text<P: ValueKind>(value: &str) -> Value<P> {
@@ -751,9 +783,25 @@ mod tests {
                         .build(),
                 )
                 .attribute(
+                    AttributeSchema::optional(
+                        "oidc_config",
+                        AttributeType::struct_(
+                            "OidcConfig",
+                            vec![
+                                StructField::optional("issuer", AttributeType::string()).build(),
+                                StructField::optional("client_secret", AttributeType::string())
+                                    .write_only()
+                                    .build(),
+                            ],
+                        ),
+                    )
+                    .build(),
+                )
+                .attribute(
                     AttributeSchema::provider_populated("identifier", AttributeType::string())
                         .build(),
                 )
+                .with_unique_name_attribute("name")
                 .validate()
                 .unwrap(),
         );
@@ -821,69 +869,125 @@ mod tests {
 
     #[test]
     fn matching_rules() {
+        let schemas = schemas();
+        let schema = schemas
+            .get("mock", "Test", SchemaKind::Resource)
+            .unwrap()
+            .schema();
+        let mut action = leaf("actions", "iam:GetRole", false);
+        action.path = LeafPath::from_segments([LeafPathSegment::ListIndex(0)]);
+        let mut tag = leaf("tags", "prod", false);
+        tag.path = LeafPath::from_segments([LeafPathSegment::MapKey("owner".into())]);
         let producer = vec![
-            leaf("name", "api", false),
+            leaf("name", "unique-name", false),
+            leaf("alias", "api", false),
+            leaf("suffix", "id", false),
+            leaf("partial", "ole", false),
             leaf("arn", "arn:aws:iam::123456789012:role/api", true),
+            leaf("url", "https://service.example.com/role-id", true),
             leaf("account", "123456789012", true),
             leaf("status", "available", true),
+            leaf("domain", "service.example.com", true),
+            action,
+            tag,
+            leaf("image", "shared-image:v2", false),
+            leaf("parent", "third-party-id", false),
+            leaf("punctuation", "::", false),
         ];
-        for (value, desired_equal, expected) in [
-            ("uses arn:aws:iam::123456789012:role/api here", false, true),
-            ("account/123456789012", false, false),
-            ("status:available", false, false),
-            ("registry/api:v2", false, false),
-            ("api", false, true),
-            ("api", true, false),
-            ("", false, false),
+        let identifying = IdentifyingStrings::new("role-id", &producer, Some(schema));
+        for (label, value, desired_equal, expected) in [
+            ("identifier equality", "role-id", false, true),
+            ("identifier token", "id/role-id", false, true),
+            (
+                "populated URL containing the identifier",
+                "uses https://service.example.com/role-id here",
+                false,
+                true,
+            ),
+            (
+                "populated ARN containing an identifying configured string",
+                "uses arn:aws:iam::123456789012:role/api here",
+                false,
+                true,
+            ),
+            ("account substring", "account/123456789012", false, false),
+            (
+                "account inside an image URL",
+                "123456789012.dkr.ecr.us-east-1.amazonaws.com/image:v2",
+                false,
+                false,
+            ),
+            (
+                "populated status substring",
+                "status:available",
+                false,
+                false,
+            ),
+            ("configured substring", "registry/api:v2", false, false),
+            ("configured token in the identifier", "id", false, true),
+            ("configured partial token", "ole", false, false),
+            ("identifying configured equality", "api", false, true),
+            ("independent desired value", "api", true, false),
+            (
+                "unique name absent from populated strings",
+                "unique-name",
+                false,
+                true,
+            ),
+            ("unique name substring", "name/unique-name", false, false),
+            (
+                "populated domain equality",
+                "service.example.com",
+                false,
+                true,
+            ),
+            (
+                "populated domain substring",
+                "https://service.example.com/",
+                false,
+                false,
+            ),
+            (
+                "same action in another list position",
+                "iam:GetRole",
+                false,
+                false,
+            ),
+            ("same tag value under another key", "prod", false, false),
+            (
+                "same image tag on both resources",
+                "shared-image:v2",
+                false,
+                false,
+            ),
+            (
+                "value of a resource both read",
+                "third-party-id",
+                false,
+                false,
+            ),
+            ("punctuation is not a token", "::", false, false),
+            ("empty string", "", false, false),
         ] {
             assert_eq!(
-                retained_use(
-                    &leaf("comment", value, false),
-                    desired_equal,
-                    "api",
-                    &producer,
-                ),
+                retained_use(value, desired_equal, &identifying),
                 expected,
+                "{label}",
             );
         }
-        assert!(!retained_use(
-            &leaf("comment", "id/i-12", false),
-            false,
-            "i-1",
-            &[],
-        ));
-        let mut tag = leaf("tags", "prod", false);
-        tag.path = LeafPath::from_segments([LeafPathSegment::MapKey("env".into())]);
-        assert!(!retained_use(
-            &tag,
-            false,
-            "id-a",
-            std::slice::from_ref(&tag),
-        ));
-        assert!(token_contains("x::: ", "::"));
-        let schema = ResourceSchema::new("Test")
-            .attribute(
-                AttributeSchema::optional(
-                    "tags",
-                    AttributeType::union(vec![
-                        AttributeType::map(AttributeType::string()),
-                        AttributeType::bool(),
-                    ]),
-                )
-                .build(),
-            )
-            .validate()
-            .unwrap();
-        let tags: Value = Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
-            "env".into(),
-            text("prod"),
-        )])));
-        let leaves = string_leaves(
-            "tags",
-            &tags,
-            Some(schema.effective_attribute("tags").unwrap().value_type()),
-        );
-        assert_eq!(leaves[0].path, tag.path);
+        let without_schema = IdentifyingStrings::new("role-id", &producer, None);
+        assert!(!retained_use("unique-name", false, &without_schema));
+        // An identifier or provider echo that is also configured stays equality-only.
+        let identifying = IdentifyingStrings::new("api", &producer, Some(schema));
+        assert!(retained_use("api", false, &identifying));
+        assert!(!retained_use("registry/api:v2", false, &identifying));
+        let echoes = [leaf("parent", "echo", false), leaf("output", "echo", true)];
+        let identifying = IdentifyingStrings::new("id-a", &echoes, None);
+        assert!(retained_use("echo", false, &identifying));
+        assert!(!retained_use("path/echo", false, &identifying));
+        assert!(!token_contains("id/i-12", "i-1"));
+        assert!(!token_contains("x::: ", "::"));
+        assert!(!token_contains("anything", ""));
     }
 
     #[test]
@@ -1254,8 +1358,9 @@ mod tests {
             );
             let ignored = &readers.readers[0].ignored[0];
             assert!(ignored.desired_equal);
-            assert!(!ignored.retains(&BTreeSet::new(), "old-id", &[]));
-            assert!(ignored.retains(&[r_id.clone()].into_iter().collect(), "old-id", &[]));
+            let identifying = IdentifyingStrings::new("old-id", &[], None);
+            assert!(!ignored.retains(&BTreeSet::new(), &identifying));
+            assert!(ignored.retains(&[r_id.clone()].into_iter().collect(), &identifying));
             // Replacement deletes stay outside this PR's removal judgement.
             assert!(readers.errors(&plan, &schemas).is_empty());
         }
@@ -1324,6 +1429,115 @@ mod tests {
     }
 
     #[test]
+    fn reader_on_another_provider_instance_still_retains_the_producer() {
+        let schemas = schemas();
+        let mut a = resource("a", &[]);
+        a.id.provider_instance = Some("producer-provider".into());
+        let producer = ResolvedResourceId::new(a.id);
+        let mut d = resource("d", &["comment"]);
+        d.id.provider_instance = Some("reader-provider".into());
+        let rows = [row(
+            &d,
+            &producer,
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            d.id.clone(),
+            SnapshotState::existing(d.id.clone(), [("comment".into(), text("old-id"))]),
+        )]);
+        let desired = [ResolvedResource::resolve_raw_fixture(d, &schemas).unwrap()];
+        let mut plan = Plan::new();
+        delete(&mut plan, producer.clone(), EffectGeneration::Current);
+        let readers = readers(&rows, &observations, &desired, &schemas, &plan);
+        let errors = readers.errors(&plan, &schemas);
+        assert_eq!(errors.len(), 1);
+        let PlanErrorKind::RemovedResourceStillUsed(usage) = &errors[0].kind else {
+            panic!("expected live-reader rejection")
+        };
+        assert_eq!(usage.removed, producer);
+        assert_eq!(usage.readers[0].resource_id, desired[0].resolved_id());
+    }
+
+    #[test]
+    fn deferred_replacement_current_delete_releases_the_reader() {
+        use crate::resource::{DeferredValue, LoopSlot};
+
+        let schemas = schemas();
+        let producer = ResolvedResourceId::new(resource("a", &[]).id);
+        let d = resource("d", &["comment"]);
+        let rows = [row(
+            &d,
+            &producer,
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            d.id.clone(),
+            SnapshotState::existing(d.id.clone(), [("comment".into(), text("old-id"))]),
+        )]);
+        let desired = [ResolvedResource::resolve_raw_fixture(d.clone(), &schemas).unwrap()];
+        let mut plan = Plan::new();
+        delete(&mut plan, producer, EffectGeneration::Current);
+        let readers = readers(&rows, &observations, &desired, &schemas, &plan);
+        assert_eq!(readers.errors(&plan, &schemas).len(), 1);
+        let template = crate::parser::DeferredForExpression::new(
+            None,
+            0,
+            "for item in parent.items".into(),
+            crate::parser::DeferredForTarget::bound(d.binding.clone().unwrap()).unwrap(),
+            Value::root_resource_ref("parent", "items", vec![]),
+            crate::parser::ForBinding::Simple("item".into()),
+            Resource::with_provider("mock", "Test", "d", None)
+                .with_absolute_binding(d.binding.clone().unwrap())
+                .with_attribute(
+                    "comment",
+                    Value::Deferred(DeferredValue::Placeholder(LoopSlot::Value)),
+                ),
+        );
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedParsedFile {
+                resources: vec![resource("parent", &[])],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let (template, dependencies) = graph.compile_deferred_for(template, &schemas).unwrap();
+        for (generation, expected_errors) in [
+            (
+                EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique()),
+                1,
+            ),
+            (EffectGeneration::Current, 0),
+        ] {
+            let replacement = DeferredReplacePayload::new(
+                NonEmptyDeletes::try_new(vec![DeferredReplaceDelete {
+                    id: desired[0].resolved_id(),
+                    identifier: AppliedIdentifier::new("reader-id").unwrap(),
+                    generation,
+                    previous_attributes: BTreeMap::from([("comment".into(), text("old-id"))]),
+                    directives: Default::default(),
+                    binding: d.binding.clone(),
+                    dependencies: Default::default(),
+                    explicit_dependencies: Default::default(),
+                    blocked_by_updates: Default::default(),
+                }])
+                .unwrap(),
+                Box::new(template.clone()),
+                dependencies.clone(),
+            );
+            let mut plan = plan.clone();
+            plan.add(Effect::DeferredReplace(Box::new(replacement)));
+            assert_eq!(readers.errors(&plan, &schemas).len(), expected_errors);
+        }
+    }
+
+    #[test]
     #[allow(clippy::iter_over_hash_type)] // Observations are reindexed by resource ID.
     fn write_only_uses_last_sent_value_and_omits_unignore_advice() {
         let schemas = schemas();
@@ -1382,6 +1596,96 @@ mod tests {
             .to_string();
         assert!(!rendered.contains("out of `ignore_changes`"));
         assert!(!rendered.contains("old-id"));
+        assert!(rendered.contains(concat!(
+            "add `removed { from = mock.Test \"a\" }` to stop managing `mock.Test.a` without deleting it. ",
+            "If it uses other resources whose definitions you also removed, put those definitions back or add `removed` blocks for them too.",
+        )));
+    }
+
+    #[test]
+    #[allow(clippy::iter_over_hash_type)] // Observations are reindexed by resource ID.
+    fn nested_write_only_ignored_leaf_uses_last_sent_value() {
+        let schemas = schemas();
+        let producer = ResolvedResourceId::new(resource("a", &[]).id);
+        let config = |secret| {
+            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                ("issuer".into(), text("https://issuer.example.com")),
+                ("client_secret".into(), text(secret)),
+            ])))
+        };
+        let mut d = resource("d", &[]).with_attribute("oidc_config", config("new"));
+        d.directives.ignore_changes.push(ParsedIgnorePath::new(vec![
+            ParsedIgnorePathSegment::Attribute("oidc_config".into()),
+            ParsedIgnorePathSegment::Attribute("client_secret".into()),
+        ]));
+        let rows = [row(
+            &d,
+            &producer,
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            d.id.clone(),
+            SnapshotState::existing(
+                d.id.clone(),
+                [(
+                    "oidc_config".into(),
+                    crate::resource::state_value_snapshot(&config("provider-cannot-return-this")),
+                )],
+            ),
+        )]);
+        let schema = schemas
+            .get("mock", "Test", SchemaKind::Resource)
+            .unwrap()
+            .schema();
+        let mut accepted = NestedWriteOnlyRecord::new();
+        accepted
+            .record_sent(
+                schema.as_schema(),
+                ["oidc_config"],
+                &indexmap::IndexMap::from([("oidc_config".into(), config("old-id"))]),
+                None,
+            )
+            .unwrap();
+        let saved = RawSavedAttrs::from_persisted(
+            HashMap::new(),
+            HashMap::from([(d.id.clone(), accepted)]),
+        )
+        .lift(&schemas);
+        let desired = [ResolvedResource::resolve_raw_fixture(d, &schemas).unwrap()];
+        let mut plan = Plan::new();
+        delete(&mut plan, producer, EffectGeneration::Current);
+        let readers = LiveReaders::new(
+            &rows,
+            observations.iter(),
+            &desired,
+            &[],
+            &saved,
+            &schemas,
+            &plan,
+        );
+        let errors = readers.errors(&plan, &schemas);
+        assert_eq!(errors.len(), 1);
+        let PlanErrorKind::RemovedResourceStillUsed(usage) = &errors[0].kind else {
+            panic!("expected live-reader rejection")
+        };
+        assert_eq!(
+            usage.readers[0].usage,
+            LiveReaderUsage::Ignored {
+                paths: vec![LiveReaderPath {
+                    path: "oidc_config.client_secret".into(),
+                    write_only: true,
+                }],
+            },
+        );
+        let rendered = errors[0]
+            .display_with_project_dir(std::path::Path::new("/project"))
+            .to_string();
+        assert!(!rendered.contains("out of `ignore_changes`"));
+        assert!(!rendered.contains("old-id"));
+        assert!(!rendered.contains("provider-cannot-return-this"));
     }
 
     #[test]
@@ -1447,12 +1751,17 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_strings_are_collected() {
+    fn wrapped_secrets_and_hashes_are_not_collected() {
         let secret: Value = text("private").into_secret();
         let hash: SnapshotValue =
             SnapshotValue::redacted(crate::resource::RedactedSecretHash::generate(b"private"));
         assert!(string_leaves("comment", &secret, None).is_empty());
         assert!(string_leaves("comment", &hash, None).is_empty());
+        // A secret read back from the provider is an ordinary string here.
+        let read_back: SnapshotValue = text("private");
+        let leaves = string_leaves("comment", &read_back, None);
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].value, "private");
         for value in [
             Value::<crate::resource::NoPlaceholder>::Concrete(ConcreteValue::Int(1)),
             Value::Concrete(ConcreteValue::Bool(true)),

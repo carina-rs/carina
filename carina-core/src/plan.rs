@@ -659,7 +659,7 @@ fn fmt_removed_resource_use(
     if unfinished.is_empty() {
         write!(
             f,
-            "\n  - add `removed {{ from = {removed_block} }}` to stop managing `{removed}` without deleting it.\n  - remove the definitions of the resources that use `{removed}` too."
+            "\n  - add `removed {{ from = {removed_block} }}` to stop managing `{removed}` without deleting it. If it uses other resources whose definitions you also removed, put those definitions back or add `removed` blocks for them too.\n  - remove the definitions of the resources that use `{removed}` too."
         )?;
     }
     for reader in unfinished {
