@@ -60,6 +60,22 @@ impl ObservationState {
         Some(&row.stored_explicit)
     }
 
+    /// Display records use the same moved-row lookup as execution.
+    pub fn authoring_for_plan<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+    ) -> HashMap<ResourceId, crate::explicit::ExplicitFieldsView> {
+        plan.effects()
+            .iter()
+            .filter_map(|effect| {
+                let id = effect.resource_id();
+                self.stored_explicit_for_update(plan, id)
+                    .filter(|stored| !stored.is_empty())
+                    .map(|stored| (id.clone(), stored.view()))
+            })
+            .collect()
+    }
+
     fn row(
         &self,
         id: &ResourceId,

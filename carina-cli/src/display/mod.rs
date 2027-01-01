@@ -2454,14 +2454,20 @@ fn render_map_diff_entries(
                 )
                 .unwrap();
             }
-            MapDiffEntryIR::Removed { key, value } => {
+            MapDiffEntryIR::Removed {
+                key,
+                value,
+                annotation,
+            } => {
+                let annotation_suffix = annotation_suffix(color_mode, annotation.as_deref());
                 writeln!(
                     out,
-                    "{}  {} {}: {}",
+                    "{}  {} {}: {}{}",
                     attr_prefix,
                     "-".red(color_mode).strikethrough(color_mode),
                     key,
-                    render_value_ansi(color_mode, value, AnsiValueStyle::RedStrikethrough, None)
+                    render_value_ansi(color_mode, value, AnsiValueStyle::RedStrikethrough, None),
+                    annotation_suffix
                 )
                 .unwrap();
             }
