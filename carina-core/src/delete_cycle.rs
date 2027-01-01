@@ -75,24 +75,10 @@ impl DeleteCycle {
         write!(
             f,
             ".\nTo continue, do one of these, and then make this change again:\n  \
-             - if one of them uses another through an attribute in `ignore_changes`: put its definition back if you removed it, take that attribute out of `ignore_changes`, and run `{apply}`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value."
-        )?;
-        write!(
-            f,
-            "\n  \
+             - if one of them uses another through an attribute in `ignore_changes`: put its definition back if you removed it, take that attribute out of `ignore_changes`, and run `{apply}`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value.\n  \
              - if an earlier apply failed partway: put the previous configuration back and run `{apply}` until it succeeds.\n  \
-             - put the definitions back, change them so that one of these resources no longer uses another, including through `depends_on`, and run `{apply}`.\n"
-        )?;
-        if self
-            .members
-            .iter()
-            .any(|member| !member.generation.is_current())
-        {
-            f.write_str("An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it.\n")?;
-        }
-        write!(
-            f,
-            "If that `{apply}` reports no changes, the recorded dependencies stay as they are: change one attribute of any resource and run `{apply}` again."
+             - put the definitions back, change them so that one of these resources no longer uses another, including through `depends_on`, and run `{apply}`.\n\
+             If that `{apply}` reports no changes, the recorded dependencies stay as they are: change one attribute of any resource and run `{apply}` again."
         )?;
         if let Some(resource_id) = &self.removed_resource {
             let address = state_block_address(resource_id);
@@ -101,7 +87,7 @@ impl DeleteCycle {
                 "\nOr add `removed {{ from = {address} }}` in place of its definition, and take out every reference to it, to stop managing that resource without deleting it. The real resource remains, and the provider may refuse to delete the others while it uses them or they use it."
             )?;
         }
-        Ok(())
+        f.write_str("\nIf this error comes back after one of these, try another.")
     }
 
     fn fmt_destroy(&self, f: &mut fmt::Formatter<'_>, project_dir: &Path) -> fmt::Result {
@@ -468,14 +454,13 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}\n{text}");
         }
         assert!(
-            text.ends_with("while it uses them or they use it."),
+            text.ends_with(concat!(
+                "while it uses them or they use it.\n",
+                "If this error comes back after one of these, try another.",
+            )),
             "{text}"
         );
         assert!(!text.contains("[truncated]"), "{text}");
-        assert!(
-            !text.contains("An old object keeps the values it has"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -512,17 +497,6 @@ mod tests {
         assert!(
             text.contains("removed { from = mock.test.resource \"d\" }"),
             "{text}"
-        );
-        assert!(text.contains(concat!(
-            "including through `depends_on`, and run `carina apply`.\n",
-            "An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it.\n",
-            "If that `carina apply` reports no changes",
-        )), "{text}");
-        assert_eq!(
-            text.lines().rfind(|line| line.starts_with("  - ")),
-            Some(
-                "  - put the definitions back, change them so that one of these resources no longer uses another, including through `depends_on`, and run `carina apply`."
-            ),
         );
         assert!(!text.contains("private-provider-identifier"), "{text}");
         assert!(serde_json::to_value(&errors[0].kind).is_err());
@@ -565,6 +539,14 @@ mod tests {
             .display_with_project_dir(Path::new("."))
             .to_string();
         assert!(!text.contains("removed {"), "{text}");
+        assert!(
+            text.ends_with(concat!(
+                "If that `carina apply` reports no changes, the recorded dependencies stay as they are: ",
+                "change one attribute of any resource and run `carina apply` again.\n",
+                "If this error comes back after one of these, try another.",
+            )),
+            "{text}"
+        );
     }
 
     #[test]

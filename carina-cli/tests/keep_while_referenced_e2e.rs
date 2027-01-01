@@ -1929,7 +1929,7 @@ fn delete_cycle_stops_removal_of_last_reader_of_old_generation() {
     s.write("readers.crn", "");
     for text in s.stopped_delete_cycle(
         COMMANDS,
-        &["An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it."],
+        &["If this error comes back after one of these, try another."],
     ) {
         assert_two_member_delete_cycle(&text, "the old object of `mock.test.resource.a`");
     }
