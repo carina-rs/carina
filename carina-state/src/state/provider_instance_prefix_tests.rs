@@ -222,6 +222,7 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
                     None,
                     None,
                     None,
+                    &CarriedMetadata::unchanged_for_test(),
                     &comparison,
                 )
                 .unwrap()

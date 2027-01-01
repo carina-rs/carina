@@ -343,6 +343,11 @@ impl StateDestroyDependencies {
         }
     }
 
+    /// Retain selected addresses without changing their recorded kinds.
+    pub fn retain(&mut self, mut keep: impl FnMut(&ResolvedResourceId) -> bool) {
+        self.0.retain(|id, _| keep(id));
+    }
+
     pub fn to_resolved_dependencies(&self) -> ResolvedDependencies {
         self.iter().cloned().collect()
     }

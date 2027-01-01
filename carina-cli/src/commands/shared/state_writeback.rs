@@ -2819,6 +2819,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         }
         let row_result = (|| -> Result<(), AppError> {
             let resource = planned.resource;
+            let metadata = cumulative.carried_metadata(plan, id);
             let existing = moved_origins.find_persisted_row(&state, id);
             create_resources
                 .get(&resource.resolved_id())
@@ -2846,7 +2847,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                 resource,
                                 carina_state::ResourceStateWrite::Provider {
                                     state,
-                                    basis: RowBasis::Applied(request),
+                                    basis: RowBasis::Applied(request, &metadata),
                                 },
                                 existing,
                                 schema,
@@ -2880,7 +2881,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                         }
                         UpsertSource::CurrentPresent(state)
                         | UpsertSource::CurrentMissingIdentifier(state) => {
-                            let metadata = cumulative.carried_metadata(plan, id);
                             crate::wiring::write_resource_state(
                                 resource,
                                 carina_state::ResourceStateWrite::Provider {
@@ -2899,7 +2899,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                         }
                         UpsertSource::Observed(identified) => crate::wiring::write_resource_state(
                             resource,
-                            carina_state::ResourceStateWrite::Observation(identified),
+                            carina_state::ResourceStateWrite::Observation(identified, &metadata),
                             existing,
                             schema,
                             final_desired,
@@ -2918,6 +2918,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                 existing,
                                 schema,
                                 preferred_hashes,
+                                &metadata,
                                 comparison,
                             )
                             .map_err(|source| {
@@ -3099,6 +3100,19 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &writeback.upserts,
         plan,
     );
+    // Apply/recovery metadata can conservatively retain any kind of old value
+    // edge. Once neither a current nor a deposed row has the target address,
+    // a non-desired edge cannot protect a managed object anymore. Prune all
+    // such edges: v23 does not record which earlier apply retained an edge.
+    let desired_dependencies = execution_resources(sorted_resources, cumulative)
+        .map(|resource| {
+            (
+                resource.resolved_id(),
+                resource.state_value_destroy_dependencies().clone(),
+            )
+        })
+        .collect();
+    state.prune_absent_value_dependencies(&desired_dependencies);
     let failures = finish_row_failures(
         &state,
         writeback.failures,
@@ -3224,6 +3238,9 @@ pub(crate) fn apply_destroy_to_state(
             }
         }
     }
+    // Partial destroy can leave surviving readers with conservative edges to
+    // rows that were deleted. Destroy has no desired value edges to preserve.
+    state.prune_absent_value_dependencies(&Default::default());
     match write {
         DestroyStateWrite::Checkpoint => {}
         DestroyStateWrite::Final(completion) => {
@@ -7888,6 +7905,7 @@ mod apply_state_save_tests {
             None,
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("fresh continuation must encode");
@@ -7916,6 +7934,7 @@ mod apply_state_save_tests {
             None,
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("persisted re-pend without a prior row must encode");
@@ -7935,6 +7954,7 @@ mod apply_state_save_tests {
             Some(&existing),
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("persisted re-pend must encode");
@@ -7977,6 +7997,7 @@ mod apply_state_save_tests {
             None,
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("source continuation must encode");
@@ -8000,6 +8021,7 @@ mod apply_state_save_tests {
             None,
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("destination continuation must encode");

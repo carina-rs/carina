@@ -176,6 +176,9 @@ impl Scenario {
         for hint in [
             "  - run `carina apply` until it succeeds, then run `carina destroy`",
             "  - restore the previous configuration, run `carina apply`, then run `carina destroy`",
+            "  - if one of them uses another through an attribute in `ignore_changes`, \
+             take that attribute out of `ignore_changes`, run `carina apply`, then run `carina destroy`; \
+             this sets the configured value or replaces the resource",
             "If that `carina apply` reports no changes, the recorded dependencies stay as they are: \
              change one attribute of any resource, run `carina apply`, then run `carina destroy`.",
         ] {

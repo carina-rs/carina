@@ -737,7 +737,10 @@ validated_config.provider_plan())
              depend on each other, so destroy cannot decide which one to delete first. \
              Nothing was deleted. This can happen after a failed apply. To continue, do one of:\n  \
              - run `{apply}` until it succeeds, then run `{destroy}`\n  \
-             - restore the previous configuration, run `{apply}`, then run `{destroy}`\n\
+             - restore the previous configuration, run `{apply}`, then run `{destroy}`\n  \
+             - if one of them uses another through an attribute in `ignore_changes`, \
+             take that attribute out of `ignore_changes`, run `{apply}`, then run `{destroy}`; \
+             this sets the configured value or replaces the resource\n\
              If that `{apply}` reports no changes, the recorded dependencies stay as they are: \
              change one attribute of any resource, run `{apply}`, then run `{destroy}`.",
             apply = ProjectCommand::for_display_path("apply", base_dir.display()),

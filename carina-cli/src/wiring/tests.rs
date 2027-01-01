@@ -5820,6 +5820,7 @@ fn moved_in_flight_rebinds_resume_to_destination() {
         None,
         None,
         None,
+        &carina_core::executor::CarriedMetadata::unchanged_for_test(),
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
     .expect("in-flight fixture must encode");
@@ -6135,6 +6136,7 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
         None,
         None,
         None,
+        &carina_core::executor::CarriedMetadata::unchanged_for_test(),
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
     .expect("in-flight fixture must encode");
@@ -6388,6 +6390,7 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
         None,
         None,
         None,
+        &carina_core::executor::CarriedMetadata::unchanged_for_test(),
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
     .expect("in-flight fixture must encode");
@@ -9016,6 +9019,7 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
         None,
         None,
         None,
+        &carina_core::executor::CarriedMetadata::unchanged_for_test(),
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
     .expect("in-flight fixture must encode");

@@ -1572,7 +1572,8 @@ pub struct ExecutionResult<S = ModuleSource> {
     sent_updates: HashSet<ResourceId>,
 }
 
-/// Metadata authority for a row without a completed provider write.
+/// Plan move projection and metadata authority for a carried row. Completed
+/// writes also use the projection when recorded value edges must survive.
 ///
 /// ```compile_fail,E0599
 /// use carina_core::executor::CarriedMetadata;
@@ -1592,6 +1593,20 @@ enum CarriedPolicy {
 }
 
 impl CarriedMetadata {
+    /// Whether no current-object mutation was planned for this row.
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self.policy, CarriedPolicy::Unchanged)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn unchanged_for_test() -> Self {
+        Self {
+            policy: CarriedPolicy::Unchanged,
+            moves: HashMap::new(),
+        }
+    }
+
     /// Select desired prefixes for unchanged rows; otherwise use prefixes
     /// evidenced by stored values, whether or not an update was dispatched.
     pub fn prefixes(
@@ -1605,7 +1620,8 @@ impl CarriedMetadata {
         }
     }
 
-    fn mapped_address(
+    /// Project a recorded dependency through this plan's checked moves.
+    pub fn mapped_address(
         &self,
         id: ResolvedResourceId,
     ) -> Result<ResolvedResourceId, crate::resource::NotAManagedRow> {

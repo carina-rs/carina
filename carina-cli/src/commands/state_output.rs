@@ -436,6 +436,7 @@ mod tests {
             None,
             None,
             None,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
             &carina_core::differ::exact_comparison_context_for_tests(),
         )
         .expect("in-flight fixture must be encodable");

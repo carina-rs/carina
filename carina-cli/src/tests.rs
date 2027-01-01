@@ -543,7 +543,10 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
         &create_state,
         None,
         Some(schema),
-        RowBasis::Applied(&create_request),
+        RowBasis::Applied(
+            &create_request,
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
+        ),
         None,
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
@@ -1750,9 +1753,12 @@ fn test_plan_verify_idempotency_anonymous_resource_with_prefix() {
         &applied_state,
         None,
         None,
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &carina_core::test_utils::prepared_write::create_permit(&resources_run1[0]),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(
+                &carina_core::test_utils::prepared_write::create_permit(&resources_run1[0]),
+            ),
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
+        ),
         None,
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
@@ -1884,9 +1890,12 @@ fn test_plan_verify_idempotency_iam_role_with_prefix_and_path() {
         &applied_state,
         None,
         None,
-        RowBasis::Applied(&AcceptedRequest::from_create_permit_for_test(
-            &carina_core::test_utils::prepared_write::create_permit(&resources_run1[0]),
-        )),
+        RowBasis::Applied(
+            &AcceptedRequest::from_create_permit_for_test(
+                &carina_core::test_utils::prepared_write::create_permit(&resources_run1[0]),
+            ),
+            &carina_core::executor::CarriedMetadata::unchanged_for_test(),
+        ),
         None,
         &carina_core::differ::exact_comparison_context_for_tests(),
     )
