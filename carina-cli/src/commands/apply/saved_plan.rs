@@ -1095,8 +1095,10 @@ impl InitializedDesiredPlan {
         };
         let mut missing = MissingStateRetirements::default();
         let mut displaced_missing = MissingStateRetirements::default();
+        let mut missing_readers = MissingStateRetirements::default();
         let mut recorded = Vec::new();
         let mut already_removed = Vec::new();
+        let historical_addresses = self.historical_resource_addresses();
         let rows = carina_state::PreparedRows::from_state(
             state_file,
             &carina_state::ResolvedRemovedClaims::resolve(&[], None),
@@ -1108,13 +1110,20 @@ impl InitializedDesiredPlan {
                     let ReloadedCurrentStateEntry::Managed { id, current } = entry;
                     id == &resource.id && matches!(current.as_ref(), Current::Absent(_))
                 })
-                && let Some(target) = rows.current(&resource.id).and_then(|row| row.read_target())
+                && let Some(target) = rows
+                    .current(historical_addresses.origin_for(&resource.id))
+                    .and_then(|row| row.read_target())
             {
                 let observed = read_managed_observation(self.provider(), &target, state_file)
                     .await
                     .map_err(AppError::Provider)?;
                 let evidence = confirmed_saved_plan_absence(observed, &resource.id)?;
-                displaced_missing.record(Some(evidence));
+                if historical_addresses.origin_for(&resource.id) == &resource.id {
+                    displaced_missing.record(Some(evidence));
+                } else {
+                    // Moved absence releases readers without changing writeback.
+                    missing_readers.record(Some(evidence));
+                }
             }
             let carina_core::effect::Effect::Remove { id } = effect else {
                 continue;
@@ -1164,6 +1173,7 @@ impl InitializedDesiredPlan {
             missing,
         )
         .with_displaced_missing(displaced_missing)
+        .with_missing_readers(missing_readers)
         .with_recorded_saved_plan_removals(recorded)
         .with_already_removed(already_removed);
         removals.validate(self.observation_plan().effects())?;

@@ -340,22 +340,29 @@ impl KeptObject {
         };
         let mut unfinished = false;
         let mut ignored = false;
+        let mut kept = BTreeSet::new();
         for reader in &self.readers {
+            match &reader.usage {
+                LiveReaderUsage::Ignored { .. } => ignored = true,
+                LiveReaderUsage::KeptObject { .. } => {
+                    kept.insert(&reader.resource_id);
+                }
+                LiveReaderUsage::UnfinishedCreate => {}
+            }
             let mut reader = reader;
             while let LiveReaderUsage::KeptObject { because, .. } = &reader.usage {
                 reader = because;
             }
-            match &reader.usage {
-                LiveReaderUsage::UnfinishedCreate => unfinished = true,
-                LiveReaderUsage::Ignored { .. } => ignored = true,
-                LiveReaderUsage::KeptObject { .. } => unreachable!(),
-            }
+            unfinished |= matches!(reader.usage, LiveReaderUsage::UnfinishedCreate);
+        }
+        if ignored && matches!(cause, CreateBeforeDestroyError::UnchangedUniqueName(_)) {
+            message.push_str(" Give the new definition another name or `name_prefix`.");
         }
         if ignored {
             match cause {
-                CreateBeforeDestroyError::UnchangedUniqueName(_) => message.push_str(
-                    " Give the new definition another name or `name_prefix`. To keep the name, first",
-                ),
+                CreateBeforeDestroyError::UnchangedUniqueName(_) => {
+                    message.push_str(" To keep the name, first")
+                }
                 CreateBeforeDestroyError::ReplacementCannotCoexist(_)
                 | CreateBeforeDestroyError::SchemaNotRegistered(_) => message.push_str(" First"),
             }
@@ -363,6 +370,18 @@ impl KeptObject {
                 " set the path to a value that does not come from `{}`, take it out of `ignore_changes`, and apply; then replace the resource.",
                 self.resource_id,
             ));
+        }
+        for reader in kept {
+            let advice = match (cause, ignored) {
+                (CreateBeforeDestroyError::UnchangedUniqueName(_), true) => {
+                    format!(" The old object of `{reader}` must be deleted first too.")
+                }
+                (CreateBeforeDestroyError::UnchangedUniqueName(_), false) => format!(
+                    " Give the new definition another name or `name_prefix`, or replace it after the old object of `{reader}` is deleted."
+                ),
+                _ => format!(" Replace it after the old object of `{reader}` is deleted."),
+            };
+            message.push_str(&advice);
         }
         if unfinished {
             message
@@ -2952,6 +2971,118 @@ mod tests {
                 "{message}"
             );
             assert!(!message.contains("create_before_destroy"), "{message}");
+        }
+    }
+
+    #[test]
+    fn kept_object_conflict_advice_uses_the_direct_reader() {
+        let paths = vec![LiveReaderPath {
+            path: "comment".into(),
+            write_only: false,
+        }];
+        for cannot_coexist in [false, true] {
+            let cause = if cannot_coexist {
+                CreateBeforeDestroyError::ReplacementCannotCoexist(
+                    crate::plan::ReplacementCannotCoexistError {
+                        resource_type: "Test".into(),
+                        resource_identity: "v".into(),
+                    },
+                )
+            } else {
+                CreateBeforeDestroyError::UnchangedUniqueName(
+                    crate::plan::UnchangedUniqueNameError {
+                        attribute: "name".into(),
+                        value: "v".into(),
+                    },
+                )
+            };
+            for usage in [
+                LiveReaderUsage::Ignored {
+                    paths: paths.clone(),
+                },
+                LiveReaderUsage::UnfinishedCreate,
+            ] {
+                let direct = KeptObject {
+                    resource_id: ResolvedResourceId::new(resource("v", &[]).id),
+                    readers: vec![LiveReader {
+                        resource_id: ResolvedResourceId::new(resource("e", &[]).id),
+                        usage,
+                    }],
+                    disposition: KeptObjectDisposition::Kept,
+                };
+                let message = direct.conflict(&cause);
+                let ignored_advice = if cannot_coexist {
+                    " First"
+                } else {
+                    " Give the new definition another name or `name_prefix`. To keep the name, first"
+                };
+                if matches!(direct.readers[0].usage, LiveReaderUsage::Ignored { .. }) {
+                    assert!(
+                        message.ends_with(&format!(
+                            "{ignored_advice} set the path to a value that does not come from `mock.Test.v`, take it out of `ignore_changes`, and apply; then replace the resource."
+                        )),
+                        "{message}"
+                    );
+                } else {
+                    assert!(
+                        message.ends_with(
+                            " Restore the previous definition and apply to finish the create first."
+                        ),
+                        "{message}"
+                    );
+                }
+                let unfinished =
+                    matches!(direct.readers[0].usage, LiveReaderUsage::UnfinishedCreate);
+                let chained = KeptObject {
+                    readers: vec![LiveReader {
+                        resource_id: ResolvedResourceId::new(resource("r", &[]).id),
+                        usage: LiveReaderUsage::KeptObject {
+                            paths: paths.clone(),
+                            because: Box::new(direct.readers[0].clone()),
+                        },
+                    }],
+                    ..direct
+                };
+                let message = chained.conflict(&cause);
+                let advice = if cannot_coexist {
+                    " Replace it after the old object of `mock.Test.r` is deleted."
+                } else {
+                    " Give the new definition another name or `name_prefix`, or replace it after the old object of `mock.Test.r` is deleted."
+                };
+                assert!(message.contains(advice), "{message}");
+                if unfinished {
+                    assert!(
+                        message.ends_with(
+                            " Restore the previous definition and apply to finish the create first."
+                        ),
+                        "{message}"
+                    );
+                }
+                assert!(!message.contains("set the path"), "{message}");
+                assert!(
+                    !message.contains("take it out of `ignore_changes`"),
+                    "{message}"
+                );
+                let mut mixed = chained;
+                mixed.readers.push(LiveReader {
+                    resource_id: ResolvedResourceId::new(resource("f", &[]).id),
+                    usage: LiveReaderUsage::Ignored {
+                        paths: paths.clone(),
+                    },
+                });
+                let message = mixed.conflict(&cause);
+                let advice = if cannot_coexist {
+                    " Replace it after the old object of `mock.Test.r` is deleted."
+                } else {
+                    " The old object of `mock.Test.r` must be deleted first too."
+                };
+                assert!(
+                    message.contains(&format!(
+                        "{ignored_advice} set the path to a value that does not come from `mock.Test.v`, take it out of `ignore_changes`, and apply; then replace the resource.{advice}"
+                    )),
+                    "{message}"
+                );
+            }
         }
     }
 

@@ -586,32 +586,79 @@ fn saved_plan_recreates_gone_reader_and_deletes_its_producer_objects() {
 
 #[test]
 fn moved_gone_ignored_reader_does_not_use_its_producer() {
-    let s = Scenario::base("gone reader/moved");
-    let e = s.row("e");
-    let mut mock = s.json(MOCK);
-    assert!(
-        mock["states"]
-            .as_object_mut()
-            .unwrap()
-            .remove(identifier(&e))
-            .is_some()
-    );
-    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
-    s.write(
-        "main.crn",
-        resource(
-            "ee",
-            "e",
-            "comment = 'literal' directives { ignore_changes = [comment] }",
-        ) + "moved { from = mock.test.resource 'e' to = mock.test.resource 'ee' }\n",
-    );
-    let text = s.unchanged(PLAN, 0);
-    assert!(!text.contains("kept"), "{text}");
-    s.run(APPLY, 0);
-    s.mutations_are(&["create test.resource.ee", "delete test.resource.r"]);
-    s.objects_are(&[identifier(&s.row("ee"))]);
-    assert_eq!(s.actual("ee")["comment"], "literal");
-    assert_eq!(s.rows().len(), 1);
+    for replace in [false, true] {
+        for saved in [false, true] {
+            let s = Scenario::base(&format!(
+                "gone reader/moved/replace={replace}/saved={saved}"
+            ));
+            let (r, e) = (s.row("r"), s.row("e"));
+            let mut mock = s.json(MOCK);
+            assert!(
+                mock["states"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(identifier(&e))
+                    .is_some()
+            );
+            s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+            let producer = if replace {
+                producer("r", "r2", "k2", "")
+            } else {
+                String::new()
+            };
+            let comment = if replace { "r.identifier" } else { "'literal'" };
+            s.write(
+                "main.crn",
+                producer
+                    + &resource(
+                        "ee",
+                        "e",
+                        &format!("comment = {comment} directives {{ ignore_changes = [comment] }}"),
+                    )
+                    + "moved { from = mock.test.resource 'e' to = mock.test.resource 'ee' }\n",
+            );
+            let text = s.unchanged(if saved { SAVE } else { PLAN }, 0);
+            assert!(!text.contains("kept"), "{text}");
+            if saved {
+                s.saved_deletes_are(&[identifier(&r)]);
+            }
+            s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
+            let ee = s.row("ee");
+            assert_ne!(identifier(&ee), identifier(&e));
+            let rows = s.rows();
+            assert_eq!(rows.iter().filter(|row| row["identity"] == "ee").count(), 1);
+            assert!(!rows.iter().any(|row| row["identity"] == "e"));
+            if replace {
+                s.mutations_are(&[
+                    "create test.resource.r",
+                    "create test.resource.ee",
+                    "delete test.resource.r",
+                ]);
+                let new_r = s.row("r");
+                assert_ne!(identifier(&new_r), identifier(&r));
+                assert!(s.deposed("r").is_empty());
+                s.objects_are(&[identifier(&new_r), identifier(&ee)]);
+                assert_eq!(s.actual("r")["name"], "r2");
+                assert_eq!(s.actual("ee")["comment"], s.actual("r")["identifier"]);
+                assert_eq!(rows.len(), 2);
+            } else {
+                s.mutations_are(&["create test.resource.ee", "delete test.resource.r"]);
+                s.objects_are(&[identifier(&ee)]);
+                assert_eq!(s.actual("ee")["comment"], "literal");
+                assert!(!rows.iter().any(|row| row["identity"] == "r"));
+                assert_eq!(rows.len(), 1);
+            }
+            // This existing cleanup behavior is outside this check.
+            let generations = s.deposed("ee");
+            assert_eq!(generations.len(), 1);
+            assert_eq!(generations[0]["identifier"], e["current"]["identifier"]);
+            let text = s.unchanged(PLAN, 0);
+            mentions(&text, &["Plan: 0 to add, 0 to change, 1 to destroy."]);
+            s.run(APPLY, 0);
+            assert!(s.deposed("ee").is_empty());
+            clean_after_remove(&s);
+        }
+    }
 }
 
 #[test]
