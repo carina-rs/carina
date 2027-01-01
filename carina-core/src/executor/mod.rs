@@ -47,7 +47,9 @@ pub use delete::{
     DeleteCompletion, DeleteRelease, DeleteScheduleError, DeleteScheduler, ScheduledDelete,
     dispatch_delete,
 };
-pub use import::{ImportOutcome, execute_import};
+use import::ImportOutcome;
+#[cfg(test)]
+use import::execute_import;
 #[doc(hidden)]
 pub use input_discharge::PreparedRequest;
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
@@ -2336,7 +2338,7 @@ async fn execute_runtime_plan<S: Clone + crate::resource::AnonymousIdentityModul
         &shutdown,
     )
     .await;
-    let writeback = ExecutionWriteback::from_execution(result, input.checkpoint_sink);
+    let writeback = ExecutionWriteback::from_execution(result);
     if was_cancelled {
         ExecutionOutcome::Cancelled(writeback)
     } else {

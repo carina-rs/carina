@@ -14,18 +14,19 @@ use crate::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownT
 
 /// The result of importing one resource, before the caller publishes its state.
 #[derive(Debug)]
-pub enum ImportOutcome {
+pub(super) enum ImportOutcome {
     Imported(SnapshotState),
     Failed(EffectFailureKind),
     Interrupted,
 }
 
-/// Resolve and validate an import identifier, then read the existing resource.
+/// Validate a plan's import identifier, then read the existing resource.
 ///
 /// `on_read` receives the redacted identifier display after validation and just
 /// before dispatch, so callers retain ownership of progress output. Graceful
 /// shutdown prevents dispatch; cleanup priority may abandon an in-flight read.
-pub async fn execute_import(
+#[cfg(test)]
+pub(super) async fn execute_import(
     id: &ResolvedResourceId,
     identifier: &Value,
     provider: &dyn HostProvider,
@@ -52,8 +53,8 @@ pub(super) async fn execute_import_timed(
         }
     };
 
-    // carina#3329: preserve interpolation segments until the identifier is a
-    // concrete string, rather than dispatching a partially resolved value.
+    // Resolving newly published bindings here would bypass the plan's
+    // identifier comparisons with resources being deleted.
     let identifier_proof = match identifier
         .knowledge(&KnowledgeContext::validation())
         .map(|proof| proof.into_classification())
@@ -125,5 +126,14 @@ pub(super) async fn execute_import_timed(
         Ok(state) => state,
         Err(failure) => return (ImportOutcome::Failed(failure), duration),
     };
+    if &state.id != id.as_inner() {
+        return (
+            ImportOutcome::Failed(EffectFailureKind::message(format!(
+                "provider returned import outcome for {} instead of {id}",
+                state.id,
+            ))),
+            duration,
+        );
+    }
     (ImportOutcome::Imported(state.to_snapshot()), duration)
 }

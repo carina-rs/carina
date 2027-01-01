@@ -281,6 +281,24 @@ impl PriorInstanceDestroyDependencies {
 }
 
 impl<S, P: PlanValueKind> Effect<S, P> {
+    /// Whether this target requires an apply-time wait value before reader preparation.
+    pub(crate) fn requires_apply_time_wait_value(&self) -> bool {
+        match self {
+            Effect::Create(_)
+            | Effect::ResumeCreate { .. }
+            | Effect::Update { .. }
+            | Effect::Delete { .. }
+            | Effect::Import { .. }
+            | Effect::DeferredCreate(_)
+            | Effect::DeferredReplace(_) => true,
+            Effect::Read { .. }
+            | Effect::Remove { .. }
+            | Effect::Move(_)
+            | Effect::ReleaseListKeys { .. }
+            | Effect::Wait { .. } => false,
+        }
+    }
+
     pub(crate) fn can_change_remote_attributes(&self) -> bool {
         match self {
             Effect::Read { .. } => false,            // Observes a data source.
@@ -2670,39 +2688,6 @@ pub struct ReleaseListKeysEffect<'a> {
     keys: &'a ReleasedListKeys,
 }
 
-pub struct ImportEffect<'a, S> {
-    effect: &'a Effect<S>,
-    id: &'a ResolvedResourceId,
-    identifier: &'a Value,
-}
-
-impl<'a, S> ImportEffect<'a, S> {
-    pub fn id(&self) -> &'a ResolvedResourceId {
-        self.id
-    }
-
-    pub fn identifier(&self) -> &'a Value {
-        self.identifier
-    }
-
-    pub(crate) fn effect(&self) -> &'a Effect<S> {
-        self.effect
-    }
-}
-
-impl<S> Effect<S> {
-    pub fn as_import(&self) -> Option<ImportEffect<'_, S>> {
-        match self {
-            Self::Import { id, identifier } => Some(ImportEffect {
-                effect: self,
-                id,
-                identifier,
-            }),
-            _ => None,
-        }
-    }
-}
-
 impl<'a> ReleaseListKeysEffect<'a> {
     pub fn id(self) -> &'a ResolvedResourceId {
         self.id
@@ -3118,7 +3103,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
         }
     }
 
-    /// Returns whether this is a state-only operation.
+    /// Returns whether this is a state-only operation with no provider calls.
     pub fn is_state_operation(&self) -> bool {
         match self {
             Effect::Read { .. } => false,
@@ -3126,7 +3111,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::ResumeCreate { .. } => false,
             Effect::Update { .. } => false,
             Effect::Delete { .. } => false,
-            Effect::Import { .. } => true,
+            Effect::Import { .. } => false,
             Effect::Remove { .. } => true,
             Effect::Move(_) => true,
             Effect::ReleaseListKeys { .. } => true,
@@ -3681,8 +3666,8 @@ pub fn resolve_import_identifier<'a>(
     )
 }
 
-/// The existing import owner requires a known value after resolving it. An
-/// unknown reference cannot be mistaken for absence or shipped to read().
+/// Imports require a known identifier at dispatch. An unknown reference cannot
+/// be mistaken for absence or shipped to read().
 pub fn require_import_value(
     knowledge: crate::resource::knowledge::Classification<'_>,
 ) -> Result<crate::resource::knowledge::KnownValue<'_>, ImportIdentifierError> {
@@ -5147,9 +5132,34 @@ mod tests {
                 effect.is_state_operation(),
                 matches!(
                     label,
-                    "Import" | "Remove" | "Move" | "ReleaseListKeys" | "DeferredReplace"
+                    "Remove" | "Move" | "ReleaseListKeys" | "DeferredReplace"
                 ),
                 "{label} state-operation classification mismatch",
+            );
+        }
+    }
+
+    #[test]
+    fn requires_apply_time_wait_value_includes_import_without_remote_mutation() {
+        for (label, effect) in every_effect_variant() {
+            assert_eq!(
+                effect.requires_apply_time_wait_value(),
+                matches!(
+                    label,
+                    "Create"
+                        | "ResumeCreate"
+                        | "Update"
+                        | "Delete"
+                        | "Import"
+                        | "DeferredCreate"
+                        | "DeferredReplace"
+                ),
+                "{label} wait-target classification mismatch",
+            );
+            assert_eq!(
+                effect.can_change_remote_attributes(),
+                effect.requires_apply_time_wait_value() && label != "Import",
+                "{label} remote-mutation classification mismatch",
             );
         }
     }
