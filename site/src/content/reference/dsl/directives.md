@@ -420,17 +420,72 @@ the same definition. To continue, do one of these:
 If another tool has already changed the value to something else, nothing uses
 the old resource and Carina deletes it as usual.
 
-Carina compares the value that the provider returns with the values of the
-removed resource. It uses the last value it sent for a write-only path, because
-the provider does not return it. It cannot find a use in these cases, and
-deletes the resource:
+Carina compares the value that the provider returns with the values that
+identify the removed resource: its identifier, the values the provider decides,
+such as an ARN, and the attribute that the resource type declares as its unique
+name. It also finds the identifier, or an ARN that contains the identifier or
+the unique name, inside a longer value. For a write-only path it uses the last
+value it sent, because the provider does not return it. Carina cannot find a use
+in these cases, and deletes the resource:
 
 - The value was changed on the way, for example with `upper(...)`.
 - The value contains a name that you chose, as in `"role/${old.name}"`.
-- The value is some other setting of the removed resource, such as a tag, that
-  does not identify it.
 - The value was written with `secret(...)` and the plan does not read it from
   the provider, as with `--refresh=false`.
+- The value is a setting of the removed resource that does not identify it,
+  such as a tag, or the name of a type that does not declare a unique name:
+
+  ```crn
+  let old = cloud.queue.Queue {
+    name = 'old'      // the type does not declare `name` as unique
+  }
+
+  cloud.function.Function {
+    description = old.name
+
+    directives {
+      ignore_changes = [description]
+    }
+  }
+  ```
+
+- The value is an optional setting that you left out and the provider filled in:
+
+  ```crn
+  let old = cloud.crypto.Key {
+    name = 'old'      // `alias` is left out; the provider chooses one
+  }
+
+  cloud.function.Function {
+    key_alias = old.alias
+
+    directives {
+      ignore_changes = [key_alias]
+    }
+  }
+  ```
+
+The check can also stop when nothing needs the resource. This happens when the
+provider decides the same value for several resources, such as an account
+number. Here the definition of `old`, which the function referred to before, was
+replaced by `new`. Both keys have the same owner, but `new` does not exist yet,
+so Carina sees only that the function holds the owner of `old`:
+
+```crn
+let new = cloud.crypto.Key {
+  name = 'new'
+}
+
+cloud.function.Function {
+  owner_id = new.owner_id
+
+  directives {
+    ignore_changes = [owner_id]
+  }
+}
+```
+
+Use one of the ways above to continue.
 
 The same rule applies to a resource whose creation did not finish. It may
 already exist with a value of the removed resource, so `plan` stops until the

@@ -31,6 +31,15 @@ fn assert_row_metadata_basis(case: &str, retained_edges: [bool; 2]) {
             .validate()
             .unwrap(),
     );
+    let mut targets = StateFile::new();
+    for name in ["a", "old"] {
+        targets
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", name, "mock", format!("{name}-id"))
+                    .unwrap(),
+            )
+            .unwrap();
+    }
     for (ignored, retained) in [(false, retained_edges[0]), (true, retained_edges[1])] {
         let ignore = if ignored {
             "ignore_changes = [comment]"
@@ -57,8 +66,8 @@ fn assert_row_metadata_basis(case: &str, retained_edges: [bool; 2]) {
         let resource = graph.resolve_resource(desired_resource, &schemas).unwrap();
         let mut existing: ResourceState = serde_json::from_value(serde_json::json!({
             "provider": "mock", "resource_type": "test.resource", "identity": "d",
-            "current": {"kind": "applied", "identifier": "d-id", "attributes": {},
-                        "nested_write_only": {}},
+            "current": {"kind": "applied", "identifier": "d-id",
+                        "attributes": {"comment": "a-id/old-id"}, "nested_write_only": {}},
             "dependency_bindings": [
                 {"provider": "mock", "resource_type": "test.resource", "identity": "a",
                  "kind": "Value"},
@@ -99,7 +108,7 @@ fn assert_row_metadata_basis(case: &str, retained_edges: [bool; 2]) {
             },
             &existing,
             None,
-            StateFile::new().dependency_target_rows(&schemas),
+            targets.dependency_target_rows(&schemas),
         );
         let expected = if retained {
             BTreeSet::from([a.clone(), b.clone(), n.clone()])
@@ -139,7 +148,7 @@ fn assert_row_metadata_basis(case: &str, retained_edges: [bool; 2]) {
             },
             &existing,
             None,
-            StateFile::new().dependency_target_rows(&schemas),
+            targets.dependency_target_rows(&schemas),
         );
         assert_eq!(
             new_row.dependency_bindings,

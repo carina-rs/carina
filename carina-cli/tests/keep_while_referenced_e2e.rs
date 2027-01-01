@@ -1199,29 +1199,6 @@ fn orphan_with_failed_delete_keeps_the_producer_after_its_move() {
 }
 
 #[test]
-fn a_configured_tag_value_never_identifies_the_removed_producer() {
-    let d = |source| {
-        reader(
-            &format!("parent = {source}.identifier tags = {{ env = 'dev' }}"),
-            "tags",
-        )
-    };
-    let s = Scenario::new(
-        "f1",
-        &(resource("a", "a", "tags = { owner = 'prod' }") + &d("a")),
-    );
-    s.run_env(APPLY, &[("CARINA_MOCK_IDENTIFIER_SUFFIX", "app-prod")], 0);
-    let a = s.row("a");
-    s.external("d", "tags", json!({"env": "prod"}));
-    s.write("main.crn", producer("n") + &d("n"));
-    s.run(PLAN, 0);
-    s.run(APPLY, 0);
-    s.gone("a", &a);
-    s.edges_are("d", &["n"]);
-    assert_eq!(s.actual("d")["tags"], json!({"env": "prod"}));
-}
-
-#[test]
 fn failed_destroy_of_a_retargeted_reader_does_not_keep_the_released_producer() {
     let d = |source| {
         reader(
@@ -1365,4 +1342,233 @@ fn retargeted_ignored_edge_follows_producer_moved_in_the_same_apply() {
         configuration("n", "comment = SOURCE.identifier", "comment"),
     );
     s.stopped_all(&["d"], Some("comment"));
+}
+
+#[test]
+fn composite_identifier_does_not_make_its_configured_parent_identify_the_resource() {
+    for cycle in [false, true] {
+        let base = producer("v") + &producer("n");
+        let a = resource("a", "a", "parent = v.identifier");
+        let d = |source| {
+            reader(
+                &format!("comment = v.identifier parent = {source}.identifier"),
+                "comment",
+            )
+        };
+        let s = Scenario::applied("composite identifier", &base);
+        s.write("main.crn", base.clone() + &a + &d("a"));
+        let v = s.actual("v")["identifier"].as_str().unwrap().to_owned();
+        s.run_env(APPLY, &[("CARINA_MOCK_IDENTIFIER_SUFFIX", &v)], 0);
+        assert!(s.actual("a")["identifier"].as_str().unwrap().contains(&v));
+        if cycle {
+            s.write(
+                "main.crn",
+                base + &resource("a", "a", "parent = v.identifier comment = d.identifier")
+                    + &d("n"),
+            );
+            s.run(APPLY, 0);
+            s.edges_are("d", &["n", "v"]);
+            s.run(DESTROY, 0);
+            s.before("delete test.resource.a", "delete test.resource.d");
+            assert!(s.rows().is_empty());
+        } else {
+            let a = s.row("a");
+            s.write(
+                "main.crn",
+                base + &producer("w")
+                    + &reader("comment = w.identifier parent = n.identifier", "comment"),
+            );
+            s.unchanged(PLAN, 0);
+            s.run(APPLY, 0);
+            s.gone("a", &a);
+            assert_eq!(s.actual("d")["comment"], v);
+        }
+    }
+}
+
+#[test]
+fn a_configured_value_inside_a_provider_arn_does_not_identify_the_resource() {
+    let a = "let a = mock.compute.Instance { name = 'web' cluster_name = 'prod' }\n";
+    let d = |source| {
+        reader(
+            &format!("comment = 'dev' parent = {source}.name"),
+            "comment",
+        )
+    };
+    let s = Scenario::applied("configured ARN component", a);
+    s.external("a", "arn", json!("arn:x:ecs:prod:web"));
+    s.run(&["state", "refresh", "."], 0);
+    s.write("main.crn", a.to_owned() + &d("a"));
+    s.run(APPLY, 0);
+    let a = s.row("a");
+    s.external("d", "comment", json!("prod"));
+    s.write("main.crn", producer("n") + &d("n"));
+    s.unchanged(PLAN, 0);
+    s.run(APPLY, 0);
+    s.gone("a", &a);
+    s.edges_are("d", &["n"]);
+    assert_eq!(s.actual("d")["comment"], "prod");
+}
+
+#[test]
+fn equal_literal_unique_name_does_not_keep_a_cycle_after_retargeting() {
+    for remove_both in [false, true] {
+        let d = |source| {
+            reader(
+                &format!("comment = 'app' parent = {source}.identifier"),
+                "comment",
+            )
+        };
+        let s = Scenario::applied(
+            "literal equal to unique name",
+            &(resource("a", "app", "") + &producer("n") + &d("a")),
+        );
+        s.write(
+            "main.crn",
+            resource("a", "app", "parent = d.identifier") + &producer("n") + &d("n"),
+        );
+        s.run(APPLY, 0);
+        s.edges_are("d", &["n"]);
+        s.edges_are("a", &["d"]);
+        if remove_both {
+            s.write("main.crn", producer("n"));
+            s.unchanged(PLAN, 0);
+            s.run(APPLY, 0);
+            assert_eq!(s.rows().len(), 1);
+        } else {
+            s.run(DESTROY, 0);
+            assert!(s.rows().is_empty());
+        }
+        s.before("delete test.resource.a", "delete test.resource.d");
+    }
+}
+
+#[test]
+fn resumed_create_with_its_own_equal_name_releases_the_prior_edge() {
+    let a = resource("a", "app", "");
+    let d = |source| {
+        format!("let d = mock.example.consumer {{ name = 'app' plain = {source}.identifier }}\n")
+    };
+    let mut s = Scenario::applied("resumed equal name", &a);
+    s.write("main.crn", a + &d("a"));
+    s.run_env(APPLY, &[("CARINA_MOCK_CREATE_MODE", "pending")], 1);
+    assert_eq!(s.row("d")["current"]["kind"], "create_in_flight");
+    s.resume = "resumed";
+    s.write(
+        "main.crn",
+        resource("a", "app", "comment = d.name") + &producer("n") + &d("n"),
+    );
+    s.run(APPLY, 0);
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &["n"]);
+    s.run(DESTROY, 0);
+    s.before("delete test.resource.a", "delete example.consumer.d");
+    assert!(s.rows().is_empty());
+}
+
+#[test]
+fn editing_an_ignored_comment_retires_an_edge_to_a_target_already_gone() {
+    let d = |source| reader(&format!("comment = {source}.identifier"), "comment");
+    let s = Scenario::applied("target already absent", &(producer("a") + &d("a")));
+    let a = s.row("a")["current"]["identifier"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut mock = s.json(MOCK);
+    mock["states"].as_object_mut().unwrap().remove(&a);
+    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+    s.run(&["state", "refresh", "."], 0);
+    assert!(!s.rows().iter().any(|row| row["identity"] == "a"));
+    s.edges_are("d", &["a"]);
+    s.write("main.crn", producer("n") + &d("n"));
+    s.run(APPLY, 0);
+    s.edges_are("d", &["n"]);
+    s.write(
+        "main.crn",
+        resource("a", "a", "comment = d.identifier") + &producer("n") + &d("n"),
+    );
+    s.run(APPLY, 0);
+    s.edges_are("a", &["d"]);
+    s.run(DESTROY, 0);
+    s.before("delete test.resource.a", "delete test.resource.d");
+    assert!(s.rows().is_empty());
+}
+
+#[test]
+fn provider_decided_constant_equality_still_stops_removal() {
+    // Known limit: a provider-decided constant equal on both rows counts as
+    // identifying even when the constant has no resource-specific meaning.
+    let a = "let a = mock.compute.Instance { name = 'a' }\n";
+    let d = |source| reader(&format!("comment = 'x' parent = {source}.name"), "comment");
+    let s = Scenario::applied("known limit: constant", a);
+    s.external("a", "arn", json!("123456789012"));
+    s.run(&["state", "refresh", "."], 0);
+    s.write("main.crn", a.to_owned() + &d("a"));
+    s.run(APPLY, 0);
+    s.external("d", "comment", json!("123456789012"));
+    s.write("main.crn", producer("n") + &d("n"));
+    for args in COMMANDS {
+        let text = s.unchanged(args, 1);
+        assert!(text.contains("other resources still use it"), "{text}");
+    }
+}
+
+#[test]
+fn provider_filled_optional_attribute_is_still_missed() {
+    // Known limit: optional attributes are not schema provider-populated;
+    // a provider-filled value there does not identify a, so a is deleted.
+    let s = Scenario::applied("known limit: optional output", &producer("a"));
+    s.external("a", "computed", json!("10.0.0.7"));
+    s.run(&["state", "refresh", "."], 0);
+    s.write(
+        "main.crn",
+        configuration("a", "comment = SOURCE.computed", "comment"),
+    );
+    s.run(APPLY, 0);
+    let a = s.row("a");
+    s.write(
+        "main.crn",
+        configuration("n", "comment = SOURCE.identifier", "comment"),
+    );
+    s.unchanged(PLAN, 0);
+    s.run(APPLY, 0);
+    s.gone("a", &a);
+    assert_eq!(s.actual("d")["comment"], "10.0.0.7");
+}
+
+#[test]
+fn damaged_saved_plan_without_a_delete_snapshot_returns_an_error_before_mutations() {
+    for missing_row in [false, true] {
+        let s = Scenario::applied(
+            "missing delete snapshot",
+            &configuration("a", "comment = SOURCE.identifier", "comment"),
+        );
+        s.external("d", "comment", json!("ext"));
+        s.write(
+            "main.crn",
+            configuration("n", "comment = SOURCE.identifier", "comment"),
+        );
+        s.run(SAVE, 0);
+        let mut plan = s.json("f.plan");
+        plan["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("replacement_inputs");
+        s.write("f.plan", serde_json::to_vec_pretty(&plan).unwrap());
+        if missing_row {
+            let mut state = s.json(STATE);
+            state["resources"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["identity"] != "a");
+            s.write(STATE, serde_json::to_vec_pretty(&state).unwrap());
+        }
+        let text = s.unchanged(SAVED_APPLY, 1);
+        assert!(
+            text.contains("saved plan is missing the previous attributes"),
+            "{text}"
+        );
+        assert!(text.contains("generate a new plan"), "{text}");
+        assert!(!text.contains("panicked"), "{text}");
+    }
 }

@@ -2814,7 +2814,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     }
     let create_resources =
         carina_state::CreateRowResources::new(execution_resources(sorted_resources, cumulative));
-    let mut rewritten_rows = std::collections::BTreeSet::new();
     for (id, planned) in &writeback.upserts {
         if writeback.failed_rows.contains(id) {
             continue;
@@ -2950,7 +2949,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 },
             )??;
             state.upsert_resource(resource_state)?;
-            rewritten_rows.insert(resource.resolved_id());
             Ok(())
         })();
         if let Err(error) = row_result {
@@ -3043,7 +3041,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     let mut recovered_fallbacks = HashMap::new();
     for id in &writeback.failed_rows {
         state.restore_resource_row(prior, id);
-        rewritten_rows.remove(&ResolvedResourceId::new(id.clone()));
         if let Some(planned) = upsert_at_address(&writeback.upserts, id)
             && let Some(fallback) = recover_failed_upsert(
                 &mut state,
@@ -3052,7 +3049,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 &mut writeback.failures,
             )
         {
-            rewritten_rows.insert(ResolvedResourceId::new(id.clone()));
             recovered_fallbacks.insert(id.clone(), fallback);
         }
     }
@@ -3080,18 +3076,10 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             continue;
         };
         if !recovered_fallbacks.contains_key(authority.from()) {
-            completed_moves.retain(|from, to| {
-                from.as_inner() != authority.from() && to.as_inner() != authority.from()
-            });
             state.restore_resource_row(prior, authority.from());
-            rewritten_rows.remove(&ResolvedResourceId::new(authority.from().clone()));
             restored_rows.insert(authority.from().clone());
         }
-        completed_moves.retain(|from, to| {
-            from.as_inner() != authority.to() && to.as_inner() != authority.to()
-        });
         state.restore_resource_row(prior, authority.to());
-        rewritten_rows.remove(&ResolvedResourceId::new(authority.to().clone()));
         restored_rows.insert(authority.to().clone());
         let planned = writeback.upserts.get(authority.to());
         if let Some(error) = move_error {
@@ -3115,7 +3103,6 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 &mut writeback.failures,
             )
         {
-            rewritten_rows.insert(ResolvedResourceId::new(authority.to().clone()));
             recovered_fallbacks.insert(authority.to().clone(), fallback);
         }
     }
@@ -3127,7 +3114,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &writeback.upserts,
         plan,
     );
-    state.map_unwritten_value_dependencies(&rewritten_rows, &completed_moves);
+    state.map_unwritten_value_dependencies(&completed_moves);
     // Only a target removed during this write proves its old edges obsolete.
     // Pre-existing dangling edges may belong to preserved or restored rows;
     // absence alone cannot retire their dependency evidence after a failure.

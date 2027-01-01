@@ -16,7 +16,7 @@ use carina_core::executor::{
 use carina_core::explicit::{
     self, DesiredAuthoringBasis, ExplicitFieldsView, PriorStoredAuthoring, StoredExplicit,
 };
-use carina_core::live_readers::IdentifyingStrings;
+use carina_core::live_readers::{IdentifyingStrings, RowLeaves};
 pub use carina_core::name_override::NameOverride;
 use carina_core::name_override::NameOverrideSource;
 use carina_core::parser::StateBlockAddress;
@@ -648,6 +648,19 @@ fn resolve_row_metadata<S>(
             .persisted_attributes()
             .map(PersistedAttributes::to_values)
             .unwrap_or_default();
+        let leaves = RowLeaves::new(
+            &values,
+            written.nested_write_only(),
+            targets
+                .schemas
+                .get(
+                    &resource.id.provider,
+                    &resource.id.resource_type,
+                    SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema()),
+            resource,
+        );
         let incomplete = !read.observed
             || !matches!(
                 written.current,
@@ -665,14 +678,17 @@ fn resolve_row_metadata<S>(
             let mapped = evidence
                 .mapped_address(id.clone())
                 .unwrap_or_else(|_| id.clone());
-            if desired_dependencies.contains(&mapped) || incomplete {
+            if desired_dependencies.contains(&mapped) {
                 return true;
             }
             // Look up the recorded address, before projecting moves. A target's
             // replacement may have changed both its identifier and its values.
             let Some(target) = targets.state.find_resource_for_id(id.as_inner()) else {
-                return true;
+                return false;
             };
+            if incomplete {
+                return true;
+            }
             let target_schema = targets
                 .schemas
                 .get(
@@ -688,73 +704,28 @@ fn resolve_row_metadata<S>(
             let generations = std::iter::once((
                 target.identifier().map_or("", AppliedIdentifier::as_str),
                 current_values,
-                Some(target.nested_write_only()),
             ))
             .chain(target.deposed.iter().map(|generation| {
                 (
                     generation.identifier.as_str(),
                     generation.persisted_attributes().to_values(),
-                    None,
                 )
-            }));
-            let mut readable = false;
-            for (identifier, attributes, nested) in generations {
-                let producer = IdentifyingStrings::from_attributes(
-                    identifier,
-                    &attributes,
-                    nested,
-                    target_schema,
-                );
-                readable |= !producer.is_empty();
-                let holds = if all_leaves {
-                    values
-                        .values()
-                        .any(|value| producer.is_held_in(value, &LeafPath::from_segments([])))
-                } else {
-                    resource.ignore_changes().iter().any(|ignored| {
-                        values
-                            .get(ignored.attribute())
-                            .is_some_and(|value| producer.is_held_in(value, ignored.leaf()))
-                    })
-                };
-                let holds_nested = written
-                    .nested_write_only()
-                    .iter()
-                    .any(|(attribute, leaves)| {
-                        leaves.iter().any(|(path, accepted)| {
-                            let Some(accepted) = accepted.decode() else {
-                                return false;
-                            };
-                            if all_leaves {
-                                return producer
-                                    .is_held_in(&accepted, &LeafPath::from_segments([]));
-                            }
-                            resource.ignore_changes().iter().any(|ignored| {
-                                if attribute != ignored.attribute() {
-                                    return false;
-                                }
-                                if path.segments().starts_with(ignored.leaf().segments()) {
-                                    producer.is_held_in(&accepted, &LeafPath::from_segments([]))
-                                } else {
-                                    ignored
-                                        .leaf()
-                                        .segments()
-                                        .strip_prefix(path.segments())
-                                        .is_some_and(|relative| {
-                                            producer.is_held_in(
-                                                &accepted,
-                                                &LeafPath::from_segments(relative.iter().cloned()),
-                                            )
-                                        })
-                                }
-                            })
-                        })
-                    });
-                if holds || holds_nested {
-                    return true;
-                }
-            }
-            !readable
+            }))
+            .map(|(identifier, attributes)| {
+                IdentifyingStrings::from_attributes(identifier, &attributes, target_schema)
+            })
+            .collect::<Vec<_>>();
+            // This edge is non-desired, so desired leaves cannot come from its
+            // target. Known equal desired leaves can release it here without
+            // the plan-time provenance check; unknown values cannot compare equal.
+            generations.iter().all(IdentifyingStrings::is_empty)
+                || !leaves
+                    .retained_paths(
+                        (!all_leaves).then_some(resource.ignore_changes()),
+                        &BTreeSet::new(),
+                        &generations,
+                    )
+                    .is_empty()
         });
         let mut dependencies = recorded
             .clone()
@@ -1422,11 +1393,10 @@ impl StateFile {
         }
     }
 
-    /// Map carried rows and every historical generation through completed moves.
-    /// Already rewritten current metadata has crossed the projection seam.
+    /// Map every row and historical generation through completed moves.
+    /// Admitted moves have disjoint endpoints, so projection is idempotent.
     pub fn map_unwritten_value_dependencies(
         &mut self,
-        rewritten: &BTreeSet<ResolvedResourceId>,
         moves: &BTreeMap<ResolvedResourceId, ResolvedResourceId>,
     ) {
         let project = |edges: &StateDestroyDependencies| {
@@ -1440,9 +1410,7 @@ impl StateFile {
                 .unwrap_or_else(|_| edges.clone())
         };
         for row in &mut self.resources {
-            if !rewritten.contains(&row.id()) {
-                row.dependency_bindings = project(&row.dependency_bindings);
-            }
+            row.dependency_bindings = project(&row.dependency_bindings);
             for generation in &mut row.deposed {
                 generation.dependency_bindings = project(&generation.dependency_bindings);
             }

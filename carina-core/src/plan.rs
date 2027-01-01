@@ -348,6 +348,9 @@ pub enum PlanErrorKind {
     /// Run-local reader evidence must never enter a saved plan or state file.
     #[serde(skip)]
     RemovedResourceStillUsed(crate::live_readers::RemovedResourceUse),
+    /// Runtime-only rejection of a damaged saved plan; regenerate the plan.
+    #[serde(skip)]
+    MissingDeleteSnapshot,
     InputRule {
         path: String,
         code: String,
@@ -892,6 +895,9 @@ impl PlanErrorKind {
             Self::RemovedResourceStillUsed(usage) => {
                 fmt_removed_resource_use(f, usage, project_dir)
             }
+            Self::MissingDeleteSnapshot => f.write_str(
+                "saved plan is missing the previous attributes for a delete; generate a new plan"
+            ),
             Self::InputRule { path, code, reason, context } => {
                 let operation = match context {
                     crate::input_rules::InputWriteContext::Update => "update",
@@ -1099,6 +1105,7 @@ impl PlanError {
             | PlanErrorKind::SchemaNotRegistered(_)
             | PlanErrorKind::ReplacementCannotCoexist(_)
             | PlanErrorKind::MissingProviderIdentifier
+            | PlanErrorKind::MissingDeleteSnapshot
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
             | PlanErrorKind::CreateOutcomeUnknown(_)

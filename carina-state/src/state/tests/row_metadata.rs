@@ -42,7 +42,7 @@ fn fixture(ignored: &str) -> (ResolvedResource, SchemaRegistry) {
         carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let source = format!(
         "let n = mock.test.resource {{}}\nlet d = mock.test.resource {{ \
-         parent = n.identifier comment = 'a-id' password = n.identifier \
+         parent = n.identifier comment = 'new' password = n.identifier \
          config = {{ issuer = 'new' client_secret = n.identifier }} \
          configs = [{{ issuer = 'new' }}, {{ client_secret = n.identifier }}] \
          directives {{ ignore_changes = [{ignored}] }} }}"
@@ -150,14 +150,14 @@ fn partial_or_failed_resume_read_keeps_the_old_edge() {
 }
 
 #[test]
-fn completed_or_unchanged_rows_check_only_ignored_leaves_without_desired_exception() {
+fn completed_or_unchanged_rows_release_equal_known_desired_leaves() {
     let (resource, schemas) = fixture("comment");
-    let targets = target_state("a-id");
+    let targets = target_state("new");
     let metadata = CarriedMetadata::unchanged_for_test();
     for updated in [false, true] {
-        for (value, kept) in [("a-id", true), ("unrelated", false)] {
+        for (value, kept) in [("new", false), ("unrelated", false)] {
             // The non-ignored parent still matching is not a reason to retain.
-            let row = written("parent", "a-id").with_attribute("comment", serde_json::json!(value));
+            let row = written("parent", "new").with_attribute("comment", serde_json::json!(value));
             let basis = if updated {
                 MetadataBasis::Updated(&metadata)
             } else {
@@ -369,14 +369,14 @@ fn retained_values_are_matched_at_the_recorded_address_before_mapping_a_move() {
 }
 
 #[test]
-fn absent_or_unreadable_target_rows_keep_the_recorded_edge() {
+fn only_unreadable_existing_target_rows_keep_the_recorded_edge() {
     let (resource, schemas) = fixture("comment");
     let metadata = CarriedMetadata::unchanged_for_test();
     let mut unreadable = StateFile::new();
     unreadable
         .upsert_resource(ResourceState::new("test.resource", "a", "mock"))
         .unwrap();
-    for targets in [StateFile::new(), unreadable] {
+    for (targets, kept) in [(StateFile::new(), false), (unreadable, true)] {
         let edges = resolve(
             MetadataBasis::Updated(&metadata),
             &resource,
@@ -384,8 +384,61 @@ fn absent_or_unreadable_target_rows_keep_the_recorded_edge() {
             targets.dependency_target_rows(&schemas),
             true,
         );
+        assert_eq!(edges.contains(&id("a")), kept);
+    }
+}
+
+#[test]
+fn absent_targets_are_retired_in_all_three_retention_cases_even_without_a_complete_read() {
+    let (resource, schemas) = fixture("comment");
+    let targets = StateFile::new();
+    let metadata = CarriedMetadata::unchanged_for_test();
+    let complete = written("comment", "a-id");
+    let mut partial = complete.clone();
+    let CurrentInstance::Applied { partial_read, .. } = &mut partial.current else {
+        unreachable!()
+    };
+    *partial_read = PartialReadMarker::new(
+        PendingReRead::incomplete("missing comment"),
+        BTreeSet::from(["comment".into()]),
+    );
+    for (row, observed) in [(&complete, true), (&complete, false), (&partial, true)] {
+        for basis in [
+            MetadataBasis::ResumedCreate(&metadata),
+            MetadataBasis::Updated(&metadata),
+            MetadataBasis::Carried(&metadata),
+        ] {
+            let edges = resolve(
+                basis,
+                &resource,
+                row,
+                targets.dependency_target_rows(&schemas),
+                observed,
+            );
+            assert!(!edges.contains(&id("a")));
+            // Desired edges survive even when the target has not been written.
+            assert!(edges.contains(&id("n")));
+        }
+    }
+    for sent in [false, true] {
+        let metadata = CarriedMetadata::failed_write_for_test(sent);
+        let edges = resolve(
+            MetadataBasis::Carried(&metadata),
+            &resource,
+            &complete,
+            targets.dependency_target_rows(&schemas),
+            true,
+        );
         assert!(edges.contains(&id("a")));
     }
+    let edges = resolve(
+        MetadataBasis::Refreshed(None),
+        &resource,
+        &complete,
+        targets.dependency_target_rows(&schemas),
+        true,
+    );
+    assert!(edges.contains(&id("a")));
 }
 
 #[test]
