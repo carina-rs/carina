@@ -608,15 +608,21 @@ fn fmt_released_reader_advice(
             .map(|path| format!("`{path}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let (value, reference, verb) = if advice.ignored_paths.len() == 1 {
-            ("value", "reference", "is")
+        let (value, reference, verb, check) = if advice.ignored_paths.len() == 1 {
+            ("value", "reference", "is", "Check that value first: if it")
         } else {
-            ("values", "references", "are")
+            (
+                "values",
+                "references",
+                "are",
+                "Check those values first: if one",
+            )
         };
         text.push_str("\n  ");
         text.push_inline_str(&format!(
             "If `{}` no longer uses `{resource_id}`, write the {value} that the real resource has at {paths} \
-             instead of the {reference}, and apply. The {value} {verb} not sent, because {paths} \
+             instead of the {reference}, and apply. {check} is still a value of `{resource_id}`, such as its identifier, \
+             do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} \
              {verb} in `ignore_changes`. You can write the {reference} again after the apply.",
             advice.reader,
         ));

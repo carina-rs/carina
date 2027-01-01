@@ -568,8 +568,10 @@ object.
   If the real resource no longer uses the old object, write the value that it
   has now at the ignored path instead of the reference, and apply. The value is
   not sent, because the path is ignored, and the old object is deleted before
-  the new one is created. You can write the reference again after the apply. If
-  the real resource still uses the old object, this stops too.
+  the new one is created. You can write the reference again after the apply.
+  Check the real value yourself first: if you write a value of the old object
+  that the real resource still holds, Carina takes it as your own text and
+  deletes the old object.
 - Objects of its type cannot exist at the same time. The second way above applies.
 - You remove the definition while an old object is still used.
 - You remove the definition of another resource that the old object uses.

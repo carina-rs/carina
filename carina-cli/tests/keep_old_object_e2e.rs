@@ -108,14 +108,15 @@ fn one_kept_line(text: &str) {
     );
 }
 
-fn released_reader_advice(text: &str) {
-    let advice = concat!(
-        "If `mock.test.resource.e` no longer uses `mock.test.resource.r`, write the value that the real resource has at `comment` ",
-        "instead of the reference, and apply. The value is not sent, because `comment` is in `ignore_changes`. ",
-        "You can write the reference again after the apply.",
+fn released_reader_advice(text: &str, reader: &str) {
+    let advice = format!(
+        "If `{reader}` no longer uses `mock.test.resource.r`, write the value that the real resource has at `comment` \
+         instead of the reference, and apply. Check that value first: if it is still a value of `mock.test.resource.r`, such as its identifier, \
+         do not write it, because the apply would then delete a resource that is in use. The value is not sent, because `comment` is in `ignore_changes`. \
+         You can write the reference again after the apply."
     );
-    mentions(text, &[advice]);
-    assert_eq!(text.matches(advice).count(), 1, "{text}");
+    mentions(text, &[&advice]);
+    assert_eq!(text.matches(&advice).count(), 1, "{text}");
     assert!(
         !text
             .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
@@ -941,11 +942,11 @@ fn noop_reference_rewrite_still_keeps_renamed_replacement_live_and_saved() {
 }
 
 #[test]
-fn unread_unrecorded_ignored_reader_counts_as_a_user() {
+fn unrefreshed_unrecorded_ignored_reader_is_judged_by_its_cached_value() {
     for apply_reference in [false, true] {
         for renamed in [false, true] {
             let s = Scenario::unrecorded(
-                &format!("unrecorded/unread/prior apply={apply_reference}/renamed={renamed}"),
+                &format!("unrecorded/cached/prior apply={apply_reference}/renamed={renamed}"),
                 None,
                 apply_reference,
             );
@@ -965,6 +966,27 @@ fn unread_unrecorded_ignored_reader_counts_as_a_user() {
             s.edges_are("e", &[]);
         }
     }
+
+    let s = Scenario::unrecorded(
+        "unrecorded/cached literal/real reference",
+        Some("zzz"),
+        false,
+    );
+    let old = s.row("r");
+    assert_eq!(s.row("e")["current"]["attributes"]["comment"], "zzz");
+    s.external(
+        "e",
+        "comment",
+        old["current"]["attributes"]["identifier"].clone(),
+    );
+    s.write("main.crn", configuration("r2", "k2", true));
+    s.unchanged(&["plan", ".", "--refresh=false", "--out", "f.plan"], 0);
+    s.saved_deletes_are(&[identifier(&old)]);
+    assert_eq!(s.row("e")["current"]["attributes"]["comment"], "zzz");
+    let text = s.unchanged(SAVED_APPLY, 1);
+    used_again_error(&text);
+    mentions(&text, &["is used again since the plan was saved"]);
+    s.edges_are("e", &[]);
 }
 
 #[test]
@@ -1191,7 +1213,7 @@ fn follow_released_reader_advice(history: ReaderHistory, change_tags: bool) {
             ],
         );
         name_conflict_error(&text);
-        released_reader_advice(&text);
+        released_reader_advice(&text, "mock.test.resource.e");
     }
     assert_eq!(s.row("r"), old);
     assert_eq!(s.row("e"), e);
@@ -1309,6 +1331,75 @@ fn released_reader_advice_works_after_refresh_and_unrelated_apply() {
 #[test]
 fn released_reader_advice_with_tag_change_sends_only_tags() {
     follow_released_reader_advice(ReaderHistory::Unchanged, true);
+}
+
+#[test]
+fn released_reader_advice_respects_parsed_reader_sources() {
+    for (label, source, advice) in [
+        (
+            "bound for",
+            "let es = for n in ['a', 'b'] {\n\
+               mock.test.resource { name = n comment = r.identifier\n\
+                 directives { ignore_changes = [comment] } }\n}\n",
+            false,
+        ),
+        (
+            "upper",
+            "let e = mock.test.resource { name = 'e' comment = upper(r.identifier)\n\
+               directives { ignore_changes = [comment] } }\n",
+            false,
+        ),
+        (
+            "anonymous",
+            "mock.test.resource { name = 'e' comment = r.identifier\n\
+               directives { ignore_changes = [comment] } }\n",
+            true,
+        ),
+        (
+            "let alias",
+            "let x = r.identifier\n\
+             let e = mock.test.resource { name = 'e' comment = x\n\
+               directives { ignore_changes = [comment] } }\n",
+            true,
+        ),
+    ] {
+        let config = |key| producer("r", "r", key, "") + source;
+        let s = Scenario::applied(&format!("released reader/parser/{label}"), &config("k1"));
+        let readers = s
+            .rows()
+            .into_iter()
+            .filter(|row| row["identity"] != "r")
+            .map(|row| row["identity"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        if label == "bound for" {
+            let mut addresses = readers.clone();
+            addresses.sort();
+            assert_eq!(addresses, ["es.a", "es.b"]);
+        } else {
+            assert_eq!(readers.len(), 1);
+        }
+        for reader in &readers {
+            s.external(reader, "comment", json!("ext"));
+        }
+        s.write("main.crn", config("k2"));
+        for args in [PLAN, SAVE, APPLY] {
+            let text = s.unchanged(args, 1);
+            mentions(&text, &["must be replaced before it is deleted"]);
+            name_conflict_error(&text);
+            if advice {
+                released_reader_advice(&text, &format!("mock.test.resource.{}", readers[0]));
+            } else {
+                for phrase in [
+                    "write the value that the real resource has",
+                    "The value is not sent",
+                    "You can write the reference again",
+                ] {
+                    assert!(!text.contains(phrase), "{}: {text}", s.label);
+                }
+            }
+        }
+        assert!(!s.temp.path().join("f.plan").exists());
+    }
 }
 
 #[test]

@@ -11,8 +11,9 @@ use crate::{
     planning_state::{PlanningCurrentKind, PlanningStateRows},
     provider::{LiftedSavedAttrs, NestedWriteOnlyRecord},
     resource::{
-        AbsoluteBindingAddress, ConcreteValue, ResolvedIgnoreChanges, ResolvedResource,
-        ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, Value, ValueKind,
+        AbsoluteBindingAddress, ConcreteValue, DeferredValue, ResolvedIgnoreChanges,
+        ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, Value,
+        ValueKind, decompose_binding_address,
     },
     schema::{
         EffectiveType, LeafPath, LeafPathSegment, SchemaKind, SchemaRegistry, ShapeWalkBudget,
@@ -38,7 +39,7 @@ pub struct LiveReaders {
 
 struct Reader {
     id: ResolvedResourceId,
-    dependencies: BTreeSet<ResolvedResourceId>,
+    recorded_dependencies: BTreeSet<ResolvedResourceId>,
     configured_dependencies: BTreeSet<ResolvedResourceId>,
     unfinished: bool,
     ignored: ResolvedIgnoreChanges,
@@ -46,10 +47,17 @@ struct Reader {
     authored: Option<ReaderSource>,
 }
 
+impl Reader {
+    fn may_use(&self, target: &ResolvedResourceId) -> bool {
+        // An unfinished create was sent with the values described by its recorded edges.
+        self.recorded_dependencies.contains(target)
+            || (!self.unfinished && self.configured_dependencies.contains(target))
+    }
+}
+
 struct ReaderSource {
     attributes: Option<indexmap::IndexMap<String, Value>>,
     explicit_dependencies: BTreeSet<ResolvedResourceId>,
-    create_before_destroy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,7 +499,7 @@ impl LiveReaders {
                 .map(|schema| schema.schema());
             let mut reader = Reader {
                 id: resource.resolved_id(),
-                dependencies: row.dependency_bindings().iter().map(project).collect(),
+                recorded_dependencies: row.dependency_bindings().iter().map(project).collect(),
                 configured_dependencies: resource
                     .value_dependencies()
                     .iter()
@@ -508,17 +516,20 @@ impl LiveReaders {
                 authored: authored.map(|source| {
                     let source = source.as_resource();
                     ReaderSource {
-                        attributes: (source.binding.is_some()
-                            && source.loop_provenance.is_empty()
+                        attributes: (source.loop_provenance.is_empty()
                             && source.module_source.is_none()
-                            && schema.is_some())
+                            && schema.is_some()
+                            && source.binding.as_ref().is_none_or(|binding| {
+                                decompose_binding_address(binding.as_str()).is_some_and(|address| {
+                                    address.candidate_ancestors().next().is_none()
+                                })
+                            }))
                         .then(|| source.attributes.clone()),
                         explicit_dependencies: resource
                             .explicit_dependencies()
                             .iter()
                             .map(address)
                             .collect(),
-                        create_before_destroy: source.directives.create_before_destroy,
                     }
                 }),
             };
@@ -747,7 +758,7 @@ impl LiveReaders {
                         .map(|edge| projected_address(edge, plan))
                         .collect()
                 },
-                |reader| reader.dependencies.clone(),
+                |reader| reader.recorded_dependencies.clone(),
             );
             objects.push(Object {
                 key,
@@ -769,8 +780,7 @@ impl LiveReaders {
             for reader in self.readers.iter().filter(|reader| {
                 address(&reader.id) != object.target
                     && !deleted.contains(&address(&reader.id))
-                    && (reader.dependencies.contains(&object.target)
-                        || reader.configured_dependencies.contains(&object.target))
+                    && reader.may_use(&object.target)
                     && (reader.unfinished || !reader.ignored.is_empty())
             }) {
                 let usage = if reader.unfinished {
@@ -862,8 +872,7 @@ impl LiveReaders {
             let live = self.readers.iter().any(|reader| {
                 !deleted.contains(&address(&reader.id))
                     && !matches!(reader.observation, ReaderObservation::Gone)
-                    && (reader.dependencies.contains(&target)
-                        || reader.configured_dependencies.contains(&target))
+                    && reader.may_use(&target)
                     && (reader.unfinished || !reader.ignored.is_empty())
             });
             if live
@@ -942,15 +951,8 @@ impl LiveReaders {
             return;
         }
         let replaced = address(&ResolvedResourceId::new(error.resource_id.clone()));
-        if self
-            .readers
-            .iter()
-            .find(|reader| address(&reader.id) == replaced)
-            .and_then(|reader| reader.authored.as_ref())
-            .is_none_or(|source| source.create_before_destroy)
-        {
-            return;
-        }
+        let is_replaced =
+            |root: &AbsoluteBindingAddress| self.bindings.get(root) == Some(&replaced);
         let advice = dependents
             .iter()
             .map(|dependent| {
@@ -964,52 +966,52 @@ impl LiveReaders {
                 let source = reader.authored.as_ref()?;
                 let attributes = source.attributes.as_ref()?;
                 let mut remaining = attributes.clone();
-                if reader.unfinished
-                    || kept.advice_excluded.contains(&address(&reader.id))
+                if kept.advice_excluded.contains(&address(&reader.id))
                     || source.explicit_dependencies.contains(&replaced)
                 {
                     return None;
                 }
                 let mut paths = BTreeSet::new();
-                for observed in &leaves.0 {
-                    let leaf = &observed.leaf;
+                for path in reader.ignored.iter() {
                     let Some(value) = attributes
-                        .get(&leaf.attribute)
-                        .and_then(|value| value_at(value, leaf.path.segments()))
+                        .get(path.attribute())
+                        .and_then(|value| value_at(value, path.leaf().segments()))
                     else {
                         continue;
                     };
-                    if !value
-                        .root_bindings()
-                        .iter()
-                        .any(|root| self.bindings.get(root).is_some_and(|id| id == &replaced))
-                    {
+                    let roots = value.root_bindings();
+                    if !roots.iter().any(is_replaced) {
                         continue;
                     }
-                    let covered = reader
-                        .ignored
-                        .iter()
-                        .filter(|path| {
-                            path.attribute() == leaf.attribute
-                                && leaf.path.segments().starts_with(path.leaf().segments())
-                        })
-                        .collect::<Vec<_>>();
-                    if covered.is_empty()
-                        || observed.write_only
-                        || covered.iter().any(|path| path.is_write_only())
-                        || matches!(
-                            value,
-                            Value::Concrete(ConcreteValue::Map(_) | ConcreteValue::List(_))
-                        )
-                    {
+                    if path.is_write_only() || !roots.iter().all(is_replaced) {
                         return None;
                     }
-                    paths.extend(covered.iter().map(|path| path.authored().to_string()));
-                    crate::resource::set_leaf(
-                        remaining.get_mut(&leaf.attribute)?,
-                        leaf.path.segments(),
-                        Some(Value::Concrete(ConcreteValue::String("".into()))),
-                    );
+                    for observed in leaves.0.iter().filter(|observed| {
+                        observed.leaf.attribute == path.attribute()
+                            && observed
+                                .leaf
+                                .path
+                                .segments()
+                                .starts_with(path.leaf().segments())
+                    }) {
+                        let leaf = &observed.leaf;
+                        let value =
+                            value_at(attributes.get(&leaf.attribute)?, leaf.path.segments())?;
+                        if !value.root_bindings().iter().any(is_replaced) {
+                            continue;
+                        }
+                        if observed.write_only
+                            || !matches!(value, Value::Deferred(DeferredValue::ResourceRef { .. }))
+                        {
+                            return None;
+                        }
+                        paths.insert(path.authored().to_string());
+                        crate::resource::set_leaf(
+                            remaining.get_mut(&leaf.attribute)?,
+                            leaf.path.segments(),
+                            Some(Value::Concrete(ConcreteValue::String("".into()))),
+                        );
+                    }
                 }
                 // Unreadable or unignored references remain in the authored tree.
                 if paths.is_empty()
@@ -1028,9 +1030,7 @@ impl LiveReaders {
                 })
             })
             .collect::<Option<Vec<_>>>();
-        if let Some(advice) = advice {
-            dependents.set_released_reader_advice(advice);
-        }
+        dependents.set_released_reader_advice(advice.unwrap_or_default());
     }
 
     #[cfg(test)]
@@ -2898,6 +2898,76 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_create_uses_recorded_edges_instead_of_current_configuration() {
+        let schemas = schemas();
+        let r = resource("r", &[]).with_attribute("name", text("r2"));
+        let e = resource("e", &["comment"]).with_attribute(
+            "comment",
+            Value::root_resource_ref("r", "identifier", vec![]),
+        );
+        let index = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[
+            r.clone(),
+            e.clone(),
+        ])
+        .unwrap();
+        let desired = [r, e.clone()]
+            .into_iter()
+            .map(|resource| index.resolve_resource(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        let r_id = desired[0].resolved_id();
+        assert!(desired[1].value_dependencies().contains(&r_id));
+        for recorded in [false, true] {
+            let rows = [PlanningStateRow::from_persisted(
+                desired[1].resolved_id(),
+                Some(AppliedIdentifier::new("e-id").unwrap()),
+                PlanningCurrentKind::CreateInFlight,
+                e.binding.clone(),
+                Default::default(),
+                if recorded {
+                    StateDestroyDependencies::from_graph_projection(
+                        [r_id.clone()],
+                        StateDependencyKind::Value,
+                    )
+                } else {
+                    Default::default()
+                },
+                Vec::new(),
+            )]
+            .into_iter()
+            .collect();
+            for snapshot in [false, true] {
+                let old = old_object("r", "old-id", EffectGeneration::Current, "r", None);
+                let mut plan = Plan::new();
+                if snapshot {
+                    plan.add_delete(old);
+                } else {
+                    plan.add(old.to_delete_effect());
+                }
+                plan.add(Effect::Create(desired[0].clone()));
+                let evidence = readers(&rows, &HashMap::new(), &desired, &schemas, &plan);
+                let result = evidence.decide(&plan, &schemas, UsedObjectCheck::Build);
+                if recorded && !snapshot {
+                    let errors = result.err().unwrap();
+                    assert_eq!(errors.len(), 1);
+                    assert!(matches!(
+                        errors[0].kind,
+                        PlanErrorKind::MissingDeleteSnapshot
+                    ));
+                } else {
+                    let used = result.unwrap();
+                    assert_eq!(used.iter().count(), usize::from(recorded));
+                    if recorded {
+                        assert!(matches!(
+                            used.iter().next().unwrap().1.readers[0].usage,
+                            LiveReaderUsage::UnfinishedCreate,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn configuration_only_value_edge_does_not_extend_kept_object_closure() {
         let schemas = schemas();
         let r = resource("r", &[]).with_attribute(
@@ -3028,7 +3098,7 @@ mod tests {
             parser::{
                 UnexpandedDependencies, UnexpandedDependencyOperand, UntilPredicateAst, WaitBinding,
             },
-            resource::{Current, DataSource, SecretPayload},
+            resource::{Current, DataSource, InterpolationPart, SecretPayload},
         };
 
         #[derive(Clone, Copy, Debug)]
@@ -3046,7 +3116,14 @@ mod tests {
             UnreadKeptObject,
             WriteOnly,
             ProtectedSecret,
+            Upper,
+            Interpolation,
+            MixedInterpolation,
+            SecretReference,
+            Coalesce,
+            IgnoredMapOtherRoot,
             ForChild,
+            ForMember,
             UnboundForChild,
             ModuleChild,
             ThroughDataSource,
@@ -3054,6 +3131,7 @@ mod tests {
             ThroughWait,
             AuthoredCreateBeforeDestroy,
             Eligible,
+            Anonymous,
             EligibleUpdate,
             TwoIgnoredPaths,
             EmptyIgnoredString,
@@ -3118,7 +3196,14 @@ mod tests {
             Case::UnreadKeptObject,
             Case::WriteOnly,
             Case::ProtectedSecret,
+            Case::Upper,
+            Case::Interpolation,
+            Case::MixedInterpolation,
+            Case::SecretReference,
+            Case::Coalesce,
+            Case::IgnoredMapOtherRoot,
             Case::ForChild,
+            Case::ForMember,
             Case::UnboundForChild,
             Case::ModuleChild,
             Case::ThroughDataSource,
@@ -3126,6 +3211,7 @@ mod tests {
             Case::ThroughWait,
             Case::AuthoredCreateBeforeDestroy,
             Case::Eligible,
+            Case::Anonymous,
             Case::EligibleUpdate,
             Case::TwoIgnoredPaths,
             Case::EmptyIgnoredString,
@@ -3139,7 +3225,8 @@ mod tests {
                 .with_attribute("replacement_key", text("k2"))
                 .with_attribute("comment", text("ready"));
             let identity = match case {
-                Case::ForChild => "e[0]",
+                Case::ForChild => "es[0]",
+                Case::ForMember => "es.a",
                 Case::UnboundForChild => "anonymous-e",
                 Case::ModuleChild => "m.e",
                 _ => "e",
@@ -3157,6 +3244,13 @@ mod tests {
                 ("comment".into(), text("private-observed")),
                 ("identifier".into(), text("e-id")),
             ]);
+            if matches!(case, Case::MixedInterpolation | Case::IgnoredMapOtherRoot) {
+                extra.push(
+                    resource("u", &[])
+                        .with_attribute("name", text("u2"))
+                        .with_attribute("replacement_key", text("k2")),
+                );
+            }
             match case {
                 Case::UnignoredPath => e.directives.ignore_changes.clear(),
                 Case::OtherAttribute => {
@@ -3248,14 +3342,79 @@ mod tests {
                         crate::value::redact_secrets_in_value(&secret).unwrap(),
                     );
                 }
-                Case::ForChild | Case::UnboundForChild => {
+                Case::Upper => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::FunctionCall {
+                            name: crate::builtins::BuiltinFunction::upper,
+                            args: vec![reference().try_into().unwrap()],
+                            source_line: Default::default(),
+                        }),
+                    );
+                }
+                Case::Interpolation | Case::MixedInterpolation => {
+                    let mut parts = vec![
+                        InterpolationPart::Literal("prefix/".into()),
+                        InterpolationPart::Expr(reference()),
+                    ];
+                    if matches!(case, Case::MixedInterpolation) {
+                        parts.push(InterpolationPart::Expr(Value::root_resource_ref(
+                            "u",
+                            "identifier",
+                            vec![],
+                        )));
+                    }
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Interpolation(parts)),
+                    );
+                }
+                Case::SecretReference => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+                            reference(),
+                        ))),
+                    );
+                }
+                Case::Coalesce => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Coalesce {
+                            value: Box::new(reference()),
+                            default: Box::new(text("fallback")),
+                        }),
+                    );
+                }
+                Case::IgnoredMapOtherRoot => {
+                    e.attributes.shift_remove("comment");
+                    observed.remove("comment");
+                    e.directives.ignore_changes =
+                        resource("e", &["tags"]).directives.ignore_changes;
+                    e.attributes.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("p".into(), reference()),
+                            (
+                                "q".into(),
+                                Value::root_resource_ref("u", "identifier", vec![]),
+                            ),
+                        ]))),
+                    );
+                    observed.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("p".into(), text("private-observed")),
+                            ("q".into(), text("u-old")),
+                        ]))),
+                    );
+                }
+                Case::UnboundForChild => {
                     use crate::resource::{
                         ForLoopElement, LegacyLoopAddress, LoopElementOrigin, LoopKind,
                         LoopOriginKind, LoopProvenance, LoopSource,
                     };
-                    if matches!(case, Case::UnboundForChild) {
-                        e.binding = None;
-                    }
+                    e.binding = None;
                     e.loop_provenance = LoopProvenance::direct(LoopElementOrigin::new(
                         LoopOriginKind::For {
                             element: ForLoopElement::Index(0),
@@ -3346,6 +3505,11 @@ mod tests {
                         Value::Concrete(ConcreteValue::Bool(false)),
                     );
                 }
+                Case::Anonymous => e.binding = None,
+                Case::ForChild | Case::ForMember => {
+                    assert!(e.loop_provenance.is_empty());
+                    e.binding = Some(crate::resource::absolute_binding_address_for_test(identity));
+                }
                 Case::NewReader | Case::GoneReader | Case::UnfinishedCreate | Case::Eligible => {}
             }
             let r_id = ResolvedResourceId::new(r.id.clone());
@@ -3378,7 +3542,11 @@ mod tests {
                     {
                         for value in tags.values_mut() {
                             if matches!(value, Value::Deferred(_)) {
-                                *value = text("r-old");
+                                *value = text(if value.ref_binding() == Some("u") {
+                                    "u-old"
+                                } else {
+                                    "r-old"
+                                });
                             }
                         }
                     }
@@ -3451,6 +3619,29 @@ mod tests {
                 snapshots.insert(e.id.clone(), state);
             }
             for other in &extra {
+                if matches!(case, Case::MixedInterpolation | Case::IgnoredMapOtherRoot) {
+                    rows.push(PlanningStateRow::from_persisted(
+                        ResolvedResourceId::new(other.id.clone()),
+                        Some(AppliedIdentifier::new("u-old").unwrap()),
+                        PlanningCurrentKind::Applied,
+                        other.binding.clone(),
+                        Default::default(),
+                        Default::default(),
+                        Vec::new(),
+                    ));
+                    snapshots.insert(
+                        other.id.clone(),
+                        SnapshotState::existing(
+                            other.id.clone(),
+                            [
+                                ("name".into(), text("u")),
+                                ("replacement_key".into(), text("k1")),
+                            ],
+                        )
+                        .with_identifier("u-old"),
+                    );
+                    continue;
+                }
                 rows.push(row(
                     other,
                     &r_id,
@@ -3545,6 +3736,14 @@ mod tests {
             )
             .unwrap()
             .finish(&desired_ids, |_| {});
+            if matches!(case, Case::IgnoredMapOtherRoot) {
+                assert!(plan.effects().iter().any(|effect| {
+                    matches!(effect, Effect::Create(resource) if resource.id == extra[0].id)
+                }));
+                assert!(plan.effects().iter().any(|effect| {
+                    matches!(effect, Effect::Delete { id, .. } if id.as_inner() == &extra[0].id)
+                }));
+            }
             if matches!(case, Case::EligibleUpdate) {
                 assert!(
                     plan.effects()
@@ -3631,6 +3830,7 @@ mod tests {
             if matches!(
                 case,
                 Case::Eligible
+                    | Case::Anonymous
                     | Case::EligibleUpdate
                     | Case::TwoIgnoredPaths
                     | Case::TwoEligibleReaders
@@ -3641,14 +3841,28 @@ mod tests {
                     &["e"][..]
                 };
                 for reader in expected {
-                    let (paths, value, reference, verb) = if matches!(case, Case::TwoIgnoredPaths) {
-                        ("`comment`, `parent`", "values", "references", "are")
-                    } else {
-                        ("`comment`", "value", "reference", "is")
-                    };
+                    let (paths, value, reference, verb, check) =
+                        if matches!(case, Case::TwoIgnoredPaths) {
+                            (
+                                "`comment`, `parent`",
+                                "values",
+                                "references",
+                                "are",
+                                "Check those values first: if one",
+                            )
+                        } else {
+                            (
+                                "`comment`",
+                                "value",
+                                "reference",
+                                "is",
+                                "Check that value first: if it",
+                            )
+                        };
                     let advice = format!(
                         "If `mock.Test.{reader}` no longer uses `mock.Test.r`, write the {value} that the real resource has at {paths} \
-                         instead of the {reference}, and apply. The {value} {verb} not sent, because {paths} {verb} in `ignore_changes`. \
+                         instead of the {reference}, and apply. {check} is still a value of `mock.Test.r`, such as its identifier, \
+                         do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} {verb} in `ignore_changes`. \
                          You can write the {reference} again after the apply."
                     );
                     assert_eq!(rendered.matches(&advice).count(), 1, "{case:?}: {rendered}");
