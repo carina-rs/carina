@@ -307,6 +307,34 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
             .attribute(AttributeSchema::optional("parent", AttributeType::string()).build())
             .attribute(AttributeSchema::optional("parent_name", AttributeType::string()).build())
             .with_unique_name_attribute("name"),
+        ResourceSchema::new("test.nested_map")
+            .attribute(
+                AttributeSchema::required("name", AttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
+            .attribute(
+                AttributeSchema::optional(
+                    "config",
+                    AttributeType::struct_(
+                        "NestedMapConfig",
+                        vec![
+                            StructField::optional("label", AttributeType::string()).build(),
+                            StructField::optional(
+                                "labels",
+                                AttributeType::map(AttributeType::string()),
+                            )
+                            .build(),
+                            StructField::optional("token", AttributeType::string())
+                                .write_only()
+                                .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name"),
         ResourceSchema::new("test.default_prevent_destroy")
             .attribute(
                 AttributeSchema::required("name", AttributeType::string())
@@ -1328,11 +1356,19 @@ impl MockProvider {
         }
     }
 
-    fn strip_unobservable_nested_write_only<P: StateValueLeaf>(nested: Option<&mut Value<P>>) {
-        let Some(Value::Concrete(ConcreteValue::Map(config))) = nested else {
-            return;
-        };
-        config.shift_remove(NESTED_WRITE_ONLY_FIELD);
+    fn strip_unobservable_nested_write_only<'a, P: StateValueLeaf + 'a>(
+        attributes: impl IntoIterator<Item = (&'a String, &'a mut Value<P>)>,
+    ) {
+        for (attribute, value) in attributes {
+            let field = match attribute.as_str() {
+                NESTED_WRITE_ONLY_ATTRIBUTE => NESTED_WRITE_ONLY_FIELD,
+                "config" => "token",
+                _ => continue,
+            };
+            if let Value::Concrete(ConcreteValue::Map(fields)) = value {
+                fields.shift_remove(field);
+            }
+        }
     }
 
     fn add_server_list_defaults<P: StateValueLeaf, M>(id: &ResourceId, attributes: &mut M)
@@ -1622,9 +1658,7 @@ impl MockProvider {
 
         let mut state_attrs = persisted_values;
         Self::populate_generated_attribute_value(&id, &mut state_attrs);
-        Self::strip_unobservable_nested_write_only(
-            state_attrs.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
-        );
+        Self::strip_unobservable_nested_write_only(&mut state_attrs);
         if let Some(config) = partial_create {
             for attr in &config.missing_attributes {
                 state_attrs.remove(attr);
@@ -1752,7 +1786,7 @@ impl MockProvider {
 
         let mut attributes = persisted_values;
         Self::populate_generated_attribute_value(id, &mut attributes);
-        Self::strip_unobservable_nested_write_only(attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE));
+        Self::strip_unobservable_nested_write_only(&mut attributes);
         Ok(attributes)
     }
 }
@@ -1848,9 +1882,7 @@ impl MockProvider {
                 })
                 .filter_map(|(key, value)| value.decode().map(|value| (key.clone(), value)))
                 .collect();
-            Self::strip_unobservable_nested_write_only(
-                attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
-            );
+            Self::strip_unobservable_nested_write_only(&mut attributes);
             attributes
         });
         if let Some(read_outcome) = &mut read_outcome {
@@ -2417,9 +2449,7 @@ impl Provider for MockProvider {
             drop(state_guard);
             self.panic_if_selected(PanicOperation::Update, &id);
 
-            Self::strip_unobservable_nested_write_only(
-                attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
-            );
+            Self::strip_unobservable_nested_write_only(&mut attributes);
 
             if let Some(config) = partial_update {
                 for attr in &config.missing_attributes {

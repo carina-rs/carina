@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
 
-use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode, ExplicitProjection};
+#[cfg(test)]
+use crate::explicit::ExplicitFieldsView;
+use crate::explicit::{ExplicitFieldsViewNode, ExplicitProjection, PriorAuthoring};
 use crate::numeric::compare_int_float;
 use crate::provider::NestedWriteOnlyRecord;
 use crate::references::{ReferenceOperand, ReferenceSide};
@@ -1890,17 +1892,16 @@ pub(crate) fn secret_grafted_comparison_view<'a>(
 /// Find changed attributes between desired and current state.
 /// If `saved` is provided, each desired value is merged with the saved value
 /// before comparison, filling in unmanaged nested fields.
-/// If `prev_explicit` is provided, the actual-state side is **projected**
-/// through its authoring context before comparison so server-side defaults
-/// the user never wrote do not surface as diffs (refs awscc#206). `saved`
+/// The row's looked-up authoring record projects the actual-state side before
+/// comparison so server-side defaults the user never wrote do not surface as
+/// diffs (refs awscc#206). With no record, values remain unprojected. `saved`
 /// values anchor per-element list authoring when available; otherwise lists
 /// use the legacy union projection. Top-level keys absent from
-/// `prev_explicit.children` are treated as unauthored and excluded. Stored
+/// the record and current desired authoring are excluded. Stored
 /// list values also anchor the per-element records used to remove uniquely
 /// paired server-added list elements (refs carina-provider-awscc#511).
-/// `prev_explicit` also drives the explicit-removal detection at the
-/// end of this function: the same set of top-level keys is used to
-/// flag attributes the user *previously* wrote but no longer mentions.
+/// The record's top-level keys also detect attributes the user previously
+/// wrote but no longer mentions.
 /// If `schema` is provided, type-aware comparison is used for each attribute.
 pub(super) struct AttributeChanges<'a> {
     pub changed: Vec<String>,
@@ -1953,18 +1954,19 @@ impl AuthoredAttributeViews<'_> {
 
 /// Apply the persisted authoring tree to current and saved values.
 ///
-/// This is the shared removal-evidence seam for ordinary diffing and nested
-/// create-only replacement detection. A provider-populated value that the user
-/// never authored is absent from both projected views, while a previously
-/// authored value remains visible when desired omits it.
+/// Ordinary diffing, replacement cascades and apply-time widening share this
+/// removal evidence, including nested create-only detection. Recorded field
+/// trees hide provider-only values but retain previously authored values that
+/// desired omits. Without a record, both views remain unprojected.
 pub(super) fn project_authored_attribute_views<'a, R: ReferenceEquality>(
     masked: &'a MaskedComparisonAttributes,
-    prev_explicit: Option<&ExplicitFieldsView>,
+    prior_authoring: &PriorAuthoring<'_>,
     schema: Option<&ResourceSchema>,
     context: &ComparisonContext<'_, R>,
 ) -> AuthoredAttributeViews<'a> {
     let current = masked.current();
     let saved = masked.saved();
+    let prev_explicit = prior_authoring.view();
     let (removal_evidence, previously_authored_top_level_attributes) =
         match prev_explicit.map(|view| &view.node) {
             Some(ExplicitFieldsViewNode::Struct { children }) => (
@@ -2023,7 +2025,7 @@ impl<'a> AttributeValueViews<'a> {
 
 pub(super) fn find_changed_attributes_with_ignores<'a>(
     values: AttributeValueViews<'a>,
-    prev_explicit: Option<&ExplicitFieldsView>,
+    prior_authoring: &PriorAuthoring<'_>,
     schema: Option<&ResourceSchema>,
     ignore_changes: &ResolvedIgnoreChanges,
     context: &PlanningComparison<'_>,
@@ -2055,7 +2057,8 @@ pub(super) fn find_changed_attributes_with_ignores<'a>(
     // doesn't smuggle server-only fields back into `effective_desired`
     // (refs awscc#206).
     let raw_saved = masked.saved();
-    let projected = project_authored_attribute_views(masked, prev_explicit, schema, context);
+    let projected = project_authored_attribute_views(masked, prior_authoring, schema, context);
+    let prev_explicit = prior_authoring.view();
     let context = context.with_left_origins(&projected.current_origins);
     let context = &context;
     let projected_current = &projected.current;
@@ -2218,15 +2221,19 @@ impl From<ComparisonError> for ApplyTimeComparisonError {
 }
 
 /// Reconsider only apply-resolved keys excluded by the original plan. The
-/// caller prepares fresh reference evidence against these same masked values.
+/// caller prepares fresh reference evidence against these same masked values
+/// and supplies the row's looked-up authoring record for projection.
 pub(crate) fn find_apply_time_changed_attributes<S>(
     masked: &MaskedComparisonAttributes,
     authored: &crate::resource::ResolvedResource<S>,
+    prior_authoring: &PriorAuthoring<'_>,
     schema: &ResourceSchema,
     ignores: &ResolvedIgnoreChanges,
     context: &PlanningComparison<'_>,
 ) -> Result<Vec<String>, ApplyTimeCreateOnlyChange> {
-    let effect_decision = context.for_effect_decision();
+    let views = project_authored_attribute_views(masked, prior_authoring, Some(schema), context);
+    let projected_context = context.with_left_origins(&views.current_origins);
+    let effect_decision = projected_context.for_effect_decision();
     let changed = masked
         .desired()
         .iter()
@@ -2240,7 +2247,7 @@ pub(crate) fn find_apply_time_changed_attributes<S>(
                 Some(schema),
                 LeafProvenance::DecidedByPlan { key_changed: false },
                 AttrComparison {
-                    from: masked.current().get(key),
+                    from: views.current().get(key),
                     to: desired,
                     saved: None,
                     type_info,
@@ -2251,7 +2258,6 @@ pub(crate) fn find_apply_time_changed_attributes<S>(
             .then(|| key.clone())
         })
         .collect::<Vec<_>>();
-    let views = project_authored_attribute_views(masked, None, Some(schema), context);
     let create_only =
         super::plan::find_changed_create_only(&changed, authored, &views, schema, context);
     if !create_only.is_empty() {
@@ -2275,6 +2281,7 @@ pub(super) fn find_changed_attributes(
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
 ) -> Vec<String> {
+    let prior_authoring = PriorAuthoring::from_public_diff_input(prev_explicit);
     let canonicalize = |attributes| match schema {
         Some(schema) => CanonicalComparisonAttributes::canonicalize(attributes, schema),
         None => CanonicalComparisonAttributes::from_unschematized(
@@ -2292,7 +2299,7 @@ pub(super) fn find_changed_attributes(
     );
     find_changed_attributes_with_ignores(
         AttributeValueViews::new(&masked, &desired, &current, nested_write_only),
-        prev_explicit,
+        &prior_authoring,
         schema,
         &ResolvedIgnoreChanges::default(),
         context,
@@ -2305,6 +2312,179 @@ pub(super) fn find_changed_attributes(
 mod tests {
     use super::*;
     use crate::schema::{DslTransform, TypeIdentity};
+
+    fn map_value(fields: &[(&str, &str)]) -> crate::resource::Value {
+        crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        (*key).into(),
+                        crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(
+                            (*value).into(),
+                        )),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    fn apply_time_changes_for_test(
+        authored: &crate::resource::ResolvedResource,
+        current: BTreeMap<String, Value>,
+        schema: &ResourceSchema,
+        prior_authoring: &PriorAuthoring<'_>,
+    ) -> Result<Vec<String>, ApplyTimeCreateOnlyChange> {
+        let desired =
+            CanonicalComparisonAttributes::canonicalize(authored.resolved_attributes(), schema);
+        let current = CanonicalComparisonAttributes::canonicalize(current, schema);
+        let masked = authored.ignore_changes().mask_comparison_attributes(
+            &desired,
+            &current,
+            None,
+            Some(schema),
+        );
+        PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &authored.id,
+            |context| {
+                find_apply_time_changed_attributes(
+                    &masked,
+                    authored,
+                    prior_authoring,
+                    schema,
+                    authored.ignore_changes(),
+                    context,
+                )
+            },
+        )
+        .expect("apply-time fixture has no reference comparisons")
+    }
+
+    fn apply_time_map_fixture() -> (crate::resource::ResolvedResource, ResourceSchema) {
+        use crate::resource::{ResolvedResource, Resource};
+        use crate::schema::CompiledAttributeSchema as AttributeSchema;
+
+        let resource = ResolvedResource::new(
+            Resource::new("test.Resource", "e")
+                .with_attribute("tags", map_value(&[("a", "r")]))
+                .with_dependency_phase(()),
+        );
+        let schema = ResourceSchema::new("test.Resource").attribute(
+            AttributeSchema::optional("tags", AttributeType::map(AttributeType::string())).build(),
+        );
+        (resource, schema)
+    }
+
+    #[test]
+    fn apply_time_unchanged_map_with_record_ignores_outside_key() {
+        let (resource, schema) = apply_time_map_fixture();
+        let records = HashMap::from([(
+            resource.id.clone(),
+            ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(
+                resource.as_resource(),
+            )),
+        )]);
+        let prior_authoring = PriorAuthoring::from_plan(&records, &resource.id);
+        for outside in [false, true] {
+            let current = if outside {
+                map_value(&[("a", "r"), ("outside", "1")])
+            } else {
+                map_value(&[("a", "r")])
+            };
+            let changes = apply_time_changes_for_test(
+                &resource,
+                BTreeMap::from([("tags".into(), current.to_snapshot())]),
+                &schema,
+                &prior_authoring,
+            )
+            .unwrap();
+            assert!(changes.is_empty(), "outside={outside}: {changes:?}");
+        }
+    }
+
+    #[test]
+    fn apply_time_map_without_record_keeps_outside_key_difference() {
+        let (resource, schema) = apply_time_map_fixture();
+        let changes = apply_time_changes_for_test(
+            &resource,
+            BTreeMap::from([(
+                "tags".into(),
+                map_value(&[("a", "r"), ("outside", "1")]).to_snapshot(),
+            )]),
+            &schema,
+            &PriorAuthoring::without_record_for_test(),
+        )
+        .unwrap();
+        assert_eq!(changes, ["tags"]);
+    }
+
+    #[test]
+    fn apply_time_nested_create_only_removal_requires_prior_authoring() {
+        use crate::resource::{ResolvedResource, Resource};
+        use crate::schema::{
+            CompiledAttributeSchema as AttributeSchema, CompiledStructField as StructField,
+        };
+
+        let resource = ResolvedResource::new(
+            Resource::new("test.Resource", "e")
+                .with_attribute("config", map_value(&[("mutable", "new")]))
+                .with_dependency_phase(()),
+        );
+        let schema = ResourceSchema::new("test.Resource").attribute(
+            AttributeSchema::optional(
+                "config",
+                AttributeType::struct_(
+                    "Config",
+                    vec![
+                        StructField::optional("immutable", AttributeType::string())
+                            .create_only()
+                            .build(),
+                        StructField::optional("mutable", AttributeType::string()).build(),
+                    ],
+                ),
+            )
+            .build(),
+        );
+        for authored_immutable in [false, true] {
+            let mut previous = resource.as_resource().clone();
+            if authored_immutable {
+                previous.set_attr(
+                    "config",
+                    map_value(&[("immutable", "fixed"), ("mutable", "old")]),
+                );
+            }
+            let records = HashMap::from([(
+                resource.id.clone(),
+                ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(&previous)),
+            )]);
+            let current = BTreeMap::from([(
+                "config".into(),
+                map_value(&[("immutable", "fixed"), ("mutable", "old")]).to_snapshot(),
+            )]);
+            let unrecorded = apply_time_changes_for_test(
+                &resource,
+                current.clone(),
+                &schema,
+                &PriorAuthoring::without_record_for_test(),
+            )
+            .unwrap();
+            assert_eq!(unrecorded, ["config"]);
+            let result = apply_time_changes_for_test(
+                &resource,
+                current,
+                &schema,
+                &PriorAuthoring::from_plan(&records, &resource.id),
+            );
+            if authored_immutable {
+                let error = result.unwrap_err();
+                assert_eq!(*error.resource, resource.id);
+                assert_eq!(error.attributes, ["config"]);
+            } else {
+                assert_eq!(result.unwrap(), ["config"]);
+            }
+        }
+    }
 
     #[test]
     fn public_final_desired_matches_provider_empty_struct_table() {

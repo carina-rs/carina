@@ -14,7 +14,7 @@ use crate::provider::SentDesiredAttributes;
 use crate::resource::knowledge::{Classification, KnowledgeContext};
 use crate::resource::{
     CanonicalComparisonAttributes, ConcreteValue, ListElementPairing, MaskedComparisonAttributes,
-    Resource, SnapshotValue, StateValueLeaf, Value, pair_list_elements,
+    Resource, ResourceId, SnapshotValue, StateValueLeaf, Value, pair_list_elements,
     pair_list_elements_with_uniqueness,
 };
 use crate::schema::{
@@ -563,6 +563,58 @@ pub enum DesiredAuthoringBasis<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplicitFieldsView {
     pub(crate) node: ExplicitFieldsViewNode,
+}
+
+/// A row's authoring lookup, including a row with no recorded authoring.
+#[derive(Debug, Clone)]
+pub(crate) struct PriorAuthoring<'a> {
+    view: Option<Cow<'a, ExplicitFieldsView>>,
+}
+
+impl<'a> PriorAuthoring<'a> {
+    /// Adapt the legacy public differ input to the row authoring requirement.
+    pub(crate) fn from_public_diff_input(view: Option<&'a ExplicitFieldsView>) -> Self {
+        Self {
+            view: view.map(Cow::Borrowed),
+        }
+    }
+
+    pub(crate) fn from_plan(
+        records: &'a HashMap<ResourceId, ExplicitFieldsView>,
+        id: &ResourceId,
+    ) -> Self {
+        Self {
+            view: records.get(id).map(Cow::Borrowed),
+        }
+    }
+
+    pub(crate) fn from_observation_state<S, V: crate::resource::PlanValueKind>(
+        state: &'a crate::value::ObservationState,
+        plan: &crate::plan::Plan<S, V>,
+        id: &ResourceId,
+    ) -> Self {
+        Self {
+            view: state
+                .stored_explicit_for_update(plan, id)
+                .filter(|stored| !stored.is_empty())
+                .map(|stored| Cow::Owned(stored.view())),
+        }
+    }
+
+    pub(crate) fn after_keyed_release_filter(view: &'a ExplicitFieldsView) -> Self {
+        Self {
+            view: Some(Cow::Borrowed(view)),
+        }
+    }
+
+    pub(crate) fn view(&self) -> Option<&ExplicitFieldsView> {
+        self.view.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_record_for_test() -> Self {
+        Self { view: None }
+    }
 }
 
 impl ExplicitFieldsView {
@@ -3377,6 +3429,45 @@ mod tests {
         assert_eq!(children.len(), expected.len());
         for key in expected {
             assert!(children.contains_key(*key), "missing authored key {key}");
+        }
+    }
+
+    #[test]
+    fn prior_authoring_observation_has_no_record_for_empty_or_absent_row() {
+        let state = crate::value::ObservationState::read_state_file(
+            &serde_json::to_vec(&serde_json::json!({
+                "version": crate::state_document::CURRENT_STATE_VERSION,
+                "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
+                "serial": 0,
+                "lineage": "test",
+                "carina_version": "test",
+                "exports": {},
+                "resources": [{
+                    "provider": "mock",
+                    "resource_type": "test.Resource",
+                    "identity": "empty",
+                    "current": {"kind": "none"},
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plan = crate::plan::Plan::new();
+        let empty_id = ResourceId::with_provider_identity("mock", "test.Resource", "empty", None);
+        assert!(
+            state
+                .stored_explicit_for_update(&plan, &empty_id)
+                .unwrap()
+                .is_empty()
+        );
+        for identity in ["empty", "absent"] {
+            let id = ResourceId::with_provider_identity("mock", "test.Resource", identity, None);
+            assert!(
+                super::PriorAuthoring::from_observation_state(&state, &plan, &id)
+                    .view()
+                    .is_none(),
+                "{identity} must have no authoring record"
+            );
         }
     }
 

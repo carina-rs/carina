@@ -1,5 +1,5 @@
-//! Plan-owned observation protection. Callers supply complete inputs, never a
-//! selected per-row secret authority.
+//! Plan-owned observation protection and loaded authoring lookup.
+//! Callers supply complete inputs, never selected per-row secret authority.
 use super::*;
 use crate::data_source_value::ObservedDataSourceReads;
 use crate::plan::Plan;
@@ -49,6 +49,17 @@ impl ObservationState {
     pub fn into_document(self) -> crate::state_document::DecodedStateDocument {
         self.document
     }
+
+    pub(crate) fn stored_explicit_for_update<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+        id: &ResourceId,
+    ) -> Option<&crate::explicit::StoredExplicit> {
+        let origin = observation_origin_for_plan(plan, id);
+        let row = &self.document.resources[*self.rows.get(origin)?];
+        Some(&row.stored_explicit)
+    }
+
     fn row(
         &self,
         id: &ResourceId,

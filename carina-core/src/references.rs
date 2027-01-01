@@ -926,6 +926,7 @@ impl ReferencePreparation {
         &mut self,
         resource: &ResolvedResource<S>,
         masked: &crate::resource::MaskedComparisonAttributes,
+        prior_authoring: &crate::explicit::PriorAuthoring<'_>,
         schema: crate::schema::OwnerBoundResourceSchema<'_>,
         provider: &ProviderRouter,
     ) -> Result<PreparedComparison<Vec<String>>, crate::differ::ApplyTimeComparisonError> {
@@ -945,7 +946,7 @@ impl ReferencePreparation {
                 }
                 Ok(values)
             },
-            |session| session.apply_time(resource, masked, schema, provider),
+            |session| session.apply_time(resource, masked, prior_authoring, schema, provider),
         )
         .await
     }
@@ -995,6 +996,7 @@ impl<'run> RecordingSession<'run> {
         self,
         resource: &ResolvedResource<S>,
         masked: &crate::resource::MaskedComparisonAttributes,
+        prior_authoring: &crate::explicit::PriorAuthoring<'_>,
         schema: crate::schema::OwnerBoundResourceSchema<'_>,
         provider: &ProviderRouter,
     ) -> ProvisionalComparison<'run, Result<Vec<String>, crate::differ::ApplyTimeComparisonError>>
@@ -1024,6 +1026,7 @@ impl<'run> RecordingSession<'run> {
                     crate::differ::find_apply_time_changed_attributes(
                         masked,
                         resource,
+                        prior_authoring,
                         schema.schema().as_schema(),
                         resource.ignore_changes(),
                         context,

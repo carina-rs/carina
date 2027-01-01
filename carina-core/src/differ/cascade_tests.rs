@@ -176,6 +176,22 @@ fn plan_from_resolved_fixture(
     current_states: HashMap<ResourceId, State>,
     schemas: &SchemaRegistry,
 ) -> Plan {
+    plan_from_resolved_fixture_with_explicit(
+        resolved,
+        unresolved,
+        current_states,
+        schemas,
+        &HashMap::new(),
+    )
+}
+
+fn plan_from_resolved_fixture_with_explicit(
+    resolved: Vec<ResolvedResource>,
+    unresolved: Vec<ResolvedResource>,
+    current_states: HashMap<ResourceId, State>,
+    schemas: &SchemaRegistry,
+    prev_explicit: &HashMap<ResourceId, crate::explicit::ExplicitFieldsView>,
+) -> Plan {
     let (schemas, provider) = crate::provider::comparison_fixture_for_test(
         schemas,
         resolved.iter().map(|resource| &resource.id),
@@ -196,7 +212,7 @@ fn plan_from_resolved_fixture(
         &HashMap::new(),
         &schemas,
         &empty_lifted_saved_attrs(),
-        &HashMap::new(),
+        prev_explicit,
         &[],
         &HashSet::new(),
         &crate::identifier::OtherInstanceMatches::empty(),
@@ -425,6 +441,206 @@ fn replaced_reader_known_unchanged_named_has_no_update() {
 fn replaced_reader_known_unchanged_anonymous_has_no_update() {
     let (plan, id) = replaced_reader_plan("comment", "pa-", false, false);
     assert!(update_for(&plan, &id).is_none(), "{:#?}", plan.effects());
+}
+
+#[test]
+fn replaced_reader_known_unchanged_map_ignores_outside_key() {
+    use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
+
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("test.Resource")
+            .attribute(
+                PatternAttributeSchema::required("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional(
+                    "tags",
+                    PatternAttributeType::map(PatternAttributeType::string()),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .expect("map reader schema must be valid"),
+    );
+    let tags =
+        |value: Value| Value::Concrete(ConcreteValue::Map(IndexMap::from([("a".into(), value)])));
+    let producer = Resource::new("test.Resource", "r")
+        .with_root_binding("r")
+        .with_attribute("name", string("r2"))
+        .with_attribute("comment", string("c"));
+    let reader = Resource::new("test.Resource", "e")
+        .with_root_binding("e")
+        .with_attribute("name", string("e"))
+        .with_attribute("tags", tags(string("c")));
+    let mut unresolved_reader = reader.clone();
+    unresolved_reader.set_attr("tags", tags(ref_value("r", "comment")));
+    let previous = ExplicitFieldsView {
+        node: ExplicitFieldsViewNode::from_desired(crate::explicit::build_from_resource(&reader)),
+    };
+    let observed_tags = Value::Concrete(ConcreteValue::Map(IndexMap::from([
+        ("a".into(), string("c")),
+        ("outside".into(), string("1")),
+    ])));
+    let producer_id = producer.id.clone();
+    let reader_id = reader.id.clone();
+    let states = HashMap::from([
+        (
+            producer_id.clone(),
+            state(
+                &producer_id,
+                &[("name", string("r1")), ("comment", string("c"))],
+                "r1-id",
+            ),
+        ),
+        (
+            reader_id.clone(),
+            state(
+                &reader_id,
+                &[("name", string("e")), ("tags", observed_tags)],
+                "e-id",
+            ),
+        ),
+    ]);
+    let resolve = |resources: Vec<Resource>| {
+        let graph = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&resources)
+            .expect("map reader graph must resolve");
+        resources
+            .into_iter()
+            .map(|resource| graph.resolve_resource(resource, &schemas))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("map reader resources must resolve")
+    };
+    let plan = plan_from_resolved_fixture_with_explicit(
+        resolve(vec![producer.clone(), reader]),
+        resolve(vec![producer, unresolved_reader]),
+        states,
+        &schemas,
+        &HashMap::from([(reader_id.clone(), previous)]),
+    );
+
+    assert!(plan.errors().is_empty(), "{:#?}", plan.errors());
+    assert!(
+        update_for(&plan, &reader_id).is_none(),
+        "outside keys must not promote an unchanged map reader: {:#?}",
+        plan.effects(),
+    );
+    replacement_indices(&plan, &producer_id);
+    assert_eq!(plan.effects().len(), 2, "only the producer is replaced");
+}
+
+#[test]
+fn replacement_reader_nested_create_only_removal_uses_prior_authoring() {
+    use crate::explicit::ExplicitFieldsView;
+    use crate::schema::PatternStructField;
+
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("test.Resource")
+            .attribute(
+                PatternAttributeSchema::required("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional(
+                    "config",
+                    PatternAttributeType::struct_(
+                        "Config",
+                        vec![
+                            PatternStructField::optional(
+                                "immutable",
+                                PatternAttributeType::string(),
+                            )
+                            .create_only()
+                            .build(),
+                            PatternStructField::optional("mutable", PatternAttributeType::string())
+                                .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .unwrap(),
+    );
+    let config = |mutable: &str, immutable: bool| {
+        let mut fields = IndexMap::from([("mutable".into(), string(mutable))]);
+        if immutable {
+            fields.insert("immutable".into(), string("fixed"));
+        }
+        Value::Concrete(ConcreteValue::Map(fields))
+    };
+    for authored_immutable in [false, true] {
+        let producer = Resource::new("test.Resource", "r")
+            .with_root_binding("r")
+            .with_attribute("name", string("r2"))
+            .with_attribute("config", config("new", false));
+        let reader = Resource::new("test.Resource", "e")
+            .with_root_binding("e")
+            .with_attribute("name", string("e"))
+            .with_attribute("config", config("old", true));
+        let mut unresolved_reader = reader.clone();
+        unresolved_reader.set_attr("config", ref_value("r", "config"));
+        let mut previous = reader.clone();
+        previous.set_attr("config", config("old", authored_immutable));
+        let records = HashMap::from([(
+            reader.id.clone(),
+            ExplicitFieldsView::from_desired(crate::explicit::build_from_resource(&previous)),
+        )]);
+        let states = HashMap::from([
+            (
+                producer.id.clone(),
+                state(&producer.id, &[("name", string("r1"))], "r-id"),
+            ),
+            (
+                reader.id.clone(),
+                state(
+                    &reader.id,
+                    &[("name", string("e")), ("config", config("old", true))],
+                    "e-id",
+                ),
+            ),
+        ]);
+        let resolve = |resources: Vec<Resource>| {
+            let graph = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&resources)
+                .unwrap();
+            resources
+                .into_iter()
+                .map(|resource| graph.resolve_resource(resource, &schemas).unwrap())
+                .collect()
+        };
+        let reader_id = reader.id.clone();
+        let plan = plan_from_resolved_fixture_with_explicit(
+            resolve(vec![producer.clone(), reader]),
+            resolve(vec![producer, unresolved_reader]),
+            states,
+            &schemas,
+            &records,
+        );
+        assert!(plan.errors().is_empty(), "{:#?}", plan.errors());
+        if authored_immutable {
+            assert!(update_for(&plan, &reader_id).is_none());
+            assert_eq!(
+                replacement_metadata(&plan, &reader_id)
+                    .changed_create_only
+                    .deref(),
+                &["config".to_string()],
+            );
+        } else {
+            assert!(update_for(&plan, &reader_id).is_some(), "{plan:#?}");
+            assert_eq!(plan.summary().replace, 1);
+        }
+    }
 }
 
 #[test]
