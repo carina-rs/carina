@@ -108,9 +108,10 @@ impl AdmittedSavedPlanReplay {
         schemas: &SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
         types: &InputTypeContext<SavedModuleSource>,
+        readers: &crate::live_readers::LiveReaders,
     ) -> Result<InputCheckedPlan<SavedModuleSource>, InputAdmissionFailure<SavedModuleSource>> {
         FinalizedPlan::from_saved_plan(self.plan.clone().into_unadmitted())
-            .check_inputs_with_types(schemas, current, types)
+            .check_inputs_with_types(schemas, current, types, readers)
     }
 }
 

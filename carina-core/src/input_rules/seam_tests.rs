@@ -589,7 +589,12 @@ fn ignored_default_key_removed_from_exact_patch_is_not_reintroduced() {
         .with_default_tags(&[config], &schemas, [&desired.id])
         .unwrap();
     let finalized = update(desired, object([("safe", text("old"))]), "tags", &schemas);
-    let result = finalized.check_inputs_with_types(&schemas, &HashMap::new(), &types);
+    let result = finalized.check_inputs_with_types(
+        &schemas,
+        &HashMap::new(),
+        &types,
+        &crate::live_readers::LiveReaders::without_persisted_rows(),
+    );
     assert!(
         result.is_ok(),
         "the exact patch contains only the safe key: {:?}",
@@ -680,7 +685,12 @@ fn erased_root_expression_requires_carried_correspondence() {
         crate::resource::ResolvedResource::resolve_raw_fixture(normalized, &schemas).unwrap(),
     ));
     let checked = FinalizedPlan::new(plan)
-        .check_inputs_with_types(&schemas, &HashMap::new(), &types)
+        .check_inputs_with_types(
+            &schemas,
+            &HashMap::new(),
+            &types,
+            &crate::live_readers::LiveReaders::without_persisted_rows(),
+        )
         .expect("resource identity and attribute spelling do not prove expression correspondence");
     assert_eq!(checked.pending_rows(0).len(), 1);
 }

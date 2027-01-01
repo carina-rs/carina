@@ -345,6 +345,9 @@ pub enum CreateBeforeDestroyError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
     AttributeRemoval(AttributeRemovalError),
+    /// Run-local reader evidence must never enter a saved plan or state file.
+    #[serde(skip)]
+    RemovedResourceStillUsed(crate::live_readers::RemovedResourceUse),
     InputRule {
         path: String,
         code: String,
@@ -569,6 +572,113 @@ fn fmt_issued_names(
     Ok(())
 }
 
+fn fmt_removed_resource_use(
+    f: &mut std::fmt::Formatter<'_>,
+    usage: &crate::live_readers::RemovedResourceUse,
+    project_dir: &Path,
+) -> std::fmt::Result {
+    use crate::live_readers::LiveReaderUsage;
+    let removed = &usage.removed;
+    let removed_block = state_block_address(removed.as_inner());
+    let apply = ProjectCommand::new("apply", project_dir);
+    let unfinished = usage
+        .readers
+        .iter()
+        .filter(|reader| matches!(&reader.usage, LiveReaderUsage::UnfinishedCreate))
+        .collect::<Vec<_>>();
+    write!(
+        f,
+        "`{removed}` was removed from the configuration, but other resources still use it, so it cannot be deleted:"
+    )?;
+    for reader in &usage.readers {
+        let id = &reader.resource_id;
+        match &reader.usage {
+            LiveReaderUsage::UnfinishedCreate => {
+                write!(
+                    f,
+                    "\n  - the create of `{id}` is unfinished and may have used it."
+                )?;
+            }
+            LiveReaderUsage::Ignored { paths } => {
+                write!(f, "\n  - `{id}` still uses it through ")?;
+                for (index, path) in paths.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "`{}`", path.path)?;
+                }
+                f.write_str(if paths.len() == 1 {
+                    ", which is in `ignore_changes`, so this apply would not change it."
+                } else {
+                    ", which are in `ignore_changes`, so this apply would not change them."
+                })?;
+            }
+        }
+    }
+    write!(
+        f,
+        "\nTo continue, do one of these:\n  - restore the definition of `{removed}`."
+    )?;
+    if !unfinished.is_empty() {
+        let creates = if unfinished.len() == 1 {
+            "create until it finishes"
+        } else {
+            "creates until they finish"
+        };
+        write!(
+            f,
+            " Then run `{apply}` to resume the unfinished {creates}, and make this change again."
+        )?;
+    }
+    let mut readable_paths = false;
+    let mut write_only_paths = false;
+    for reader in &usage.readers {
+        if let LiveReaderUsage::Ignored { paths } = &reader.usage {
+            for path in paths {
+                if path.write_only {
+                    write_only_paths = true;
+                } else {
+                    f.write_str(if readable_paths { ", " } else { "\n  - take " })?;
+                    write!(f, "`{}` of `{}`", path.path, reader.resource_id)?;
+                    readable_paths = true;
+                }
+            }
+        }
+    }
+    if readable_paths {
+        write!(
+            f,
+            " out of `ignore_changes` and run `{apply}`. This sets the configured values, or replaces the affected resources, so first check that no other tool manages those values."
+        )?;
+        if !unfinished.is_empty() || write_only_paths {
+            f.write_str(
+                " This resolves only these paths; address the other uses listed above too.",
+            )?;
+        }
+    }
+    if unfinished.is_empty() {
+        write!(
+            f,
+            "\n  - add `removed {{ from = {removed_block} }}` to stop managing `{removed}` without deleting it.\n  - remove the definitions of the resources that use `{removed}` too."
+        )?;
+    }
+    for reader in unfinished {
+        let id = &reader.resource_id;
+        let reader_block = state_block_address(id.as_inner());
+        write!(
+            f,
+            "\n  - if the create of `{id}` cannot finish: keep `{removed}`, replace the definition of `{id}` with `removed {{ from = {reader_block} }}`, run `{apply}`, then remove `{removed}`."
+        )?;
+        if usage.readers.len() > 1 {
+            write!(
+                f,
+                " This resolves `{id}`; address the other readers listed above too."
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl PlanError {
     pub fn new(resource_id: ResourceId, kind: PlanErrorKind) -> Self {
         Self { resource_id, kind }
@@ -741,11 +851,13 @@ impl PlanErrorKind {
         f: &mut std::fmt::Formatter<'_>,
         project_dir: &Path,
     ) -> std::fmt::Result {
-        // Input-rule, removal, unique-name and dependent-list diagnostics own their budget.
+        // Live-reader diagnostics retain every reader and path. Input-rule,
+        // removal, unique-name and dependent-list diagnostics own their budget.
         // Preserve their complete truncation marker rather than budgeting twice.
         if matches!(
             self,
             Self::InputRule { .. }
+                | Self::RemovedResourceStillUsed(_)
                 | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
@@ -777,6 +889,9 @@ impl PlanErrorKind {
     fn fmt_context(&self, f: &mut std::fmt::Formatter<'_>, project_dir: &Path) -> std::fmt::Result {
         match self {
             Self::AttributeRemoval(error) => write!(f, "{error}"),
+            Self::RemovedResourceStillUsed(usage) => {
+                fmt_removed_resource_use(f, usage, project_dir)
+            }
             Self::InputRule { path, code, reason, context } => {
                 let operation = match context {
                     crate::input_rules::InputWriteContext::Update => "update",
@@ -954,6 +1069,9 @@ impl PlanError {
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
             PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::PriorValueNowThroughWait(error) => write!(f, "{error}"),
+            kind @ PlanErrorKind::RemovedResourceStillUsed(_) => {
+                kind.fmt_with_project_dir(f, project_dir)
+            }
             kind @ PlanErrorKind::DeclaredPreventDestroy(_) => {
                 kind.fmt_with_project_dir(f, project_dir)
             }

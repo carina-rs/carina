@@ -65,6 +65,7 @@ pub mod keywords;
 pub mod lint;
 #[doc(hidden)]
 pub mod lint_text;
+pub mod live_readers;
 pub mod managed_read;
 pub mod module;
 pub mod module_resolver;

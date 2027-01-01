@@ -1505,10 +1505,11 @@ impl ExecutablePlanFile {
         schemas: &carina_core::schema::SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
         types: &InputTypeContext<SavedModuleSource>,
+        readers: &carina_core::live_readers::LiveReaders,
     ) -> Result<InputCheckedExecutablePlanFile<'_>, InputAdmissionFailure<SavedModuleSource>> {
         let plan = self
             .plan()
-            .check_inputs_with_types(schemas, current, types)?;
+            .check_inputs_with_types(schemas, current, types, readers)?;
         Ok(InputCheckedExecutablePlanFile {
             plan_file: self,
             plan,

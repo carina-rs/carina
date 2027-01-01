@@ -592,6 +592,31 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             plan.effects().iter().map(|effect| effect.resource_id()),
         )?
         .with_provider_context(context.provider_context());
+        let reader_saved_attrs = state_file
+            .as_ref()
+            .map(|state| state.build_saved_attrs())
+            .unwrap_or_default()
+            .lift(context.schemas());
+        let readers = carina_core::live_readers::LiveReaders::new(
+            &state_file
+                .as_ref()
+                .map(|state| state.planning_rows())
+                .unwrap_or_default(),
+            managed_current
+                .iter()
+                .filter_map(|(id, current)| match current {
+                    Current::Present(present) => Some((id, present.state())),
+                    Current::Absent(_)
+                    | Current::CreateInFlight(_)
+                    | Current::CreateOutcomeUnknown(_)
+                    | Current::MissingIdentifier(_) => None,
+                }),
+            final_inputs.inputs().resources(),
+            &input_sources,
+            &reader_saved_attrs,
+            context.schemas(),
+            &plan,
+        );
         let outcome = prepare_plan_outcome(
             plan,
             prepared.references,
@@ -602,6 +627,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             state_file,
             context.schemas(),
             &input_types,
+            &readers,
             &prev_explicit,
             provider,
         )

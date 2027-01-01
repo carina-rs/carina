@@ -3750,8 +3750,25 @@ async fn run_apply_from_plan_locked_owned(
                 wiring.schemas(),
                 rehydrated_plan_file.plan().effects().iter().map(|effect| effect.resource_id()),
             )?.with_provider_context(wiring.provider_context());
+            let reader_saved_attrs = state_file
+                .as_ref()
+                .map(StateFile::build_saved_attrs)
+                .unwrap_or_default()
+                .lift(wiring.schemas());
+            let readers = carina_core::live_readers::LiveReaders::new(
+                &state_file
+                    .as_ref()
+                    .map(|state| state.planning_rows())
+                    .unwrap_or_default(),
+                actual_states.iter(),
+                &resolved_sorted_resources,
+                &input_sources,
+                &reader_saved_attrs,
+                wiring.schemas(),
+                rehydrated_plan_file.plan(),
+            );
             let checked_plan_file = rehydrated_plan_file
-                .check_inputs(wiring.schemas(), &managed_current, &input_types)
+                .check_inputs(wiring.schemas(), &managed_current, &input_types, &readers)
                 .map_err(|failure| {
                     crate::commands::shared::plan_errors::render_plan_errors(
                         color_mode, failure.errors(), project_dir,

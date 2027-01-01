@@ -3355,6 +3355,7 @@ mod historical_display_tests {
                 &carina_state::ObservedStateFile::for_test(None),
                 &self.schemas,
                 &carina_core::input_rules::InputTypeContext::empty(),
+                &carina_core::live_readers::LiveReaders::without_persisted_rows(),
                 &HashMap::new(),
                 &self.provider,
             )

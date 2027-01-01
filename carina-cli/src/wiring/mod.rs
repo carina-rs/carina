@@ -468,10 +468,11 @@ pub(crate) async fn prepare_plan_outcome(
     state_file: &carina_state::ObservedStateFile,
     schemas: &SchemaRegistry,
     input_types: &carina_core::input_rules::InputTypeContext,
+    readers: &carina_core::live_readers::LiveReaders,
     explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     provider: &ProviderRouter,
 ) -> Result<PlanOutcome, AppError> {
-    let plan = match plan.check_inputs_with_types(schemas, managed_current, input_types) {
+    let plan = match plan.check_inputs_with_types(schemas, managed_current, input_types, readers) {
         Ok(plan) => plan,
         Err(plan) => {
             let plan = plan.into_plan();
