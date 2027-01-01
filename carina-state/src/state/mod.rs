@@ -10,7 +10,7 @@ pub use create_rows::{
 use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
-use carina_core::executor::{AcceptedRequest, AcceptedRequestKind, CarriedDependencies};
+use carina_core::executor::{AcceptedRequest, AcceptedRequestKind, CarriedMetadata};
 use carina_core::explicit::{
     self, DesiredAuthoringBasis, ExplicitFieldsView, PriorStoredAuthoring, StoredExplicit,
 };
@@ -581,15 +581,142 @@ pub enum RowBasis<'a> {
     /// No desired write completed; rebuild desired metadata while retaining
     /// live pending removals at any authored depth from known prior metadata.
     /// Ambiguous list-element removals remain whole-value comparisons.
-    Carried(&'a CarriedDependencies),
+    Carried(&'a CarriedMetadata),
     /// Fresh provider values can prove additions, but cannot retire old edges.
     Refreshed,
 }
 
-enum DependencyBasis<'a> {
+enum MetadataBasis<'a> {
     Desired,
-    Carried(&'a CarriedDependencies),
+    Carried(&'a CarriedMetadata),
     Refreshed(Option<&'a FinalDesiredAttributes>),
+}
+
+struct RowMetadata {
+    directives: PersistedDirectives,
+    dependency_bindings: StateDestroyDependencies,
+    prefixes: BTreeMap<String, String>,
+}
+
+fn resolve_row_metadata<S>(
+    basis: MetadataBasis<'_>,
+    existing: Option<&ResourceState>,
+    resource: &ResolvedResource<S>,
+    stored_attributes: &BTreeMap<String, SnapshotValue>,
+    schema: Option<&ResourceSchema>,
+) -> RowMetadata {
+    // force_delete, create_before_destroy and prevent_destroy steer Carina's
+    // own deletion, are not sent to a provider, and follow configuration at once.
+    let mut directives = PersistedDirectives::desired_for(resource);
+    let desired_dependencies = resource.state_value_destroy_dependencies();
+    let Some(existing) = existing else {
+        return RowMetadata {
+            directives,
+            dependency_bindings: desired_dependencies.clone(),
+            prefixes: resource.prefixes.clone(),
+        };
+    };
+    match basis {
+        MetadataBasis::Desired => RowMetadata {
+            directives,
+            dependency_bindings: desired_dependencies.clone(),
+            prefixes: resource.prefixes.clone(),
+        },
+        MetadataBasis::Carried(evidence) => {
+            directives.depends_on = evidence
+                .explicit_dependencies(&existing.directives.depends_on, &directives.depends_on);
+            RowMetadata {
+                directives,
+                dependency_bindings: evidence
+                    .value_dependencies(&existing.dependency_bindings, desired_dependencies),
+                prefixes: evidence.prefixes(
+                    &resource.prefixes,
+                    &evidenced_prefixes(existing, &resource.prefixes, stored_attributes),
+                ),
+            }
+        }
+        MetadataBasis::Refreshed(final_desired) => {
+            let mut dependency_bindings = existing.dependency_bindings.clone();
+            dependency_bindings.backfill_kinds(desired_dependencies);
+            let proven = final_desired.is_some_and(|final_desired| {
+                resource.attributes.iter().all(|(key, value)| {
+                    let mut references = carina_core::resource::contains_resource_ref(value);
+                    value.visit_binding_refs(&mut |_| references = true);
+                    if !references {
+                        return true;
+                    }
+                    stored_attributes
+                        .get(key)
+                        .and_then(|value| value.to_value_at(key).ok())
+                        .is_some_and(|provider| {
+                            carina_core::differ::public_final_desired_matches_provider(
+                                &provider,
+                                final_desired,
+                                key,
+                                schema,
+                            )
+                        })
+                })
+            });
+            if proven {
+                dependency_bindings.extend_projected(desired_dependencies);
+            }
+            directives.depends_on = existing.directives.depends_on.clone();
+            RowMetadata {
+                directives,
+                dependency_bindings,
+                prefixes: evidenced_prefixes(existing, &resource.prefixes, stored_attributes),
+            }
+        }
+    }
+}
+
+/// Keep recorded prefixes when equal to desired or without changed plain-string
+/// evidence. Change means a different prior plain string, or an absent attribute
+/// without a recorded prefix. Changed values prove a matching desired prefix;
+/// otherwise retain only a recorded prefix they still match.
+fn evidenced_prefixes(
+    existing: &ResourceState,
+    desired: &BTreeMap<String, String>,
+    stored_attributes: &BTreeMap<String, SnapshotValue>,
+) -> BTreeMap<String, String> {
+    let previous_attributes = existing.persisted_attributes();
+    let previous = previous_attributes
+        .map(PersistedAttributes::plain_string_values)
+        .unwrap_or_default();
+    let mut prefixes = existing.prefixes.clone();
+    for attribute in existing
+        .prefixes
+        .keys()
+        .chain(desired.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let recorded = existing.prefixes.get(attribute);
+        let desired = desired.get(attribute);
+        if recorded == desired {
+            continue;
+        }
+        let Some(Value::Concrete(ConcreteValue::String(value))) = stored_attributes
+            .get(attribute)
+            .and_then(|value| value.to_value_at(attribute).ok())
+        else {
+            continue;
+        };
+        let value = value.into_plaintext();
+        let changed = previous.get(attribute).is_some_and(|old| old != &value)
+            || (recorded.is_none()
+                && !previous_attributes
+                    .is_some_and(|attributes| attributes.contains_key(attribute)));
+        if !changed {
+            continue;
+        }
+        if let Some(prefix) = desired.filter(|prefix| value.starts_with(prefix.as_str())) {
+            prefixes.insert(attribute.clone(), prefix.clone());
+        } else if !recorded.is_some_and(|prefix| value.starts_with(prefix)) {
+            prefixes.remove(attribute);
+        }
+    }
+    prefixes
 }
 
 /// Provenance of a row rebuilt from provider material. An observation never
@@ -3216,7 +3343,7 @@ impl ResourceState {
         stored_attributes: &BTreeMap<String, SnapshotValue>,
         schema: Option<&ResourceSchema>,
         authoring_basis: DesiredAuthoringBasis<'_>,
-        dependency_basis: DependencyBasis<'_>,
+        metadata_basis: MetadataBasis<'_>,
         comparison: &ComparisonContext<'_, R>,
     ) {
         if let Some(existing) = existing {
@@ -3224,8 +3351,20 @@ impl ResourceState {
             self.name_overrides = existing.name_overrides.clone();
         }
         self.bind_to_id(&resource.resolved_id());
-        self.update_directives(PersistedDirectives::desired_for(resource));
-        self.prefixes = resource.prefixes.clone();
+        let RowMetadata {
+            directives,
+            dependency_bindings,
+            prefixes,
+        } = resolve_row_metadata(
+            metadata_basis,
+            existing,
+            resource,
+            stored_attributes,
+            schema,
+        );
+        self.update_directives(directives);
+        self.dependency_bindings = dependency_bindings;
+        self.prefixes = prefixes;
         let prior_stored_attributes = existing.map(|existing| {
             existing
                 .persisted_attributes()
@@ -3249,52 +3388,6 @@ impl ResourceState {
         );
         self.set_stored_explicit(authoring);
         self.binding = resource.binding.clone();
-        self.dependency_bindings = resource.state_value_destroy_dependencies().clone();
-        if let Some(existing) = existing {
-            match dependency_basis {
-                DependencyBasis::Desired => {}
-                DependencyBasis::Carried(evidence) => {
-                    self.dependency_bindings = evidence.value_dependencies(
-                        &existing.dependency_bindings,
-                        &self.dependency_bindings,
-                    );
-                    self.directives.depends_on = evidence.explicit_dependencies(
-                        &existing.directives.depends_on,
-                        &self.directives.depends_on,
-                    );
-                }
-                DependencyBasis::Refreshed(final_desired) => {
-                    let desired = resource.state_value_destroy_dependencies();
-                    self.dependency_bindings = existing.dependency_bindings.clone();
-                    self.dependency_bindings.backfill_kinds(desired);
-                    let proven = final_desired.is_some_and(|final_desired| {
-                        resource.attributes.iter().all(|(key, value)| {
-                            let mut references =
-                                carina_core::resource::contains_resource_ref(value);
-                            value.visit_binding_refs(&mut |_| references = true);
-                            if !references {
-                                return true;
-                            }
-                            stored_attributes
-                                .get(key)
-                                .and_then(|value| value.to_value_at(key).ok())
-                                .is_some_and(|provider| {
-                                    carina_core::differ::public_final_desired_matches_provider(
-                                        &provider,
-                                        final_desired,
-                                        key,
-                                        schema,
-                                    )
-                                })
-                        })
-                    });
-                    if proven {
-                        self.dependency_bindings.extend_projected(desired);
-                    }
-                    self.directives.depends_on = existing.directives.depends_on.clone();
-                }
-            }
-        }
     }
 
     /// Build an applied row for a create whose provider reported an identifier
@@ -3486,7 +3579,7 @@ impl ResourceState {
             &stored_attributes,
             schema,
             authoring_basis,
-            DependencyBasis::Desired,
+            MetadataBasis::Desired,
             comparison,
         );
         Ok(row)
@@ -3596,7 +3689,7 @@ impl ResourceState {
             &BTreeMap::new(),
             schema,
             authoring_basis,
-            DependencyBasis::Desired,
+            MetadataBasis::Desired,
             comparison,
         );
         row.bind_to_id(&id);
@@ -3642,7 +3735,7 @@ impl ResourceState {
             &BTreeMap::new(),
             schema,
             DesiredAuthoringBasis::DesiredRead,
-            DependencyBasis::Desired,
+            MetadataBasis::Desired,
             comparison,
         );
         row.bind_to_id(&id);
@@ -3922,12 +4015,12 @@ impl ResourceState {
             RowBasis::Imported => DesiredAuthoringBasis::DesiredRead,
             RowBasis::Carried(_) | RowBasis::Refreshed => DesiredAuthoringBasis::CarriedRead,
         };
-        let dependency_basis = match row_basis {
-            RowBasis::Applied(_) | RowBasis::Imported => DependencyBasis::Desired,
-            RowBasis::Carried(evidence) => DependencyBasis::Carried(evidence),
-            RowBasis::Refreshed => DependencyBasis::Refreshed(
-                final_desired.and_then(|values| values.get(&resource.id)),
-            ),
+        let metadata_basis = match row_basis {
+            RowBasis::Applied(_) | RowBasis::Imported => MetadataBasis::Desired,
+            RowBasis::Carried(evidence) => MetadataBasis::Carried(evidence),
+            RowBasis::Refreshed => {
+                MetadataBasis::Refreshed(final_desired.and_then(|values| values.get(&resource.id)))
+            }
         };
         rs.populate_desired_metadata(
             resource,
@@ -3935,7 +4028,7 @@ impl ResourceState {
             &state.to_snapshot().attributes,
             schema,
             authoring_basis,
-            dependency_basis,
+            metadata_basis,
             comparison,
         );
         Ok(rs)
