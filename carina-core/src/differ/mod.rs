@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::binding_index::ManagedBindingStability;
 use crate::effect::{MoveAuthority, ReleasedListKey, ReleasedListKeys};
+use crate::explicit::PriorAuthoring;
 use crate::provider::{
     HostError, LiftedSavedAttrs, NestedWriteOnlyRecord, ProviderRouter, StateTransformMap,
 };
@@ -267,7 +268,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
                     current_attributes,
                     saved: comparison_saved.get(&resource.id),
                     nested_write_only: saved_attrs.nested_write_only(&resource.id),
-                    prev_explicit: prev_explicit.get(&resource.id),
+                    prev_explicit: &PriorAuthoring::from_plan(prev_explicit, &resource.id),
                     schema: Some(schema.as_schema()),
                     context,
                     observations: &context.observation(),
@@ -1306,11 +1307,11 @@ fn find_keyed_partial_update_releases(
     desired: &CanonicalComparisonAttributes,
     current: &CanonicalComparisonAttributes,
     saved: Option<&CanonicalComparisonAttributes>,
-    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
+    prior_authoring: &PriorAuthoring<'_>,
     schema: &ValidatedResourceSchema,
 ) -> Vec<PlannedListKeyRelease> {
     let (Some(saved), Some(crate::explicit::ExplicitFieldsViewNode::Struct { children })) =
-        (saved, prev_explicit.map(|view| &view.node))
+        (saved, prior_authoring.view().map(|view| &view.node))
     else {
         return Vec::new();
     };
@@ -1400,7 +1401,7 @@ struct ExistingComparisonInputs<'a, 'context> {
     current_attributes: &'a CanonicalComparisonAttributes,
     saved: Option<&'a CanonicalComparisonAttributes>,
     nested_write_only: &'a NestedWriteOnlyRecord,
-    prev_explicit: Option<&'a crate::explicit::ExplicitFieldsView>,
+    prev_explicit: &'a PriorAuthoring<'a>,
     schema: Option<&'a ResourceSchema>,
     context: &'a PlanningComparison<'context>,
     observations: &'a ObservationComparison<'a>,
@@ -1449,7 +1450,11 @@ fn diff_present_resource_with_releases<D: Clone>(
 
     let mut filtered_current = inputs.current_attributes.clone();
     let mut filtered_saved = inputs.saved.cloned();
-    let mut filtered_explicit = inputs.prev_explicit.cloned();
+    let mut filtered_explicit = inputs
+        .prev_explicit
+        .view()
+        .expect("keyed releases require an authoring record")
+        .clone();
     let mut filtered_masked = inputs.masked.clone();
     for release in &releases {
         let attribute = schema
@@ -1468,13 +1473,13 @@ fn diff_present_resource_with_releases<D: Clone>(
         if let Some(value) = filtered_current.get_mut(&release.attribute) {
             remove_keys_from_list(value, key_field, &released);
         }
-        if let (Some(saved), Some(crate::explicit::ExplicitFieldsViewNode::Struct { children })) = (
-            filtered_saved.as_mut(),
-            filtered_explicit.as_mut().map(|view| &mut view.node),
-        ) && let (Some(saved_value), Some(explicit)) = (
-            saved.get(&release.attribute),
-            children.get_mut(&release.attribute),
-        ) {
+        if let (Some(saved), crate::explicit::ExplicitFieldsViewNode::Struct { children }) =
+            (filtered_saved.as_mut(), &mut filtered_explicit.node)
+            && let (Some(saved_value), Some(explicit)) = (
+                saved.get(&release.attribute),
+                children.get_mut(&release.attribute),
+            )
+        {
             filter_explicit_list_elements(explicit, saved_value, key_field, &released);
         }
         if let Some(value) = filtered_saved
@@ -1493,7 +1498,7 @@ fn diff_present_resource_with_releases<D: Clone>(
             masked: &filtered_masked,
             current_attributes: &filtered_current,
             saved: filtered_saved.as_ref(),
-            prev_explicit: filtered_explicit.as_ref(),
+            prev_explicit: &PriorAuthoring::after_keyed_release_filter(&filtered_explicit),
             ..inputs
         },
     );
@@ -1646,11 +1651,12 @@ pub fn diff(
     context: &PlanningComparison<'_>,
 ) -> PlanComparisonResult<Diff> {
     let schema = comparison.owner_schema().schema();
+    let prior_authoring = PriorAuthoring::from_public_diff_input(prev_explicit);
     diff_with_schema(
         desired,
         current,
         saved_attrs,
-        prev_explicit,
+        &prior_authoring,
         schema,
         context,
         &context.observation(),
@@ -1670,12 +1676,13 @@ pub fn diff_for_test<P: crate::resource::StateValueLeaf>(
     references: &crate::references::ResolvedReferences,
 ) -> PlanComparisonResult<Diff> {
     let current = &current.to_snapshot();
+    let prior_authoring = PriorAuthoring::from_public_diff_input(prev_explicit);
     crate::differ::PlanningComparison::with_references(references, &desired.id, |context| {
         diff_with_comparison_schema(
             desired,
             current,
             saved_attrs,
-            prev_explicit,
+            &prior_authoring,
             schema,
             context,
             &context.observation(),
@@ -1688,7 +1695,7 @@ fn diff_with_schema(
     desired: &ResolvedResource,
     current: &State,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
+    prev_explicit: &PriorAuthoring<'_>,
     schema: &ValidatedResourceSchema,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
@@ -1709,7 +1716,7 @@ fn diff_with_comparison_schema(
     desired: &ResolvedResource,
     current: &State,
     saved_attrs: &LiftedSavedAttrs,
-    prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
+    prev_explicit: &PriorAuthoring<'_>,
     schema: Option<&ResourceSchema>,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
@@ -1790,6 +1797,7 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     let current = &current.to_snapshot();
+    let prior_authoring = PriorAuthoring::from_public_diff_input(prev_explicit);
     let current_attributes = match schema {
         Some(schema) => {
             CanonicalComparisonAttributes::canonicalize(current.attributes.clone(), schema)
@@ -1826,7 +1834,7 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
                     current_attributes: &current_attributes,
                     saved: saved.as_ref(),
                     nested_write_only: &NestedWriteOnlyRecord::new(),
-                    prev_explicit,
+                    prev_explicit: &prior_authoring,
                     schema,
                     context,
                     observations: &context.observation(),

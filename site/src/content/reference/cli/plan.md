@@ -347,6 +347,40 @@ The plan output shows each resource with the action Carina will take:
 A summary line shows the total count of each action. Releases have their own
 `to release` count; a plan containing only releases is not reported as "No changes."
 
+## Map keys added outside Carina
+
+A key that exists only on the real object, for example a tag added in a
+console, is not a difference. The plan does not report it and it does not cause
+an update.
+
+An update that changes the map replaces it as a whole, which removes such a
+key. The plan marks each one:
+
+```
+~ cloud.function.Function api
+    labels:
+      ~ team: 'web' → 'platform'
+      - added_by_hand: 'yes'  # not managed by Carina
+```
+
+The same applies when the attribute is removed from the configuration, when
+only `default_tags` change, and to a map inside a struct whenever the struct is
+sent. That includes a struct sent again with unchanged values because it holds
+a write-only field. `apply` shows the same rows, also when it applies a saved
+plan.
+
+The rows are not shown in these cases:
+
+- A replacement creates a new object, so keys on the old one are not listed.
+- A struct field that the configuration does not write stays hidden, because it
+  is usually a default set by the service. This includes a map field that the
+  configuration does not write.
+- Maps inside list elements are not checked.
+- If the state has no record of which keys the configuration wrote, the plan
+  shows the removal without the comment, even when nothing else changes.
+
+To keep such keys, see [`ignore_changes`](/reference/dsl/directives/#ignore_changes).
+
 ## Keyed partial-update list releases
 
 Some provider list attributes are maps in list form: every element has a key,

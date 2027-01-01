@@ -142,6 +142,51 @@ fn concrete(value: ConcreteValue) -> Value {
     Value::Concrete(value)
 }
 
+#[test]
+fn removed_map_entries_render_outside_annotations() {
+    use carina_core::value::{RenderedKey, render_fixture_value};
+
+    let plain = render_fixture_value(&concrete(ConcreteValue::String("1".into())));
+    let protected: Value = Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(concrete(ConcreteValue::String(
+            "PRIVATE".into(),
+        ))),
+    ));
+    let secret = render_fixture_value(&protected);
+    let entries = vec![
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("managed"),
+            value: plain.clone(),
+            annotation: None,
+        },
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("outside"),
+            value: plain,
+            annotation: Some("# not managed by Carina".into()),
+        },
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("protected"),
+            value: secret,
+            annotation: Some("# not managed by Carina".into()),
+        },
+    ];
+    for color in [
+        crate::output_style::ColorMode::Plain,
+        crate::output_style::ColorMode::Ansi,
+    ] {
+        let mut output = String::new();
+        render_map_diff_entries(color, &mut output, &entries, "    ");
+        assert_eq!(
+            strip_ansi(&output),
+            concat!(
+                "      - managed: '1'\n",
+                "      - outside: '1'  # not managed by Carina\n",
+                "      - protected: (secret)  # not managed by Carina\n",
+            )
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     color_mode: crate::output_style::ColorMode,
@@ -176,6 +221,65 @@ fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
         ),
     )
     .expect("display fixture must have an initialized provider route")
+}
+
+#[test]
+fn forgotten_generation_displays_as_state_cleanup_at_every_detail_level() {
+    let mut plan = Plan::new();
+    let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+    let key = carina_core::resource::DeposedKey::new_unique();
+    plan.abandon_deposed_generation(id.clone(), key.clone());
+    for covered in [false, true] {
+        if covered {
+            plan.add(Effect::Remove { id: id.clone() });
+        }
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &crate::plan_summary::resolved_deferred_for_for_test([]),
+            &[],
+        );
+        for detail in [DetailLevel::Full, DetailLevel::None] {
+            let text = format_plan_for_test(
+                crate::output_style::ColorMode::Plain,
+                &plan,
+                &summary,
+                detail,
+                &HashMap::new(),
+                None,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            assert!(text.contains("1 to remove from state"), "{text}");
+            assert!(text.contains("0 to destroy"), "{text}");
+            if covered {
+                assert!(
+                    text.contains(&format!("abandon deposed generation `{key}`")),
+                    "{text}"
+                );
+                assert!(!text.contains("another resource manages"), "{text}");
+                assert!(
+                    !text.contains(
+                        "the same object is recorded as the current object of another resource"
+                    ),
+                    "{text}"
+                );
+            } else {
+                assert!(
+                    text.contains(&format!(
+                        "~ mock.test.resource a {}",
+                        carina_core::plan_tree::abandoned_deposed_note(&key)
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("(remove from state; the same object is recorded as the current object of another resource)"),
+                    "{text}"
+                );
+            }
+        }
+    }
 }
 
 fn for_value_access(fields: &[&str]) -> Value<LoopSlot> {

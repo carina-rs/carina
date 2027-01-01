@@ -356,8 +356,12 @@ fn destroy_with_deletes_and_removed_block_clears_exports() {
     assert_success("carina destroy", &output);
     let text = output_text(&output);
     assert!(
-        text.contains("Destroy complete! 1 resources destroyed."),
-        "only first must be deleted\n{text}",
+        text.contains("Destroy complete! 1 resources destroyed, 1 removed from state."),
+        "first must be deleted and second must be removed from state\n{text}",
+    );
+    assert!(
+        text.contains("Plan: 1 to destroy, 1 to remove from state."),
+        "{text}"
     );
     let state = fixture.written_state();
     assert!(state.resources().is_empty());

@@ -6,10 +6,101 @@ use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
 
-fn unchanged_dependencies(id: &ResourceId) -> CarriedDependencies {
+fn unchanged_dependencies(id: &ResourceId) -> CarriedMetadata {
     let result: carina_core::executor::ExecutionResult =
         carina_core::executor::ExecutionResult::empty();
-    result.carried_dependencies(&carina_core::plan::Plan::new(), id)
+    result.carried_metadata(&carina_core::plan::Plan::new(), id)
+}
+
+#[test]
+fn refreshed_prefixes_follow_plain_string_evidence() {
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    let secret = |value: &str| {
+        Value::Deferred(carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(string(value)),
+        ))
+    };
+    let old = Some(string("p-old"));
+    let new = Some(string("q-new"));
+    let other = Some(string("r-new"));
+    let matching = Some(string("q-old"));
+    let literal = Some(string("lit"));
+    let still_prefixed = Some(string("p-other"));
+    let old_secret = Some(secret("p-old"));
+    let new_secret = Some(secret("q-new"));
+    let p = Some("p-");
+    let q = Some("q-");
+    for (case, desired_prefix, recorded_prefix, previous, current, expected_prefix) in [
+        ("unchanged", q, None, &old, &old, None),
+        ("unchanged", q, p, &old, &old, p),
+        ("matching", q, None, &old, &new, q),
+        ("matching", q, p, &old, &new, q),
+        ("different", q, None, &old, &other, None),
+        ("different", q, p, &old, &other, None),
+        ("absent", q, None, &old, &None, None),
+        ("absent", q, p, &old, &None, p),
+        ("already-matching", q, None, &matching, &matching, None),
+        ("already-matching", q, p, &matching, &matching, p),
+        ("secret", q, None, &old, &new_secret, None),
+        ("secret", q, p, &old, &new_secret, p),
+        ("recorded-secret", q, None, &old_secret, &new, None),
+        ("recorded-secret", q, p, &old_secret, &new, p),
+        ("removed-literal", None, p, &old, &literal, None),
+        ("removed-unchanged", None, p, &old, &old, p),
+        ("removed-matching", None, p, &old, &still_prefixed, p),
+        ("same-prefix-drift", p, p, &old, &literal, p),
+        ("changed-literal", q, p, &old, &literal, None),
+        ("new-attribute", q, None, &None, &new, q),
+        ("incomplete-read", q, p, &None, &new, p),
+        ("removed-secret", None, p, &old_secret, &literal, p),
+    ] {
+        let mut desired = Resource::with_provider("mock", "test.resource", "d", None);
+        if let Some(prefix) = desired_prefix {
+            desired.prefixes.insert("name".into(), prefix.into());
+        }
+        desired.set_attr("name", string("q-new"));
+        let desired = resolved(&desired);
+        let mut prior = ResourceState::try_applied("test.resource", "d", "mock", "d-id").unwrap();
+        if let Some(previous) = previous {
+            prior = prior.with_attribute(
+                "name",
+                PersistedValue::encode_desired_value(previous, None)
+                    .unwrap()
+                    .as_json()
+                    .clone(),
+            );
+        }
+        // Missing read-back is no evidence for an unrelated recorded prefix.
+        prior.prefixes.insert("other".into(), "recorded-".into());
+        if let Some(prefix) = recorded_prefix {
+            prior.prefixes.insert("name".into(), prefix.into());
+        }
+        let state: State = State::existing(
+            desired.id.clone(),
+            current.iter().cloned().map(|value| ("name".into(), value)),
+        )
+        .with_identifier("d-id");
+        let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+            &desired,
+            &state,
+            Some(&prior),
+            None,
+            RowBasis::Refreshed,
+            None,
+        )
+        .unwrap();
+        let mut expected = prior.prefixes.clone();
+        if let Some(prefix) = expected_prefix {
+            expected.insert("name".into(), prefix.into());
+        } else {
+            expected.remove("name");
+        }
+        assert_eq!(
+            row.prefixes(),
+            &expected,
+            "{case}/{desired_prefix:?}/{recorded_prefix:?}"
+        );
+    }
 }
 
 #[test]
@@ -800,8 +891,11 @@ fn destroy_refresh_projection_preserves_persisted_deposed_error_context() {
         ),
     )]);
     let rows = state.planning_rows_after_refresh(&current);
-    let (effects, errors) =
-        carina_core::planning_state::deposed_delete_effects_for_row(&rows[0], &[]);
+    let carina_core::planning_state::DeposedPlanWork {
+        deletes: effects,
+        errors,
+        ..
+    } = carina_core::planning_state::classify_deposed_generations(&rows, &[]);
     assert!(effects.is_empty());
     assert!(
         matches!(&errors[..], [carina_core::plan::PlanError {

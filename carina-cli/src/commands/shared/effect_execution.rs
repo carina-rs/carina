@@ -64,9 +64,10 @@ fn format_state_only_effect_line<S>(
 /// state; this function only emits their user-facing output.
 pub(crate) fn execute_state_only_effects<S>(
     color_mode: crate::output_style::ColorMode,
-    effects: &[Effect<S>],
+    plan: &carina_core::plan::Plan<S>,
     removals: &super::managed_refresh::ApplyStateRemovals,
 ) -> Result<usize, crate::error::AppError> {
+    let effects = plan.effects();
     removals.validate(effects)?;
     let mut completed = 0;
     for effect in effects {
@@ -88,6 +89,16 @@ pub(crate) fn execute_state_only_effects<S>(
             println!("{}", line);
             completed += 1;
         }
+    }
+    for (id, key) in plan.standalone_abandoned_deposed_generations() {
+        println!(
+            "  {} {} {} {}",
+            "~".yellow(color_mode),
+            id.display_type().cyan(color_mode).bold(color_mode),
+            id.identity_str().yellow(color_mode).bold(color_mode),
+            carina_core::plan_tree::abandoned_deposed_note(key).dimmed(color_mode),
+        );
+        completed += 1;
     }
     Ok(completed)
 }

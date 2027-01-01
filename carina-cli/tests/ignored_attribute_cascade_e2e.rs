@@ -1,119 +1,257 @@
-//! Ignored reads must not cascade a producer's replacement (carina#4938).
+//! Ignored reads and outside map keys must not cause dependent updates.
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+#[path = "support/mock_scenario.rs"]
+mod mock_scenario;
 
-use serde_json::Value;
-use tempfile::TempDir;
+use mock_scenario::{Scenario, success};
 
-struct Scenario {
-    _temp: TempDir,
-    project: PathBuf,
+const IGNORED_TAG_BEFORE: &str = r#"let r = mock.test.resource { name = 'r1' }
+let e = mock.test.resource {
+  name = 'e'
+  tags = { k = r.identifier }
+  directives { ignore_changes = [tags['k']] }
 }
+"#;
 
-impl Scenario {
-    fn new(readers: &str) -> Self {
-        let temp = tempfile::tempdir().expect("create temporary project");
-        let scenario = Self {
-            project: temp.path().to_path_buf(),
-            _temp: temp,
-        };
-        scenario.write("providers.crn", "provider mock {}\n");
-        scenario.write(
-            "backend.crn",
-            "backend local { path = 'carina.state.json' }\n",
-        );
-        scenario.producer("alpha");
-        scenario.write("readers.crn", readers);
-        success("init", &scenario.carina(&["init", "."]));
-        scenario
-    }
-
-    fn write(&self, file: &str, text: &str) {
-        fs::write(self.project.join(file), text).expect("write configuration");
-    }
-
-    fn producer(&self, name: &str) {
-        self.write(
-            "producer.crn",
-            &format!("let r = mock.test.resource {{ name = '{name}' }}\n"),
-        );
-    }
-
-    fn carina(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("CARINA_MOCK_") {
-                command.env_remove(key);
-            }
-        }
-        command
-            .current_dir(&self.project)
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .env(
-                "CARINA_MOCK_STATE_FILE",
-                self.project.join("mock-state.json"),
-            )
-            .env("CARINA_MOCK_OP_LOG", self.project.join("operations.log"))
-            .args(args)
-            .output()
-            .expect("run carina")
-    }
-
-    fn apply(&self) {
-        self.write("operations.log", "");
-        success(
-            "apply",
-            &self.carina(&["apply", "--auto-approve", "--lock=false", "."]),
-        );
-    }
-
-    fn json(&self, file: &str) -> Value {
-        serde_json::from_slice(&fs::read(self.project.join(file)).expect("read JSON"))
-            .expect("parse JSON")
-    }
-
-    fn current(&self, binding: &str) -> Value {
-        self.json("carina.state.json")["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["binding"] == binding)
-            .unwrap_or_else(|| panic!("missing state for {binding}"))["current"]
-            .clone()
-    }
-
-    fn provider_attributes(&self, binding: &str) -> Value {
-        let current = self.current(binding);
-        let identifier = current["identifier"].as_str().unwrap();
-        self.json("mock-state.json")["states"][identifier].clone()
-    }
-
-    fn mutations(&self) -> Vec<String> {
-        let mut operations = fs::read_to_string(self.project.join("operations.log"))
-            .expect("read operation log")
-            .lines()
-            .filter(|line| {
-                line.starts_with("create ")
-                    || line.starts_with("update ")
-                    || line.starts_with("delete ")
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        operations.sort();
-        operations
-    }
+const STABLE_TAG_BEFORE: &str = r#"let r = mock.test.resource { name = 'r1' comment = 'c' }
+let e = mock.test.resource {
+  name = 'e'
+  tags = { a = r.comment }
 }
+"#;
 
-fn success(label: &str, output: &Output) {
-    assert!(
-        output.status.success(),
-        "{label} failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+const COMMENT_UPDATE_BEFORE: &str = r#"let r = mock.test.resource { name = 'r' comment = '1' }
+let e = mock.test.resource {
+  name = 'e'
+  comment = r.comment
+  tags = { a = r.name }
+}
+"#;
+
+fn assert_plan_summary(plan: &str, expected: &str) {
+    assert_eq!(
+        plan.lines().find(|line| line.starts_with("Plan:")),
+        Some(expected),
+        "{plan}",
     );
+}
+
+fn assert_comment_only_update(scenario: &Scenario, binding: &str, comment: &str) {
+    let ops = scenario.update_ops(binding);
+    assert_eq!(ops.len(), 1, "reader must receive only comment: {ops:#?}");
+    assert_eq!(ops[0]["key"], "comment", "{ops:#?}");
+    assert_eq!(ops[0]["value"], comment, "{ops:#?}");
+    let attributes = scenario.provider_attributes(binding);
+    assert_eq!(attributes["name"], "e");
+    assert_eq!(attributes["comment"], comment);
+    assert_eq!(attributes["tags"]["outside"], "1");
+}
+
+#[test]
+fn ignored_map_key_with_outside_tag_does_not_update_reader_of_replacement() {
+    let scenario = Scenario::with_main(IGNORED_TAG_BEFORE);
+    scenario.apply();
+    let original = scenario.provider_attributes("e")["tags"]["k"].clone();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &IGNORED_TAG_BEFORE.replace("name = 'r1'", "name = 'r2'"),
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(
+        &plan,
+        "Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.",
+    );
+    assert_eq!(
+        scenario.mutations(),
+        ["create test.resource.r", "delete test.resource.r"],
+    );
+    assert!(scenario.update_ops("e").is_empty());
+    let attributes = scenario.provider_attributes("e");
+    assert_eq!(attributes["tags"]["k"], original);
+    assert_eq!(attributes["tags"]["outside"], "1");
+    assert_eq!(scenario.provider_attributes("r")["name"], "r2");
+}
+
+#[test]
+fn unchanged_map_reference_with_outside_tag_does_not_update_reader_of_replacement() {
+    let scenario = Scenario::with_main(STABLE_TAG_BEFORE);
+    scenario.apply();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &STABLE_TAG_BEFORE.replace("name = 'r1'", "name = 'r2'"),
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(
+        &plan,
+        "Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.",
+    );
+    assert_eq!(
+        scenario.mutations(),
+        ["create test.resource.r", "delete test.resource.r"],
+    );
+    assert!(scenario.update_ops("e").is_empty());
+    let attributes = scenario.provider_attributes("e");
+    assert_eq!(attributes["tags"]["a"], "c");
+    assert_eq!(attributes["tags"]["outside"], "1");
+    assert_eq!(scenario.provider_attributes("r")["name"], "r2");
+}
+
+#[test]
+fn apply_time_widening_does_not_send_unchanged_tags_with_outside_key() {
+    let scenario = Scenario::with_main(COMMENT_UPDATE_BEFORE);
+    scenario.apply();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &COMMENT_UPDATE_BEFORE.replace("comment = '1'", "comment = '2'"),
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(&plan, "Plan: 0 to add, 2 to change, 0 to destroy.");
+    assert!(!plan.contains("tags:"), "{plan}");
+    assert_eq!(
+        scenario.mutations(),
+        ["update test.resource.e", "update test.resource.r"],
+    );
+    assert_comment_only_update(&scenario, "e", "2");
+    assert_eq!(scenario.provider_attributes("e")["tags"]["a"], "r");
+}
+
+#[test]
+fn ignored_map_key_with_outside_tag_and_comment_change_sends_only_comment() {
+    let scenario = Scenario::with_main(IGNORED_TAG_BEFORE);
+    scenario.apply();
+    let original = scenario.provider_attributes("e")["tags"]["k"].clone();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &IGNORED_TAG_BEFORE
+            .replace("name = 'r1'", "name = 'r2'")
+            .replace("name = 'e'", "name = 'e'\n  comment = 'z'"),
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(
+        &plan,
+        "Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.",
+    );
+    assert_eq!(
+        scenario.mutations(),
+        [
+            "create test.resource.r",
+            "delete test.resource.r",
+            "update test.resource.e",
+        ],
+    );
+    assert_comment_only_update(&scenario, "e", "z");
+    assert_eq!(scenario.provider_attributes("e")["tags"]["k"], original);
+}
+
+#[test]
+fn saved_plan_apply_does_not_send_unchanged_tags_with_outside_key() {
+    let scenario = Scenario::with_main(COMMENT_UPDATE_BEFORE);
+    scenario.apply();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &COMMENT_UPDATE_BEFORE.replace("comment = '1'", "comment = '2'"),
+    );
+
+    let plan = scenario.plan(&["--out", "saved.plan.json"]);
+    scenario.clear_logs();
+    success(
+        "apply saved plan",
+        &scenario.carina(&["apply", "--auto-approve", "--lock=false", "saved.plan.json"]),
+    );
+
+    assert_plan_summary(&plan, "Plan: 0 to add, 2 to change, 0 to destroy.");
+    assert!(!plan.contains("tags:"), "{plan}");
+    assert_eq!(
+        scenario.mutations(),
+        ["update test.resource.e", "update test.resource.r"],
+    );
+    assert_comment_only_update(&scenario, "e", "2");
+    assert_eq!(scenario.provider_attributes("e")["tags"]["a"], "r");
+}
+
+#[test]
+fn moved_reader_apply_does_not_send_unchanged_tags_with_outside_key() {
+    let scenario = Scenario::with_main(COMMENT_UPDATE_BEFORE);
+    scenario.apply();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &COMMENT_UPDATE_BEFORE
+            .replace("comment = '1'", "comment = '2'")
+            .replace("let e =", "let renamed_e ="),
+    );
+    scenario.write(
+        "moved.crn",
+        "moved { from = mock.test.resource 'e' to = mock.test.resource 'renamed_e' }\n",
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(
+        &plan,
+        "Plan: 0 to add, 2 to change, 0 to destroy, 1 to move.",
+    );
+    assert!(plan.contains("renamed_e (moved from: e)"), "{plan}");
+    assert!(!plan.contains("tags:"), "{plan}");
+    assert_eq!(
+        scenario.mutations(),
+        ["update test.resource.r", "update test.resource.renamed_e"],
+    );
+    assert_comment_only_update(&scenario, "renamed_e", "2");
+    assert_eq!(scenario.provider_attributes("renamed_e")["tags"]["a"], "r");
+}
+
+#[test]
+fn changed_map_reference_with_outside_tag_still_updates_reader_of_replacement() {
+    let scenario = Scenario::with_main(STABLE_TAG_BEFORE);
+    scenario.apply();
+    scenario.add_outside_tag();
+    scenario.write(
+        "main.crn",
+        &STABLE_TAG_BEFORE
+            .replace("name = 'r1'", "name = 'r2'")
+            .replace("comment = 'c'", "comment = 'd'"),
+    );
+
+    let plan = scenario.plan(&[]);
+    scenario.apply();
+
+    assert_plan_summary(
+        &plan,
+        "Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.",
+    );
+    assert!(plan.contains("tags:"), "{plan}");
+    assert_eq!(
+        scenario.mutations(),
+        [
+            "create test.resource.r",
+            "delete test.resource.r",
+            "update test.resource.e",
+        ],
+    );
+    let ops = scenario.update_ops("e");
+    assert_eq!(ops.len(), 1, "reader must receive only tags: {ops:#?}");
+    assert_eq!(ops[0]["key"], "tags", "{ops:#?}");
+    assert_eq!(ops[0]["value"]["a"], "d", "{ops:#?}");
+    assert_eq!(scenario.provider_attributes("e")["tags"]["a"], "d");
 }
 
 fn check(readers: &str, reader_operations: &[&str]) -> (Scenario, String) {

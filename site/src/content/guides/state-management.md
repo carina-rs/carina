@@ -461,6 +461,23 @@ let main_vpc = awscc.ec2.Vpc {
 
 Run `carina plan` to verify the import matches the resource definition, then `carina apply` to record it in state.
 
+`carina plan` reports an error when `id` names an object that the same plan
+deletes. This happens in three cases:
+
+- The object belongs to a resource that is no longer in the configuration, for
+  example because its `let` name changed. Use a
+  [`moved` block](#moving-resources-in-state) instead of `import`, or keep the
+  `import` block and add a `removed` block for the old name.
+- The object belongs to a resource that the plan replaces. Delete the `import`
+  block, give the new definition another `let` name, and move the old name to
+  the address that should keep the object.
+- The object is an old generation, marked `deposed`, that is waiting to be
+  deleted after a replacement. It cannot be imported. Delete the `import` block;
+  a later apply then deletes the object.
+
+The check compares the provider, its instance, the resource type and the
+identifier. It cannot compare an `id` whose value is known only after apply.
+
 `apply` runs an import before the resources, data sources and `wait` blocks that read the imported resource. If the import fails, they are skipped.
 
 An import only records the existing resource; it does not change it. If an attribute in your definition differs from the cloud resource, a resource that reads that attribute gets the value from your definition, and the next `carina apply` updates the imported resource to match.
@@ -672,8 +689,9 @@ Run `carina plan` and check that it deletes nothing you still need. Then run
 - If the unfinished create was part of a replacement, state still holds the old
   generation, and the `removed` block also deletes it. The resources that read
   the new address are updated first. The plan marks the old generation as
-  `deposed`. Never import that identifier, and do not write it into the resources
-  that read it: the same plan deletes the object.
+  `deposed`. That identifier cannot be imported: `carina plan` reports an error.
+  Do not write it into the resources that read it either, because the same plan
+  deletes the object.
 
 If a `moved` block still points to the old name, delete it. After the apply,
 delete the `removed` and `import` blocks. To return to the old name after that,

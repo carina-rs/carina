@@ -1723,13 +1723,6 @@ impl PlannedSentOp {
 }
 
 impl PlannedPatchOp {
-    fn key(&self) -> &str {
-        match self {
-            Self::Add(sent) | Self::Replace(sent) | Self::Reassert(sent) => &sent.key,
-            Self::Remove { key } => key,
-        }
-    }
-
     fn to_patch_op(&self) -> PatchOp {
         match self {
             Self::Add(PlannedSentOp { key, value, .. }) => PatchOp::Add {
@@ -1828,8 +1821,65 @@ pub(crate) fn plan_update_patch<S, P: StateValueLeaf>(
     from: &State<P>,
     schema: &ResourceSchema,
 ) -> Result<PlannedUpdatePatch, UpdatePatchError> {
-    let ignore_changes = to.ignore_changes();
     let to = to.as_resource();
+    let members = update_patch_membership(changed_attributes, to, &from.attributes, schema)?;
+    let mut ops = Vec::new();
+    for member in members {
+        let key = member.key;
+        if member.kind == UpdatePatchKind::Remove {
+            ops.push(PlannedPatchOp::Remove { key });
+            continue;
+        }
+        let observed = from
+            .attributes
+            .get(&key)
+            .map(crate::resource::state_value_snapshot);
+        let (value, leaves) = to.resolved_ignore_changes.with_observed_readable_leaves(
+            &key,
+            &to.attributes[&key],
+            observed.as_ref(),
+        );
+        let sent = PlannedSentOp {
+            value: value.to_value_at(format!("{}.{}", to.id, key))?,
+            key,
+            grafted_leaves: leaves,
+        };
+        ops.push(match member.kind {
+            UpdatePatchKind::Add => PlannedPatchOp::Add(sent),
+            UpdatePatchKind::Replace => PlannedPatchOp::Replace(sent),
+            UpdatePatchKind::Reassert => PlannedPatchOp::Reassert(sent),
+            UpdatePatchKind::Remove => unreachable!("removals have no sent value"),
+        });
+    }
+    Ok(PlannedUpdatePatch { ops })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdatePatchKind {
+    Add,
+    Replace,
+    Reassert,
+    Remove,
+}
+
+pub(crate) struct UpdatePatchMember {
+    pub(crate) key: String,
+    kind: UpdatePatchKind,
+}
+
+/// Shared membership for provider payloads and update details.
+pub(crate) fn update_patch_membership<
+    S,
+    V: crate::resource::ValueKind,
+    D,
+    P: crate::resource::ValueKind,
+>(
+    changed_attributes: &[String],
+    to: &Resource<S, V, crate::resource::AbsoluteBindingAddress, D>,
+    from: &BTreeMap<String, crate::resource::Value<P>>,
+    schema: &ResourceSchema,
+) -> Result<Vec<UpdatePatchMember>, IgnoredWriteOnlyValueError> {
+    let ignore_changes = &to.resolved_ignore_changes;
     let mut patched_keys = HashSet::new();
     let mut ops = Vec::new();
     for key in changed_attributes {
@@ -1837,7 +1887,7 @@ pub(crate) fn plan_update_patch<S, P: StateValueLeaf>(
             continue;
         }
         let value = to.attributes.get(key);
-        let in_from = from.attributes.contains_key(key);
+        let in_from = from.contains_key(key);
         if value.is_none() && !in_from {
             continue;
         }
@@ -1849,34 +1899,21 @@ pub(crate) fn plan_update_patch<S, P: StateValueLeaf>(
                 .for_attribute(key)
                 .find(|path| path.is_write_only())
         {
-            return Err(ignored_write_only_error(&to.id, key, path).into());
+            return Err(ignored_write_only_error(&to.id, key, path));
         }
-        let observed = from
-            .attributes
-            .get(key)
-            .map(crate::resource::state_value_snapshot);
-        let op = match value {
-            Some(value) => {
-                let (value, leaves) =
-                    ignore_changes.with_observed_readable_leaves(key, value, observed.as_ref());
-                let sent = PlannedSentOp {
-                    key: key.clone(),
-                    value: value.to_value_at(format!("{}.{}", to.id, key))?,
-                    grafted_leaves: leaves,
-                };
-                if in_from {
-                    PlannedPatchOp::Replace(sent)
-                } else {
-                    PlannedPatchOp::Add(sent)
-                }
-            }
-            None => PlannedPatchOp::Remove { key: key.clone() },
+        let kind = match (value.is_some(), in_from) {
+            (true, true) => UpdatePatchKind::Replace,
+            (true, false) => UpdatePatchKind::Add,
+            (false, _) => UpdatePatchKind::Remove,
         };
-        ops.push(op);
+        ops.push(UpdatePatchMember {
+            key: key.clone(),
+            kind,
+        });
     }
 
     if ops.is_empty() {
-        return Ok(PlannedUpdatePatch { ops });
+        return Ok(ops);
     }
 
     let mut reasserts = Vec::new();
@@ -1899,7 +1936,7 @@ pub(crate) fn plan_update_patch<S, P: StateValueLeaf>(
                 continue;
             }
             if let Some(path) = ignored_write_only.first() {
-                return Err(ignored_write_only_error(&to.id, key, path).into());
+                return Err(ignored_write_only_error(&to.id, key, path));
             }
         } else if !ignored_write_only.is_empty() {
             let desired_write_only = schema.write_only_leaf_projection(key, value);
@@ -1909,25 +1946,16 @@ pub(crate) fn plan_update_patch<S, P: StateValueLeaf>(
             {
                 continue;
             }
-            return Err(ignored_write_only_error(&to.id, key, ignored_write_only[0]).into());
+            return Err(ignored_write_only_error(&to.id, key, ignored_write_only[0]));
         }
-        let (value, leaves) = ignore_changes.with_observed_readable_leaves(
-            key,
-            value,
-            from.attributes
-                .get(key)
-                .map(crate::resource::state_value_snapshot)
-                .as_ref(),
-        );
-        reasserts.push(PlannedPatchOp::Reassert(PlannedSentOp {
+        reasserts.push(UpdatePatchMember {
             key: key.clone(),
-            value: value.to_value_at(format!("{}.{}", to.id, key))?,
-            grafted_leaves: leaves,
-        }));
+            kind: UpdatePatchKind::Reassert,
+        });
     }
-    reasserts.sort_by(|left, right| left.key().cmp(right.key()));
+    reasserts.sort_by(|left, right| left.key.cmp(&right.key));
     ops.extend(reasserts);
-    Ok(PlannedUpdatePatch { ops })
+    Ok(ops)
 }
 
 fn ignored_write_only_error(
@@ -16595,6 +16623,83 @@ mod tests {
         let c = by_key["c"];
         assert!(matches!(c, PatchOp::Remove { .. }));
         crate::assert_differ_eq!(c.sent_value(), None);
+    }
+
+    #[test]
+    fn update_patch_membership_matches_payload_including_reassert() {
+        let schema = PatternResourceSchema::new("test")
+            .attribute(
+                PatternAttributeSchema::optional("changed", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("added", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("removed", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("token", PatternAttributeType::string())
+                    .write_only()
+                    .build(),
+            )
+            .validate()
+            .unwrap();
+        let to = resolved_for_test(
+            Resource::new("test", "example")
+                .with_attribute("changed", patch_test_value("new"))
+                .with_attribute("added", patch_test_value("added"))
+                .with_attribute("token", patch_test_value("token")),
+        );
+        let from = State::existing(
+            to.id.clone(),
+            BTreeMap::from([
+                ("changed".into(), patch_test_value("old")),
+                ("removed".into(), patch_test_value("removed")),
+            ]),
+        );
+        let changed = ["removed", "added", "changed", "absent", "changed"].map(str::to_owned);
+        let members = update_patch_membership(
+            &changed,
+            to.as_resource(),
+            &from.attributes,
+            schema.as_schema(),
+        )
+        .unwrap();
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| (member.key.as_str(), member.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("removed", UpdatePatchKind::Remove),
+                ("added", UpdatePatchKind::Add),
+                ("changed", UpdatePatchKind::Replace),
+                ("token", UpdatePatchKind::Reassert),
+            ]
+        );
+        let patch = build_update_patch(&changed, &to, &from, schema.as_schema())
+            .unwrap()
+            .to_patch();
+        crate::assert_differ_eq!(
+            patch.ops,
+            vec![
+                PatchOp::Remove {
+                    key: "removed".into()
+                },
+                PatchOp::Add {
+                    key: "added".into(),
+                    value: patch_test_value("added")
+                },
+                PatchOp::Replace {
+                    key: "changed".into(),
+                    value: patch_test_value("new")
+                },
+                PatchOp::Reassert {
+                    key: "token".into(),
+                    value: patch_test_value("token")
+                },
+            ]
+        );
     }
 
     #[test]

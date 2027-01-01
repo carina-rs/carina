@@ -6400,7 +6400,13 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
         Default::default(),
     ));
 
-    let (effects, errors) = deposed_delete_effects_for_row(&row, &[]);
+    let mut state = StateFile::new();
+    state.upsert_resource(row).unwrap();
+    let carina_core::planning_state::DeposedPlanWork {
+        deletes: effects,
+        errors,
+        ..
+    } = carina_core::planning_state::classify_deposed_generations(&state.planning_rows(), &[]);
 
     assert!(errors.is_empty());
     let [

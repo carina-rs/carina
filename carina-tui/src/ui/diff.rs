@@ -85,7 +85,11 @@ pub(super) fn render_map_diff_entries(lines: &mut Vec<Row<'_>>, entries: &[MapDi
                 push_annotation_span(&mut spans, annotation.as_deref());
                 lines.push(Row::new(Indent::new(4), spans));
             }
-            MapDiffEntryIR::Removed { key, value } => {
+            MapDiffEntryIR::Removed {
+                key,
+                value,
+                annotation,
+            } => {
                 let mut spans = vec![
                     Span::styled(
                         "- ",
@@ -101,6 +105,7 @@ pub(super) fn render_map_diff_entries(lines: &mut Vec<Row<'_>>, entries: &[MapDi
                     ),
                 ];
                 spans.extend(value_spans_styled(value, ValueStyle::RedStrikethrough));
+                push_annotation_span(&mut spans, annotation.as_deref());
                 lines.push(Row::new(Indent::new(4), spans));
             }
             MapDiffEntryIR::NestedMapDiff { key, entries } => {
@@ -697,6 +702,7 @@ mod tests {
             MapDiffEntryIR::Removed {
                 key: RenderedKey::from_raw("Legacy"),
                 value: rendered_string("gone"),
+                annotation: None,
             },
         ];
         let mut rows = Vec::new();
@@ -711,6 +717,30 @@ mod tests {
                 "    ~ ManagedBy: 'old' -> 'carina'  # default_tags",
                 "    - Legacy: 'gone'",
             ]
+        );
+    }
+
+    #[test]
+    fn map_diff_renders_outside_annotation_without_strikethrough() {
+        let entries = vec![MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("outside"),
+            value: rendered_string("1"),
+            annotation: Some("# not managed by Carina".into()),
+        }];
+        let mut rows = Vec::new();
+        render_map_diff_entries(&mut rows, &entries);
+        let lines = into_lines(rows);
+        assert_eq!(
+            line_text(&lines[0]),
+            "    - outside: '1'  # not managed by Carina"
+        );
+        let annotation = lines[0].spans.last().unwrap();
+        assert_eq!(annotation.style.fg, Some(Color::DarkGray));
+        assert!(
+            !annotation
+                .style
+                .add_modifier
+                .contains(Modifier::CROSSED_OUT)
         );
     }
 

@@ -35,6 +35,9 @@ use crate::value::{
     render_string_text, render_value,
 };
 
+#[path = "detail_rows_outside_map_keys.rs"]
+mod outside_map_keys;
+
 /// Controls how much detail is shown in plan output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailLevel {
@@ -992,6 +995,8 @@ pub enum MapDiffEntryIR {
     Removed {
         key: RenderedKey,
         value: RenderedValue,
+        /// Optional annotation shown after the value.
+        annotation: Option<String>,
     },
     Changed {
         key: RenderedKey,
@@ -1040,6 +1045,7 @@ impl crate::resource::DifferEq for MapDiffEntryIR {
             Self::Removed {
                 key: _kind_key,
                 value: _kind_value,
+                annotation: _kind_annotation,
             } => 1,
             Self::Changed {
                 key: _kind_key,
@@ -1086,15 +1092,19 @@ impl crate::resource::DifferEq for MapDiffEntryIR {
             Self::Removed {
                 key: left_key,
                 value: left_value,
+                annotation: left_annotation,
             } => {
                 let Self::Removed {
                     key: right_key,
                     value: right_value,
+                    annotation: right_annotation,
                 } = other
                 else {
                     unreachable!("matching variants")
                 };
-                left_key == right_key && left_value == right_value
+                left_key == right_key
+                    && left_value == right_value
+                    && left_annotation == right_annotation
             }
             Self::Changed {
                 key: left_key,
@@ -1899,6 +1909,18 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
                 ComparisonResolutionError::MissingResourceSchema { id: to.id.clone() }
             })?;
             let resolved = provider.comparison_for(registry, &to.id)?;
+            let patch_members = crate::provider::update_patch_membership(
+                changed_attributes,
+                to,
+                &from.attributes,
+                resolved.owner_schema().schema().as_schema(),
+            )
+            .map_err(|error| {
+                crate::provider::HostError::invalid_input_caused_by(
+                    "Failed to determine update patch membership",
+                    crate::provider_text::HostDiagnostic::capture_host_or_provider(error),
+                )
+            })?;
             let raw_comparison = CanonicalComparisonAttributes::canonicalize(
                 from.attributes.clone(),
                 resolved.owner_schema().schema().as_schema(),
@@ -1914,6 +1936,7 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
                                 &raw_comparison,
                                 to,
                                 changed_attributes,
+                                &patch_members,
                                 Some(resolved.owner_schema().schema().as_schema()),
                                 detail,
                                 explicit,
@@ -1930,6 +1953,7 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
                             &raw_comparison,
                             to,
                             changed_attributes,
+                            &patch_members,
                             Some(resolved.owner_schema().schema().as_schema()),
                             detail,
                             explicit,
@@ -2201,6 +2225,7 @@ fn build_update_rows<S, D, R: ReferenceEquality, V: crate::resource::PlanValueKi
     raw_comparison: &CanonicalComparisonAttributes,
     to: &crate::resource::Resource<S, V, crate::resource::AbsoluteBindingAddress, D>,
     changed_attributes: &[String],
+    patch_members: &[crate::provider::UpdatePatchMember],
     schema: Option<&ResourceSchema>,
     detail: DetailLevel,
     explicit: Option<&crate::explicit::ExplicitFieldsView>,
@@ -2277,9 +2302,7 @@ fn build_update_rows<S, D, R: ReferenceEquality, V: crate::resource::PlanValueKi
     );
     rows.extend(attr_rows.rows);
 
-    // Show removed attributes (in changed_attributes but not in to).
-    // Use the projected map so we don't surface unauthored leaves as
-    // removals (refs awscc#206).
+    // Start with authored removals; outside map keys join below.
     let mut removed_keys: Vec<_> = changed_attributes
         .iter()
         .filter(|key| !to.attributes.contains_key(key.as_str()))
@@ -2296,6 +2319,19 @@ fn build_update_rows<S, D, R: ReferenceEquality, V: crate::resource::PlanValueKi
         }
     }
 
+    let now_visible = if explicit.is_some() {
+        outside_map_keys::add_update_rows(
+            &mut rows,
+            from_attributes,
+            from_attrs_projected,
+            comparison_attributes,
+            patch_members,
+            schema,
+        )
+    } else {
+        0
+    };
+
     // In Full mode, show count of unchanged attributes hidden
     if detail == DetailLevel::Full {
         let unchanged_count = compute_unchanged_count(
@@ -2306,6 +2342,7 @@ fn build_update_rows<S, D, R: ReferenceEquality, V: crate::resource::PlanValueKi
             &comparison,
         ) + attr_rows.effectively_unchanged
             + fully_masked_attributes;
+        let unchanged_count = unchanged_count.saturating_sub(now_visible);
         if unchanged_count > 0 {
             rows.push(DetailRow::HiddenUnchanged {
                 count: unchanged_count,
@@ -3251,6 +3288,7 @@ fn build_map_removed_row(key: &str, old_value: &Value) -> Option<DetailRow> {
         .map(|k| MapDiffEntryIR::Removed {
             key: RenderedKey::from_raw(k),
             value: render_value(&old_map[k]),
+            annotation: None,
         })
         .collect();
     let entries = NonEmptyVec::from_vec(entries)?;
@@ -3511,6 +3549,7 @@ fn compute_map_diff_entries_with_explicit<R: ReferenceEquality>(
                 entries.push(MapDiffEntryIR::Removed {
                     key: RenderedKey::from_raw(&e.key),
                     value: render_value(&e.value),
+                    annotation: None,
                 });
             }
         }
@@ -5704,6 +5743,7 @@ mod tests {
                 MapDiffEntryIR::Removed {
                     key: rendered_key("Removed"),
                     value: render_string_text("removed"),
+                    annotation: None,
                 },
                 MapDiffEntryIR::Changed {
                     key: rendered_key("UserWins"),
@@ -5890,6 +5930,7 @@ mod tests {
                 MapDiffEntryIR::Removed {
                     key: rendered_key("Removed"),
                     value: render_string_text("removed"),
+                    annotation: None,
                 },
                 MapDiffEntryIR::Changed {
                     key: rendered_key("UserWins"),
@@ -7020,10 +7061,12 @@ mod tests {
                     MapDiffEntryIR::Removed {
                         key: rendered_key("mode"),
                         value: render_string_text("legacy"),
+                        annotation: None,
                     },
                     MapDiffEntryIR::Removed {
                         key: rendered_key("version"),
                         value: render_value(&Value::Concrete(ConcreteValue::Int(1))),
+                        annotation: None,
                     },
                 ])
                 .unwrap(),

@@ -352,6 +352,23 @@ Carina fills each readable ignored leaf from the latest provider read. This
 prevents the update from writing the configured stale value over the value
 owned by the external system.
 
+Ignoring one map key protects that key only. A key that exists only on the
+real object, for example a tag added outside Carina, is not covered: an update
+that sends the map still removes it, and the plan shows the removal. See
+[Map keys added outside Carina](/reference/cli/plan/#map-keys-added-outside-carina).
+To keep such keys, ignore the whole map:
+
+```crn
+directives {
+  ignore_changes = [labels]
+}
+```
+
+Updates then never send the map. Later changes to the map in the configuration,
+including changes to the provider's `default_tags`, no longer reach that
+resource unless it is replaced. A map the resource block does not write, such as `tags`
+filled only by `default_tags`, cannot be ignored.
+
 Managed-resource observations retain their configured secret sensitivity in text
 plans, JSON and saved plans, destroy and orphan rows, saved-apply drift text,
 apply diagnostics and provider free text, including when the provider returns
