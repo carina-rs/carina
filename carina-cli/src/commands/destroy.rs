@@ -75,7 +75,8 @@ use crate::commands::shared::progress::{
 };
 use crate::commands::shared::retry::is_retryable_delete_error;
 use crate::commands::shared::state_writeback::{
-    DestroyCompletion, DestroyStateWrite, DestroyedInstance, PlannedDeletes, apply_destroy_to_state,
+    DestroyCompletion, DestroyStateWrite, DestroyedInstance, PlannedDeletes,
+    apply_destroy_to_state, remove_deposed_generation_and_empty_row,
 };
 use crate::cursor::CursorReveal;
 use crate::display::{format_destroy_plan_with_delete_instances, format_effect};
@@ -750,7 +751,7 @@ validated_config.provider_plan())
         ))
     })?;
 
-    if delete_effects.is_empty()
+    if !execution_plan.plan().has_mutations()
         && removed_rows.is_empty()
         && missing_retirements.is_empty()
         && prevent_destroy_resources.is_empty()
@@ -797,6 +798,9 @@ validated_config.provider_plan())
 
     // Build a Plan from the delete effects for tree display
     let mut destroy_plan = Plan::new();
+    for (id, key) in execution_plan.plan().abandoned_deposed_generations() {
+        destroy_plan.abandon_deposed_generation(id.clone(), key.clone());
+    }
     for id in missing_retirements.ids() {
         destroy_plan.add(Effect::Remove { id });
     }
@@ -871,7 +875,10 @@ validated_config.provider_plan())
         delete_effects.len(),
         prevent_destroy_resources.len(),
     );
-    let removed_count = missing_retirements.ids().count();
+    let removed_count = destroy_plan.effects().iter()
+        .filter(|effect| matches!(effect, Effect::Remove { .. }))
+        .count()
+        + destroy_plan.standalone_abandoned_deposed_generations().count();
     let mut summary = format!("Plan: {} to destroy", counts.to_destroy.to_string().red(color_mode));
     if removed_count > 0 {
         summary.push_str(&format!(", {} to remove from state", removed_count.to_string().yellow(color_mode)));
@@ -895,7 +902,7 @@ validated_config.provider_plan())
         )));
     }
 
-    if should_skip_destroy_execution(delete_effects.len() + removed_rows.ids().count() + missing_retirements.ids().count()) {
+    if should_skip_destroy_execution(destroy_plan.mutation_count()) {
         println!(
             "{}",
             "All resources are protected. Nothing to destroy.".yellow(color_mode)
@@ -971,6 +978,11 @@ validated_config.provider_plan())
     let mut failures = FailureSink::default();
     let mut skip_count = 0;
     let mut unknown_count = 0;
+    if let Some(state) = state_file.as_mut() {
+        for (id, key) in execution_plan.plan().abandoned_deposed_generations() {
+            remove_deposed_generation_and_empty_row(state, id, key);
+        }
+    }
     let writes = StateSaverWrites::snapshots(
         state_file.into_file().unwrap_or_default(),
         mid_run_writer,

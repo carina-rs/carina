@@ -18,6 +18,12 @@ use crate::value::{
     RenderedValue, is_deferred_loop_marker_value, render_value_with_deferred_loop_label,
 };
 
+pub fn abandoned_deposed_note(key: &crate::resource::DeposedKey) -> String {
+    format!(
+        "(deposed generation {key}) (remove from state; the same object is recorded as the current object of another resource)"
+    )
+}
+
 /// A presentation-only expansion of a plan. Child operations become visible
 /// rows here without entering the plan's independently executable effects.
 #[derive(Debug)]

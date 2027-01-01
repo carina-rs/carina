@@ -1711,6 +1711,15 @@ pub enum AppError {
     #[error(transparent)]
     SavedPlanDirectiveChangesMismatch(Box<SavedPlanDirectiveChangesMismatchError>),
 
+    #[error(
+        "Saved plan objects changed. Nothing was changed. Create a new plan with `{replan_command}` before applying"
+    )] // error-chain: caller-renders-sources
+    SavedPlanObjectsChanged {
+        #[source]
+        source: Box<carina_core::planning_state::SavedPlanObjectChange>,
+        replan_command: String,
+    },
+
     /// Apply completed with one or more partial create results.
     #[error("{0}")]
     PartialSuccess(String),
@@ -2153,6 +2162,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SavedPlanProviderArtifactMismatch(_)
         | AppError::SavedPlanProviderInstanceMismatch(_)
         | AppError::SavedPlanDirectiveChangesMismatch(_)
+        | AppError::SavedPlanObjectsChanged { .. }
         | AppError::PartialSuccess(_)
         | AppError::Interrupted
         | AppError::StateLockLost { .. } => None,
@@ -2249,6 +2259,36 @@ impl From<carina_core::upstream_exports::UpstreamSourceLoadError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_plan_objects_changed_preserves_and_renders_its_source_once() {
+        let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+        let source = carina_core::planning_state::SavedPlanObjectChange::CurrentDeleteChanged {
+            id: Box::new(id),
+            planned_identifier: carina_core::provider::AppliedIdentifier::new("planned-object")
+                .unwrap(),
+            recorded_identifier: carina_core::provider::AppliedIdentifier::new("recorded-object")
+                .unwrap(),
+        };
+        let detail = source.to_string();
+        let error = AppError::SavedPlanObjectsChanged {
+            source: Box::new(source),
+            replan_command: "carina plan . --out p.plan".to_string(),
+        };
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<Box<carina_core::planning_state::SavedPlanObjectChange>>()
+        );
+        assert!(!error.to_string().contains(&detail));
+        let rendered = format_error_with_source_chain(&error);
+        assert_eq!(rendered.matches(&detail).count(), 1, "{rendered}");
+        assert!(rendered.contains("Nothing was changed"), "{rendered}");
+        assert!(
+            rendered.contains("carina plan . --out p.plan"),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn row_failure_describes_the_recorded_fallback() {
         let id = ResourceId::with_provider_identity("mock", "test.resource", "target", None);

@@ -1044,6 +1044,8 @@ pub(super) struct BasicEffectCtx<'a, S> {
     pub(super) provider: &'a dyn HostProvider,
     pub(super) comparison_provider: &'a ProviderRouter,
     pub(super) provider_check_inputs: &'a super::ProviderCheckInputs<'a, S>,
+    pub(super) observation_plan: &'a crate::plan::Plan<S>,
+    pub(super) observation_state: &'a crate::value::ObservationState,
     pub(super) runtime_authored: bool,
     pub(super) preparation: &'a ProviderPreparationContext<'a>,
     pub(super) progress: &'a ProgressCounter,
@@ -1202,8 +1204,19 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
             None,
             Some(schema),
         );
+        let prior_authoring = crate::explicit::PriorAuthoring::from_observation_state(
+            ctx.observation_state,
+            ctx.observation_plan,
+            &to.id,
+        );
         let additional = crate::references::ReferencePreparation::default()
-            .apply_time(&resolved_to, &masked, owner_schema, ctx.comparison_provider)
+            .apply_time(
+                &resolved_to,
+                &masked,
+                &prior_authoring,
+                owner_schema,
+                ctx.comparison_provider,
+            )
             .await
             .map_err(|error| match error {
                 crate::differ::ApplyTimeComparisonError::Secret(error) => {

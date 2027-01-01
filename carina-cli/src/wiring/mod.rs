@@ -10023,7 +10023,7 @@ pub fn add_state_block_effects<D>(
     Ok(())
 }
 
-/// Add delete-pending deposed generations from state to the plan.
+/// Classify deposed generations against all persisted current owners.
 ///
 /// Each entry uses its own provider-instance routing and dependency bindings,
 /// not the row's current-instance routing.
@@ -10035,20 +10035,6 @@ pub fn add_deposed_delete_effects(
     if let Some(state) = state_file {
         plan.add_deposed_rows(&state.planning_rows(), moved_pairs);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn deposed_delete_effects_for_row(
-    row: &carina_state::ResourceState,
-    moved_pairs: &[MoveEdge],
-) -> (
-    Vec<carina_core::effect::DeferredReplaceDelete>,
-    Vec<PlanError>,
-) {
-    let mut state = StateFile::new();
-    state.upsert_resource(row.clone()).unwrap();
-    let rows = state.planning_rows();
-    carina_core::planning_state::deposed_delete_effects_for_row(&rows[0], moved_pairs)
 }
 
 /// Read a resource with retry and exponential backoff for typed transient errors.

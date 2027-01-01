@@ -414,6 +414,10 @@ cover both directions.
    `identifier` under the same provider-instance routing (the same
    identifier string under different routing is a different remote
    object and is retained).
+5. Across rows (carina#4980): a deposed entry that is the same object as any
+   row's current object is never deleted; the plan forgets it. Invariant 1 still
+   holds because the other row records the object. A plan that imports an object
+   it also deletes is an error.
 
 ## Known residual (closed in Phase 2)
 

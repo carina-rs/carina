@@ -1045,6 +1045,8 @@ pub(super) async fn execute_effects_sequential<
                     provider,
                     comparison_provider,
                     provider_check_inputs,
+                    observation_plan,
+                    observation_state,
                     runtime_authored,
                     preparation: &preparation,
                     progress: progress_ref,

@@ -1,5 +1,5 @@
-//! Plan-owned observation protection. Callers supply complete inputs, never a
-//! selected per-row secret authority.
+//! Plan-owned observation protection and loaded authoring lookup.
+//! Callers supply complete inputs, never selected per-row secret authority.
 use super::*;
 use crate::data_source_value::ObservedDataSourceReads;
 use crate::plan::Plan;
@@ -49,6 +49,34 @@ impl ObservationState {
     pub fn into_document(self) -> crate::state_document::DecodedStateDocument {
         self.document
     }
+
+    pub(crate) fn authoring_for_update<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+        id: &ResourceId,
+    ) -> Option<crate::explicit::ExplicitFieldsView> {
+        let origin = observation_origin_for_plan(plan, id);
+        let row = &self.document.resources[*self.rows.get(origin)?];
+        Some(&row.stored_explicit)
+            .filter(|stored| !stored.is_empty())
+            .map(|stored| stored.view())
+    }
+
+    /// Display records use the same moved-row lookup as execution.
+    pub fn authoring_for_plan<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+    ) -> HashMap<ResourceId, crate::explicit::ExplicitFieldsView> {
+        plan.effects()
+            .iter()
+            .filter_map(|effect| {
+                let id = effect.resource_id();
+                self.authoring_for_update(plan, id)
+                    .map(|view| (id.clone(), view))
+            })
+            .collect()
+    }
+
     fn row(
         &self,
         id: &ResourceId,

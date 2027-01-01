@@ -28,6 +28,32 @@ fn root_ref(binding: &str, attribute: &str) -> Value {
 }
 
 #[test]
+fn forgotten_generation_is_a_remove_row_in_the_tree() {
+    let mut plan = Plan::new();
+    let key = carina_core::resource::DeposedKey::new_unique();
+    plan.abandon_deposed_generation(
+        carina_core::resource::ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "a",
+            None,
+        ),
+        key.clone(),
+    );
+    let app = App::for_plan(&plan, &SchemaRegistry::new());
+    assert_eq!(app.nodes.len(), 1);
+    assert_eq!(app.nodes[0].symbol, "~");
+    assert_eq!(app.nodes[0].kind, EffectKind::Update);
+    assert_eq!(app.nodes[0].resource_type, "mock.test.resource");
+    assert_eq!(
+        app.nodes[0].name_part,
+        format!("a {}", carina_core::plan_tree::abandoned_deposed_note(&key))
+    );
+    assert_eq!(app.plan_summary.remove, 1);
+    assert_eq!(app.plan_summary.delete, 0);
+}
+
+#[test]
 fn app_from_empty_plan() {
     let plan = Plan::new();
     let app = App::for_plan(&plan, &SchemaRegistry::new());

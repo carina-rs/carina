@@ -1141,8 +1141,11 @@ fn destroy_refresh_projection_preserves_persisted_deposed_error_context() {
         ),
     )]);
     let rows = state.planning_rows_after_refresh(&current);
-    let (effects, errors) =
-        carina_core::planning_state::deposed_delete_effects_for_row(&rows[0], &[]);
+    let carina_core::planning_state::DeposedPlanWork {
+        deletes: effects,
+        errors,
+        ..
+    } = carina_core::planning_state::classify_deposed_generations(&rows, &[]);
     assert!(effects.is_empty());
     assert!(
         matches!(&errors[..], [carina_core::plan::PlanError {

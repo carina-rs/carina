@@ -342,6 +342,13 @@ pub enum CreateBeforeDestroyError {
     ReplacementCannotCoexist(#[from] ReplacementCannotCoexistError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportDeleteReason {
+    OldGeneration,
+    NoLongerInConfiguration,
+    Replaced,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
     AttributeRemoval(AttributeRemovalError),
@@ -395,6 +402,13 @@ pub enum PlanErrorKind {
     },
     /// An import cannot identify a provider resource with an empty string.
     InvalidImportProviderIdentifier,
+    /// An executed import would adopt an object that this same plan destroys.
+    #[serde(skip)]
+    ImportObjectDeleted {
+        identifier: crate::resource::SecretDiagnosticError<AppliedIdentifier>,
+        owner: Box<ResolvedResourceId>,
+        reason: ImportDeleteReason,
+    },
     /// A historical replacement generation cannot be destroyed because its
     /// persisted provider identifier is empty.
     MissingDeposedProviderIdentifier {
@@ -852,6 +866,7 @@ impl PlanErrorKind {
     fn fmt_with_project_dir(
         &self,
         f: &mut std::fmt::Formatter<'_>,
+        resource_id: &ResourceId,
         project_dir: &Path,
     ) -> std::fmt::Result {
         // Live-reader diagnostics retain every reader and path. Input-rule,
@@ -866,21 +881,23 @@ impl PlanErrorKind {
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
                 | Self::PriorValueNowThroughWait(_)
         ) {
-            return self.fmt_context(f, project_dir);
+            return self.fmt_context(f, resource_id, project_dir);
         }
         struct Context<'a> {
             kind: &'a PlanErrorKind,
+            resource_id: &'a ResourceId,
             project_dir: &'a Path,
         }
         impl std::fmt::Display for Context<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                self.kind.fmt_context(f, self.project_dir)
+                self.kind.fmt_context(f, self.resource_id, self.project_dir)
             }
         }
         std::fmt::Display::fmt(
             &crate::provider_text::DiagnosticText::new(
                 Context {
                     kind: self,
+                    resource_id,
                     project_dir,
                 }
                 .to_string(),
@@ -889,7 +906,12 @@ impl PlanErrorKind {
         )
     }
 
-    fn fmt_context(&self, f: &mut std::fmt::Formatter<'_>, project_dir: &Path) -> std::fmt::Result {
+    fn fmt_context(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        resource_id: &ResourceId,
+        project_dir: &Path,
+    ) -> std::fmt::Result {
         match self {
             Self::AttributeRemoval(error) => write!(f, "{error}"),
             Self::RemovedResourceStillUsed(usage) => {
@@ -984,6 +1006,41 @@ impl PlanErrorKind {
             Self::InvalidImportProviderIdentifier => f.write_str(
                 "import id must be a non-empty provider identifier; set `id` in the `import` block to the identifier used by the provider",
             ),
+            Self::ImportObjectDeleted {
+                identifier,
+                owner,
+                reason,
+            } => {
+                match identifier {
+                    crate::resource::SecretDiagnosticError::Public(identifier) => {
+                        write!(
+                            f,
+                            "import id {}",
+                            crate::provider_text::quoted_provider_identifier(identifier)
+                        )?;
+                    }
+                    crate::resource::SecretDiagnosticError::InsideSecret => {
+                        f.write_str("import id (sensitive)")?;
+                    }
+                }
+                let from = state_block_address(owner.as_inner());
+                let to = state_block_address(resource_id);
+                match reason {
+                    ImportDeleteReason::OldGeneration => write!(
+                        f,
+                        " is an old generation of {owner} that is waiting to be deleted, so it cannot be imported. Delete the `import` block. Applying without it deletes that object once nothing else depends on it. To keep the object, do not apply"
+                    ),
+                    ImportDeleteReason::NoLongerInConfiguration => write!(
+                        f,
+                        " is the object of {owner}, which this plan deletes because it is no longer in the configuration. To keep the object, replace the `import` block with moved {{ from = {from} to = {to} }}, or keep it and add removed {{ from = {from} }}"
+                    ),
+                    ImportDeleteReason::Replaced => write!(
+                        f,
+                        " is the object of {owner}, which this plan deletes to replace it. To keep the object as {resource_id}, delete the `import` block, give the new definition of {} another `let` name, and add moved {{ from = {from} to = {to} }}",
+                        owner.identity_str(),
+                    ),
+                }
+            }
             Self::MissingDeposedProviderIdentifier {
                 key,
                 current_identifier,
@@ -1076,10 +1133,10 @@ impl PlanError {
             PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::PriorValueNowThroughWait(error) => write!(f, "{error}"),
             kind @ PlanErrorKind::RemovedResourceStillUsed(_) => {
-                kind.fmt_with_project_dir(f, project_dir)
+                kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
             kind @ PlanErrorKind::DeclaredPreventDestroy(_) => {
-                kind.fmt_with_project_dir(f, project_dir)
+                kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
             PlanErrorKind::Knowledge { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
@@ -1089,7 +1146,7 @@ impl PlanError {
             }
             kind @ PlanErrorKind::UnchangedUniqueName(_) => {
                 write!(f, "{} ", self.resource_id)?;
-                kind.fmt_with_project_dir(f, project_dir)
+                kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
             kind @ PlanErrorKind::CreateBeforeDestroyRequiredByDependent { cause, .. } => {
                 let separator = match cause {
@@ -1098,7 +1155,7 @@ impl PlanError {
                     | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => ": ",
                 };
                 write!(f, "{}{separator}", self.resource_id)?;
-                kind.fmt_with_project_dir(f, project_dir)
+                kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
             kind @ (PlanErrorKind::PreventDestroy { .. }
             | PlanErrorKind::InputRule { .. }
@@ -1112,6 +1169,7 @@ impl PlanError {
             | PlanErrorKind::UnusableMoveSource(_)
             | PlanErrorKind::ResumeCreateRoutingMismatch { .. }
             | PlanErrorKind::InvalidImportProviderIdentifier
+            | PlanErrorKind::ImportObjectDeleted { .. }
             | PlanErrorKind::MissingDeposedProviderIdentifier { .. }
             | PlanErrorKind::WaitTargetMissing { .. }
             | PlanErrorKind::WaitTargetIsDataSource { .. }
@@ -1120,7 +1178,7 @@ impl PlanError {
             | PlanErrorKind::IgnoredWriteOnlyValueUnavailable { .. }
             | PlanErrorKind::ResolvedValueConstraint { .. }) => {
                 write!(f, "{}: ", self.resource_id)?;
-                kind.fmt_with_project_dir(f, project_dir)
+                kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
         }
     }
@@ -1256,9 +1314,7 @@ pub(crate) struct ReplacementGroup {
     pub consumer_updates: ResolvedDependencies,
 }
 
-/// A malformed historical generation explicitly abandoned by a `removed`
-/// block because it has no provider identifier and therefore cannot be
-/// deleted from the provider.
+/// A historical generation forgotten without a provider delete.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AbandonedDeposedGeneration {
     id: ResolvedResourceId,
@@ -1400,8 +1456,7 @@ pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     /// Errors detected during plan generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     errors: Vec<PlanError>,
-    /// Deposed generations a `removed` block must forget without a provider
-    /// call because their persisted identifiers are unusable.
+    /// Deposed generations forgotten without a provider call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     abandoned_deposed: Vec<AbandonedDeposedGeneration>,
     /// Display-only evidence that one legacy orphan/deposed Delete could not
@@ -1589,6 +1644,30 @@ impl UnresolvedSavedPlan {
 
     pub fn effects(&self) -> &[UnresolvedSavedEffect] {
         &self.effects
+    }
+
+    pub fn import_identifiers(
+        &self,
+    ) -> impl Iterator<Item = (&ResolvedResourceId, &SnapshotValue)> {
+        self.effects.iter().flat_map(|effect| {
+            let ordinary = match effect {
+                UnresolvedSavedEffect::Import { id, identifier } => Some((id, identifier)),
+                _ => None,
+            };
+            ordinary
+                .into_iter()
+                .chain(
+                    effect
+                        .deferred_child_ops()
+                        .iter()
+                        .filter_map(|operation| match operation {
+                            crate::effect::DeferredChildOp::Import { id, identifier } => {
+                                Some((id, identifier))
+                            }
+                            crate::effect::DeferredChildOp::Move(_) => None,
+                        }),
+                )
+        })
     }
 
     pub fn has_errors(&self) -> bool {
@@ -2371,7 +2450,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     // and routing on `is_empty()` mis-routed export-only configs
     // through the resource-apply pipeline (carina#3270, carina#3275).
     // Call sites must say what they mean:
-    //   - display "no effects at all" → `plan.effects().is_empty()`
+    //   - display "no action changes" → `ClassifiedPlan::has_action_changes()`
     //   - routing "nothing to apply"   → `!plan.has_mutations()`
 
     /// Add a plan-construction error.
@@ -2421,11 +2500,12 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.errors.retain(f);
     }
 
-    /// Record one unrecoverable deposed generation that a matching `removed`
-    /// block explicitly abandons from state.
+    /// Record one deposed generation to forget without a provider delete.
     pub fn abandon_deposed_generation(&mut self, id: ResolvedResourceId, key: DeposedKey) {
-        self.abandoned_deposed
-            .push(AbandonedDeposedGeneration { id, key });
+        let generation = AbandonedDeposedGeneration { id, key };
+        if !self.abandoned_deposed.contains(&generation) {
+            self.abandoned_deposed.push(generation);
+        }
     }
 
     /// Deposed generations that state writeback must forget without treating
@@ -2436,6 +2516,27 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.abandoned_deposed
             .iter()
             .map(|generation| (&generation.id, &generation.key))
+    }
+
+    /// Generations not already counted and displayed under a whole-row Remove.
+    pub fn standalone_abandoned_deposed_generations(
+        &self,
+    ) -> impl Iterator<Item = (&ResolvedResourceId, &DeposedKey)> {
+        self.abandoned_deposed_generations().filter(|(id, _)| {
+            !self.effects.iter().any(|effect| {
+                matches!(effect, Effect::Remove { id: removed }
+                    if crate::replacement::same_state_row(removed, id))
+            })
+        })
+    }
+
+    pub fn abandoned_deposed_generations_for_row<'a>(
+        &'a self,
+        id: &'a ResolvedResourceId,
+    ) -> impl Iterator<Item = &'a DeposedKey> {
+        self.abandoned_deposed_generations()
+            .filter(move |(abandoned, _)| crate::replacement::same_state_row(abandoned, id))
+            .map(|(_, key)| key)
     }
 
     /// Remove effects that don't satisfy the predicate
@@ -2494,12 +2595,14 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         });
     }
 
-    /// Number of mutating Effects
+    /// Number of provider and state mutations.
     pub fn mutation_count(&self) -> usize {
-        self.effects.iter().filter(|e| e.is_mutating()).count() + self.deferred_child_ops().count()
+        self.effects.iter().filter(|e| e.is_mutating()).count()
+            + self.deferred_child_ops().count()
+            + self.standalone_abandoned_deposed_generations().count()
     }
 
-    /// True iff the plan contains at least one mutating effect.
+    /// True iff the plan contains at least one provider or state mutation.
     ///
     /// This is the **only** correct routing predicate for "does this
     /// plan need the resource-apply pipeline?". `Read`/`Wait` effects
@@ -2511,13 +2614,16 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     /// produces one (carina#3270 source-driven apply, carina#3275
     /// saved-plan apply).
     pub fn has_mutations(&self) -> bool {
-        self.effects.iter().any(|e| e.is_mutating())
+        self.effects.iter().any(|e| e.is_mutating()) || !self.abandoned_deposed.is_empty()
     }
 
     /// Internal structural counts. Human-facing counts are available through
     /// `ClassifiedPlan`, after completed reads have left the action view.
     pub(crate) fn summary(&self) -> PlanSummary {
-        let mut summary = PlanSummary::default();
+        let mut summary = PlanSummary {
+            remove: self.standalone_abandoned_deposed_generations().count(),
+            ..Default::default()
+        };
         let deferred_summary = crate::plan_tree::deferred_summary_for_plan(self);
         let replacement_create_indices: HashSet<usize> = self
             .replace_display
@@ -3123,6 +3229,43 @@ mod tests {
         ))));
         assert!(plan.has_mutations());
         assert_eq!(plan.mutation_count(), 1);
+    }
+
+    #[test]
+    fn abandoned_generations_are_state_mutations_without_double_counting_remove() {
+        let mut plan = Plan::new();
+        let row = ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+        let old_route = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "a",
+            Some("old".to_string()),
+        );
+        let first = DeposedKey::new_unique();
+        plan.abandon_deposed_generation(old_route.clone(), first.clone());
+        plan.abandon_deposed_generation(old_route.clone(), first);
+        plan.abandon_deposed_generation(old_route, DeposedKey::new_unique());
+        assert!(plan.effects().is_empty());
+        assert!(plan.has_mutations());
+        assert_eq!(plan.mutation_count(), 2);
+        let classified = crate::classified_plan::ClassifiedPlan::for_test_plan(&plan);
+        assert!(classified.has_action_changes());
+        assert_eq!(classified.summary().remove, 2);
+        assert_eq!(classified.summary().delete, 0);
+
+        plan.add(Effect::Remove { id: row.clone() });
+        assert!(plan.has_mutations());
+        assert_eq!(plan.mutation_count(), 1);
+        assert_eq!(plan.abandoned_deposed_generations_for_row(&row).count(), 2);
+        let classified = crate::classified_plan::ClassifiedPlan::for_test_plan(&plan);
+        assert!(classified.has_action_changes());
+        assert_eq!(classified.summary().remove, 1);
+        assert_eq!(
+            classified
+                .standalone_abandoned_deposed_generations()
+                .count(),
+            0
+        );
     }
 
     #[test]

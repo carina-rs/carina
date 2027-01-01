@@ -2,6 +2,94 @@
 use super::*;
 use crate::classified_plan::PlanAction;
 
+#[test]
+fn outside_removal_uses_protected_history_instead_of_raw_comparison_values() {
+    use crate::explicit::{ExplicitFieldsView, build_from_value};
+    use crate::resource::{ExpandedResource, ExpandedValue, ResolvedResource, SnapshotState};
+    use crate::schema::{
+        PatternAttributeSchema, PatternAttributeType as AT, PatternResourceSchema,
+    };
+
+    let text = |value: &str| ExpandedValue::Concrete(ConcreteValue::String(value.into()));
+    let tags = |entries: Vec<(&str, ExpandedValue)>| {
+        ExpandedValue::Concrete(ConcreteValue::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        ))
+    };
+    let desired: ExpandedResource = ExpandedResource::with_provider("mock", "test.Item", "e", None)
+        .with_attribute("tags", tags(vec![("a", text("2"))]));
+    let record = ExplicitFieldsView::from_desired(build_from_value(&tags(vec![(
+        "tags",
+        tags(vec![("a", text("1"))]),
+    )])));
+    let observed = SnapshotState::existing(
+        desired.id.clone(),
+        BTreeMap::from([(
+            "tags".into(),
+            tags(vec![("a", text("1")), ("outside", text("PRIVATE_HISTORY"))]).to_snapshot(),
+        )]),
+    );
+    let authority = IndexMap::from([(
+        "tags".into(),
+        tags(vec![("outside", text("PRIVATE_HISTORY").into_secret())]),
+    )]);
+    let observation = crate::value::ProtectedObservation::from_authority(
+        &observed,
+        Some(&crate::value::SecretProtection::attributes(&authority)),
+        None,
+    );
+    let id = desired.id.clone();
+    let mut plan: Plan = Plan::new();
+    plan.add(Effect::Update {
+        identifier: crate::effect::fixture_applied_identifier("e"),
+        from: Box::new(observed),
+        to: ResolvedResource::new(desired.with_dependency_phase(())),
+        changed_attributes: vec!["tags".into()],
+    });
+    let mut history = HistoricalDisplayAttributes::for_test_plan(&plan);
+    history.set_update_from_observation(&observation);
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.Item")
+            .attribute(PatternAttributeSchema::optional("tags", AT::map(AT::string())).build())
+            .validate()
+            .unwrap(),
+    );
+    let (schemas, provider) =
+        crate::provider::comparison_fixture_for_test(&schemas, std::iter::once(&id));
+    let rows = build_detail_rows_by_instance(
+        &plan.effects()[0],
+        Some(&schemas),
+        DetailLevel::Full,
+        &history,
+        Some(&HashMap::from([(id, record)])),
+        &provider,
+        DetailComparisons::Planning(&crate::references::prepare_empty_for_tests()),
+    )
+    .unwrap();
+    let DetailRow::MapDiff { entries, .. } = &rows[0] else {
+        panic!("{rows:?}")
+    };
+    let removed = entries
+        .iter()
+        .find(
+            |entry| matches!(entry, MapDiffEntryIR::Removed { key, .. } if key.raw() == "outside"),
+        )
+        .unwrap();
+    let MapDiffEntryIR::Removed {
+        value, annotation, ..
+    } = removed
+    else {
+        unreachable!()
+    };
+    assert_eq!(value.plain(), "(secret)");
+    assert_eq!(annotation.as_deref(), Some("# not managed by Carina"));
+}
+
 fn classified_update_rows_match_execution_plan(prepared: bool) {
     use crate::classified_plan::ClassifiedPlan;
     use crate::resource::{ExpandedResource, ExpandedValue, ResolvedResource, SnapshotState};
