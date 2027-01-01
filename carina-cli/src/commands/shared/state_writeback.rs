@@ -723,11 +723,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         self.removals
             .persist(state, writer, &self.sorted_resources, &self.schemas, cancel)
             .await?;
-        super::effect_execution::execute_state_only_effects(
-            color_mode,
-            self.plan.effects(),
-            &self.removals,
-        )
+        super::effect_execution::execute_state_only_effects(color_mode, &self.plan, &self.removals)
     }
 
     #[cfg(test)]
@@ -2973,12 +2969,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         if writeback.failed_rows.contains(planned.id.as_inner()) {
             continue;
         }
-        state.remove_deposed_generation(
-            &planned.id.provider,
-            &planned.id.resource_type,
-            planned.id.identity_str(),
-            &planned.key,
-        );
+        remove_deposed_generation_and_empty_row(&mut state, &planned.id, &planned.key);
     }
 
     #[allow(clippy::iter_over_hash_type)]
@@ -3115,6 +3106,26 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     }
 }
 
+/// Retire one old generation, then discard its address metadata only when no
+/// current instance or old generation remains.
+pub(crate) fn remove_deposed_generation_and_empty_row(
+    state: &mut StateFile,
+    id: &ResolvedResourceId,
+    key: &DeposedKey,
+) {
+    state.remove_deposed_generation(&id.provider, &id.resource_type, id.identity_str(), key);
+    if state
+        .find_resource(&id.provider, &id.resource_type, id.identity_str())
+        .is_some_and(|row| matches!(row.current(), CurrentInstance::None) && row.deposed.is_empty())
+    {
+        state.clear_current_instance_preserving_address_metadata(
+            &id.provider,
+            &id.resource_type,
+            id.identity_str(),
+        );
+    }
+}
+
 fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result<(), AppError> {
     let row_provider_instance = planned.instance.provider_instance.clone();
     state.upsert_deposed_generation(
@@ -3215,12 +3226,7 @@ pub(crate) fn apply_destroy_to_state(
                 );
             }
             EffectGeneration::Deposed(key) => {
-                state.remove_deposed_generation(
-                    &destroyed.id.provider,
-                    &destroyed.id.resource_type,
-                    destroyed.id.identity_str(),
-                    key,
-                );
+                remove_deposed_generation_and_empty_row(state, &destroyed.id, key);
             }
         }
     }
@@ -3781,7 +3787,7 @@ mod apply_state_save_tests {
         assert!(
             super::super::effect_execution::execute_state_only_effects(
                 crate::output_style::ColorMode::Plain,
-                plan.effects(),
+                &plan,
                 &no_evidence(),
             )
             .is_err()
@@ -3807,7 +3813,7 @@ mod apply_state_save_tests {
         assert_eq!(
             super::super::effect_execution::execute_state_only_effects(
                 crate::output_style::ColorMode::Plain,
-                plan.effects(),
+                &plan,
                 &removals,
             )
             .unwrap(),

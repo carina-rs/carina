@@ -859,7 +859,7 @@ pub fn format_destroy_plan_with_delete_instances<D: HistoricalDisplaySource + ?S
     let plan = &classified;
     let mut out = String::new();
 
-    if plan.actions().is_empty() {
+    if !plan.has_action_changes() {
         return Ok(out);
     }
 
@@ -1200,8 +1200,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                 let abandoned: Vec<_> = self
                     .display
                     .plan()
-                    .abandoned_deposed_generations()
-                    .filter(|(abandoned_id, _)| *abandoned_id == id)
+                    .abandoned_deposed_generations_for_row(id)
                     .collect();
                 if !abandoned.is_empty() {
                     let attr_prefix = if indent == 0 {
@@ -1214,7 +1213,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
                         };
                         format!("{}{}{}", base_indent, continuation, SPACE_CONTINUATION)
                     };
-                    for (_, key) in abandoned {
+                    for key in abandoned {
                         writeln!(
                             self.out,
                             "{}abandon deposed generation `{}`",
@@ -1800,6 +1799,18 @@ fn format_plan_tree<'a, S: Clone>(
     }
 
     let effected_ids: HashSet<_> = effects.iter().map(PlanAction::resource_id).collect();
+    for (id, key) in plan.standalone_abandoned_deposed_generations() {
+        writeln!(
+            ctx.out,
+            "{}{} {} {} {}",
+            LEFT_MARGIN,
+            "~".yellow(color_mode).bold(color_mode),
+            id.display_type().cyan(color_mode).bold(color_mode),
+            id.identity_str().yellow(color_mode).bold(color_mode),
+            carina_core::plan_tree::abandoned_deposed_note(key).dimmed(color_mode),
+        )
+        .unwrap();
+    }
     for summary in plan
         .ignored_change_summaries()
         .iter()

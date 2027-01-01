@@ -223,6 +223,65 @@ fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     .expect("display fixture must have an initialized provider route")
 }
 
+#[test]
+fn forgotten_generation_displays_as_state_cleanup_at_every_detail_level() {
+    let mut plan = Plan::new();
+    let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+    let key = carina_core::resource::DeposedKey::new_unique();
+    plan.abandon_deposed_generation(id.clone(), key.clone());
+    for covered in [false, true] {
+        if covered {
+            plan.add(Effect::Remove { id: id.clone() });
+        }
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &crate::plan_summary::resolved_deferred_for_for_test([]),
+            &[],
+        );
+        for detail in [DetailLevel::Full, DetailLevel::None] {
+            let text = format_plan_for_test(
+                crate::output_style::ColorMode::Plain,
+                &plan,
+                &summary,
+                detail,
+                &HashMap::new(),
+                None,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            assert!(text.contains("1 to remove from state"), "{text}");
+            assert!(text.contains("0 to destroy"), "{text}");
+            if covered {
+                assert!(
+                    text.contains(&format!("abandon deposed generation `{key}`")),
+                    "{text}"
+                );
+                assert!(!text.contains("another resource manages"), "{text}");
+                assert!(
+                    !text.contains(
+                        "the same object is recorded as the current object of another resource"
+                    ),
+                    "{text}"
+                );
+            } else {
+                assert!(
+                    text.contains(&format!(
+                        "~ mock.test.resource a {}",
+                        carina_core::plan_tree::abandoned_deposed_note(&key)
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("(remove from state; the same object is recorded as the current object of another resource)"),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
 fn for_value_access(fields: &[&str]) -> Value<LoopSlot> {
     fields.iter().fold(
         Value::Deferred(DeferredValue::Placeholder(LoopSlot::Value)),

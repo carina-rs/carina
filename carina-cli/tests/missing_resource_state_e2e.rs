@@ -176,7 +176,7 @@ fn destroy_missing_row_summary_reports_retirements() {
 }
 
 #[test]
-fn destroy_explicit_only_removed_output_stays_identical() {
+fn destroy_explicit_only_removed_output_counts_the_removed_row() {
     let s = Scenario::new("single");
     s.configure("orphan");
     fs::write(
@@ -197,13 +197,13 @@ fn destroy_explicit_only_removed_output_stays_identical() {
                 "Acquiring state lock...\n  ✓ Lock acquired\nUsing mock provider\n",
                 "Refreshing state...\n\nDestroy Plan:\n\n",
                 "  ~ mock.test.resource r (remove from state)\n\n",
-                "Plan: 0 to destroy.\n\nRemoved 1 resource(s) from state.\n\n",
+                "Plan: 0 to destroy, 1 to remove from state.\n\nRemoved 1 resource(s) from state.\n\n",
                 "Saving state...\n  ✓ State saved (serial: {})\n\n",
-                "Destroy complete! 0 resources destroyed.\n  ✓ Lock released\n",
+                "Destroy complete! 0 resources destroyed, 1 removed from state.\n  ✓ Lock released\n",
             ),
             s.state()["serial"],
         ),
-        "explicit-only destroy must preserve main's output: {rendered}"
+        "explicit-only destroy must count its displayed removal: {rendered}"
     );
     s.assert_retired();
     s.assert_no_delete();

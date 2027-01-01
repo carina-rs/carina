@@ -3542,6 +3542,7 @@ async fn run_apply_from_plan_locked_owned(
             )));
         }
     }
+    inspected_plan.validate_locked_objects(state_file.as_ref(), apply_target)?;
 
     let (inspected_plan, name_override_cleanup) =
         inspected_plan.admit_names(state_file.as_ref())?;

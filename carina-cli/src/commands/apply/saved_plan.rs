@@ -217,6 +217,25 @@ impl carina_core::name_override::AuthoredNameInputs for ProviderBoundPlanFile {
 }
 
 impl ProviderBoundPlanFile {
+    pub(super) fn validate_locked_objects(
+        &self,
+        state: Option<&StateFile>,
+        apply_target: ApplyTarget<'_>,
+    ) -> Result<(), AppError> {
+        let plan = match self {
+            Self::Verified { plan, .. } => &plan.plan_file.plan,
+            Self::NeedsSecretVerification { plan, .. } => &plan.plan_file.plan,
+        };
+        carina_core::planning_state::validate_saved_plan_objects(
+            plan,
+            &state.map(StateFile::planning_rows).unwrap_or_default(),
+        )
+        .map_err(|source| AppError::SavedPlanObjectsChanged {
+            source: Box::new(source),
+            replan_command: apply_target.replan_command().to_string(),
+        })
+    }
+
     pub(super) fn verified(plan: VerifiedPlanFile, providers: CompleteProviderLoad) -> Self {
         Self::Verified { plan, providers }
     }

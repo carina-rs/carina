@@ -908,13 +908,13 @@ fn render_node(out: &mut String, node: &GraphNode, rect: &NodeRect, render_style
         .unwrap();
         cursor += 17.0;
     }
-    if let Some(note) = &node.note {
+    for note in super::layout::graph_node_note_lines(node) {
         writeln!(
             out,
             r#"      <text{} x="{text_x:.1}" y="{cursor:.1}" font-size="10.5" fill="{}">{}</text>"#,
             render_style.class("fill-muted"),
             palette.muted_text,
-            escape(&truncate(note, MAX_TYPE_CHARS))
+            escape(&truncate(&note, MAX_TYPE_CHARS))
         )
         .unwrap();
         cursor += 17.0;

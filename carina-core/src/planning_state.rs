@@ -15,6 +15,29 @@ use crate::state_row_configuration::{StateRowAddress, StateRowConfiguration};
 use indexmap::IndexSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod import_objects;
+pub(crate) use import_objects::validate_plan_import_objects;
+
+/// Identity of a provider object, independent of its resource address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProviderObject {
+    provider: String,
+    resource_type: String,
+    provider_instance: Option<String>,
+    identifier: AppliedIdentifier,
+}
+
+impl ProviderObject {
+    fn from_recorded(id: &ResolvedResourceId, identifier: AppliedIdentifier) -> Self {
+        Self {
+            provider: id.provider.clone(),
+            resource_type: id.resource_type.clone(),
+            provider_instance: id.provider_instance.clone(),
+            identifier,
+        }
+    }
+}
+
 /// Immutable projection of a persisted resource row, including all old generations.
 #[derive(Debug, Clone)]
 pub struct PlanningStateRow {
@@ -22,6 +45,7 @@ pub struct PlanningStateRow {
     identifier: Option<AppliedIdentifier>,
     persisted_identifier: Option<AppliedIdentifier>,
     current_kind: PlanningCurrentKind,
+    persisted_current_kind: PlanningCurrentKind,
     binding: Option<AbsoluteBindingAddress>,
     directives: PersistedDirectives,
     dependency_bindings: StateDestroyDependencies,
@@ -114,6 +138,7 @@ impl PlanningStateRow {
             persisted_identifier: identifier.clone(),
             identifier,
             current_kind,
+            persisted_current_kind: current_kind,
             binding,
             directives,
             dependency_bindings,
@@ -226,15 +251,11 @@ impl DestroyPlan {
             .map(|permit| StateRowAddress::from_resolved(permit.as_resolved().clone()))
             .collect::<HashSet<_>>();
         let kept_targets = configuration.kept_targets(&destroyed_ids, rows);
-        let (effects, errors) = destroy_delete_effects(&targets, current, rows, configuration);
-        if !errors.is_empty() {
-            return Err(DestroyPlanError::State(errors));
+        let plan = destroy_delete_effects(&targets, current, rows, configuration);
+        if plan.has_errors() {
+            return Err(DestroyPlanError::State(plan.errors().to_vec()));
         }
-        let aliases = configuration.wait_aliases(&effects);
-        let mut plan = Plan::new();
-        for effect in effects {
-            plan.add(effect);
-        }
+        let aliases = configuration.wait_aliases(plan.effects());
         Ok(Self {
             admitted: plan.admit(schemas)?,
             aliases,
@@ -256,7 +277,8 @@ pub fn build_destroy_delete_effects(
     rows: &PlanningStateRows,
     configuration: &StateRowConfiguration,
 ) -> (Vec<Effect>, Vec<PlanError>) {
-    destroy_delete_effects(targets, managed_current, rows, configuration)
+    let plan = destroy_delete_effects(targets, managed_current, rows, configuration);
+    (plan.effects().to_vec(), plan.errors().to_vec())
 }
 
 fn destroy_delete_effects(
@@ -264,8 +286,8 @@ fn destroy_delete_effects(
     managed_current: &HashMap<ResourceId, Current>,
     rows: &PlanningStateRows,
     configuration: &StateRowConfiguration,
-) -> (Vec<Effect>, Vec<PlanError>) {
-    let mut delete_effects = Vec::with_capacity(targets.0.len());
+) -> Plan {
+    let mut plan = Plan::new();
     let mut errors = Vec::new();
     for target in &targets.0 {
         let id = target.as_resolved().as_inner();
@@ -320,64 +342,281 @@ fn destroy_delete_effects(
                 continue;
             }
         };
-        delete_effects.push(configuration.delete_effect(target, row, identifier));
+        plan.add(configuration.delete_effect(target, row, identifier));
     }
-    for row in rows.iter() {
-        let (effects, row_errors) = deposed_delete_effects_for_row(row, &[]);
-        delete_effects.extend(effects.iter().map(|old| old.to_delete_effect()));
-        errors.extend(row_errors);
+    for error in errors {
+        plan.add_error(error);
     }
-    (delete_effects, errors)
+    add_deposed_rows(&mut plan, rows, &[]);
+    plan
 }
 
-pub fn deposed_delete_effects_for_row(
-    row: &PlanningStateRow,
+#[derive(Debug, Default)]
+pub struct DeposedPlanWork {
+    pub deletes: Vec<crate::effect::DeferredReplaceDelete>,
+    pub forgotten: Vec<(ResolvedResourceId, DeposedKey)>,
+    pub errors: Vec<PlanError>,
+}
+
+impl PlanningStateRow {
+    fn current_object(&self) -> Option<ProviderObject> {
+        (self.persisted_current_kind == PlanningCurrentKind::Applied)
+            .then(|| self.persisted_identifier.clone())
+            .flatten()
+            .map(|identifier| ProviderObject::from_recorded(&self.id, identifier))
+    }
+}
+
+pub fn classify_deposed_generations(
+    rows: &PlanningStateRows,
     moved_pairs: &[MoveEdge],
-) -> (Vec<crate::effect::DeferredReplaceDelete>, Vec<PlanError>) {
-    let mut effects = Vec::with_capacity(row.deposed.len());
-    let mut errors = Vec::new();
-    let row_id = row.id.clone();
-    let blocked_by_current_resume = if row.current_kind == PlanningCurrentKind::CreateInFlight {
-        std::iter::once(
-            moved_pairs
-                .iter()
-                .find_map(|edge| (edge.from() == &row_id).then(|| edge.to().clone()))
-                .unwrap_or_else(|| row_id.clone()),
-        )
-        .collect()
-    } else {
-        ResolvedDependencies::default()
-    };
-    for deposed in &row.deposed {
-        let id = ResolvedResourceId::with_provider_identity(
-            row.id.provider.clone(),
-            row.id.resource_type.clone(),
-            row.id.identity().clone(),
-            deposed.provider_instance.clone(),
-        );
-        match PlanError::require_deposed_provider_identifier(
-            id.as_inner(),
-            &deposed.key,
-            deposed.identifier.as_str(),
-            row.persisted_identifier
-                .as_ref()
-                .map(AppliedIdentifier::as_str),
-        ) {
-            Ok(identifier) => effects.push(crate::effect::DeferredReplaceDelete {
-                id,
-                identifier,
-                generation: EffectGeneration::Deposed(deposed.key.clone()),
-                directives: Default::default(),
-                binding: row.binding.clone(),
-                dependencies: deposed.dependency_bindings.clone().into(),
-                explicit_dependencies: ResolvedDependencies::default(),
-                blocked_by_updates: blocked_by_current_resume.clone(),
-                previous_attributes: deposed.attributes.clone(),
-            }),
-            Err(error) => errors.push(*error),
+) -> DeposedPlanWork {
+    let current_objects: HashSet<_> = rows
+        .iter()
+        .filter_map(PlanningStateRow::current_object)
+        .collect();
+    let mut work = DeposedPlanWork::default();
+    for row in rows.iter() {
+        let row_id = row.id.clone();
+        let blocked_by_current_resume = if row.current_kind == PlanningCurrentKind::CreateInFlight {
+            std::iter::once(
+                moved_pairs
+                    .iter()
+                    .find_map(|edge| (edge.from() == &row_id).then(|| edge.to().clone()))
+                    .unwrap_or_else(|| row_id.clone()),
+            )
+            .collect()
+        } else {
+            ResolvedDependencies::default()
+        };
+        for deposed in &row.deposed {
+            let id = ResolvedResourceId::with_provider_identity(
+                row.id.provider.clone(),
+                row.id.resource_type.clone(),
+                row.id.identity().clone(),
+                deposed.provider_instance.clone(),
+            );
+            match PlanError::require_deposed_provider_identifier(
+                id.as_inner(),
+                &deposed.key,
+                deposed.identifier.as_str(),
+                row.persisted_identifier
+                    .as_ref()
+                    .map(AppliedIdentifier::as_str),
+            ) {
+                Ok(identifier)
+                    if current_objects
+                        .contains(&ProviderObject::from_recorded(&id, identifier.clone())) =>
+                {
+                    work.forgotten.push((id, deposed.key.clone()));
+                }
+                Ok(identifier) => work.deletes.push(crate::effect::DeferredReplaceDelete {
+                    id,
+                    identifier,
+                    generation: EffectGeneration::Deposed(deposed.key.clone()),
+                    directives: Default::default(),
+                    binding: row.binding.clone(),
+                    dependencies: deposed.dependency_bindings.clone().into(),
+                    explicit_dependencies: ResolvedDependencies::default(),
+                    blocked_by_updates: blocked_by_current_resume.clone(),
+                    previous_attributes: deposed.attributes.clone(),
+                }),
+                Err(error) => work.errors.push(*error),
+            }
         }
     }
-    (effects, errors)
+    work
+}
+
+fn add_deposed_rows(plan: &mut Plan, rows: &PlanningStateRows, moved: &[MoveEdge]) {
+    let DeposedPlanWork {
+        deletes,
+        forgotten,
+        errors,
+    } = classify_deposed_generations(rows, moved);
+    for effect in deletes {
+        plan.add_delete(effect);
+    }
+    for (id, key) in forgotten {
+        plan.abandon_deposed_generation(id, key);
+    }
+    for error in errors {
+        plan.add_error(error);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SavedPlanObjectChange {
+    #[error("The saved plan imports into {target} the object of {owner}, which it also deletes")]
+    ImportObjectDeleted {
+        target: Box<ResourceId>,
+        owner: Box<ResolvedResourceId>,
+    },
+    #[error(
+        "The current object recorded for {id} has identifier {}, but the saved plan deletes identifier {}",
+        crate::provider_text::quoted_provider_identifier(.recorded_identifier),
+        crate::provider_text::quoted_provider_identifier(.planned_identifier),
+    )]
+    CurrentDeleteChanged {
+        id: Box<ResolvedResourceId>,
+        planned_identifier: AppliedIdentifier,
+        recorded_identifier: AppliedIdentifier,
+    },
+    #[error(
+        "State no longer records identifier {} as the current object of {id}",
+        crate::provider_text::quoted_provider_identifier(.identifier),
+    )]
+    CurrentDeleteUnrecorded {
+        id: Box<ResolvedResourceId>,
+        identifier: AppliedIdentifier,
+    },
+    #[error(
+        "The deposed generation `{key}` of {id} (identifier {}) is no longer recorded with the planned identifier and provider instance",
+        crate::provider_text::quoted_provider_identifier(.identifier),
+    )]
+    DeposedDeleteChanged {
+        id: Box<ResolvedResourceId>,
+        key: DeposedKey,
+        identifier: AppliedIdentifier,
+    },
+    #[error(
+        "The object of {id} (identifier {}) is now managed by {owner}",
+        crate::provider_text::quoted_provider_identifier(.identifier),
+    )]
+    DeleteOwned {
+        id: Box<ResolvedResourceId>,
+        identifier: AppliedIdentifier,
+        owner: Box<ResolvedResourceId>,
+    },
+    #[error("The forgotten deposed generation `{key}` of {id} is no longer recorded as planned")]
+    ForgottenGenerationChanged {
+        id: Box<ResolvedResourceId>,
+        key: DeposedKey,
+    },
+    #[error(
+        "The deposed generation `{key}` of {id} (identifier {}) no longer has a current owner; forgetting it would lose the last record of the object",
+        crate::provider_text::quoted_provider_identifier(.identifier),
+    )]
+    ForgottenOwnerGone {
+        id: Box<ResolvedResourceId>,
+        key: DeposedKey,
+        identifier: AppliedIdentifier,
+    },
+}
+
+/// Check saved delete and forget decisions against the original locked rows.
+pub fn validate_saved_plan_objects(
+    plan: &crate::plan::UnresolvedSavedPlan,
+    rows: &PlanningStateRows,
+) -> Result<(), SavedPlanObjectChange> {
+    if let Some(error) = import_objects::saved_import_delete_errors(plan)
+        .into_iter()
+        .next()
+    {
+        let crate::plan::PlanErrorKind::ImportObjectDeleted { owner, .. } = error.kind else {
+            unreachable!("the object comparison emits only import/delete conflicts")
+        };
+        return Err(SavedPlanObjectChange::ImportObjectDeleted {
+            target: Box::new(error.resource_id),
+            owner,
+        });
+    }
+
+    let owners: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.current_object().map(|object| (row, object)))
+        .collect();
+    let recorded_generation = |id: &ResolvedResourceId, key: &DeposedKey| {
+        rows.iter()
+            .filter(|row| crate::replacement::same_state_row(&row.id, id))
+            .flat_map(|row| &row.deposed)
+            .find(|old| &old.key == key)
+    };
+    for delete in import_objects::plan_deletes(
+        plan.effects()
+            .iter()
+            .map(import_objects::ObjectEffect::Saved),
+    ) {
+        let object = ProviderObject::from_recorded(delete.id, delete.identifier.clone());
+        let move_source = plan
+            .effects()
+            .iter()
+            .flat_map(|effect| effect.move_authorities())
+            .find(|authority| authority.to() == delete.id.as_inner())
+            .map(|authority| ResolvedResourceId::new(authority.from().clone()));
+        let mut own_currents = owners.iter().filter(|(row, _)| {
+            crate::replacement::same_state_row(&row.id, delete.id)
+                || move_source
+                    .as_ref()
+                    .is_some_and(|source| crate::replacement::same_state_row(&row.id, source))
+        });
+        // If a live apply populated both the source and destination of a move,
+        // neither row may hide a different current object in the other one.
+        let recorded_current = own_currents
+            .clone()
+            .find(|(_, current)| current != &object)
+            .or_else(|| own_currents.next());
+        let owner = owners.iter().find(|(_, current)| current == &object);
+        match (delete.generation, recorded_current, owner) {
+            (EffectGeneration::Current, Some((row, current)), _) if current != &object => {
+                Err(SavedPlanObjectChange::CurrentDeleteChanged {
+                    id: Box::new(row.id.clone()),
+                    planned_identifier: delete.identifier.clone(),
+                    recorded_identifier: current.identifier.clone(),
+                })
+            }
+            (EffectGeneration::Current, Some(_), _) => Ok(()),
+            (EffectGeneration::Deposed(key), _, _)
+                if !recorded_generation(delete.id, key).is_some_and(|old| {
+                    old.identifier == delete.identifier.as_str()
+                        && old.provider_instance == delete.id.provider_instance
+                }) =>
+            {
+                Err(SavedPlanObjectChange::DeposedDeleteChanged {
+                    id: Box::new(delete.id.clone()),
+                    key: key.clone(),
+                    identifier: delete.identifier.clone(),
+                })
+            }
+            (_, _, Some((owner, _))) => Err(SavedPlanObjectChange::DeleteOwned {
+                id: Box::new(delete.id.clone()),
+                identifier: delete.identifier.clone(),
+                owner: Box::new(owner.id.clone()),
+            }),
+            (EffectGeneration::Current, None, None) => {
+                Err(SavedPlanObjectChange::CurrentDeleteUnrecorded {
+                    id: Box::new(delete.id.clone()),
+                    identifier: delete.identifier.clone(),
+                })
+            }
+            (EffectGeneration::Deposed(_), _, None) => Ok(()),
+        }?;
+    }
+    for (id, key) in plan.abandoned_deposed_generations() {
+        let old = recorded_generation(id, key).ok_or_else(|| {
+            SavedPlanObjectChange::ForgottenGenerationChanged {
+                id: Box::new(id.clone()),
+                key: key.clone(),
+            }
+        })?;
+        if old.provider_instance != id.provider_instance {
+            return Err(SavedPlanObjectChange::ForgottenGenerationChanged {
+                id: Box::new(id.clone()),
+                key: key.clone(),
+            });
+        }
+        if let Ok(identifier) = AppliedIdentifier::new(old.identifier.as_str()) {
+            let object = ProviderObject::from_recorded(id, identifier.clone());
+            if !owners.iter().any(|(_, current)| current == &object) {
+                return Err(SavedPlanObjectChange::ForgottenOwnerGone {
+                    id: Box::new(id.clone()),
+                    key: key.clone(),
+                    identifier,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 mod sealed {
@@ -450,15 +689,7 @@ impl StatePlanEdits for PlanFinalization<'_> {
         self.plan.abandon_deposed_generation(id, key);
     }
     fn add_deposed_rows(&mut self, rows: &PlanningStateRows, moved: &[MoveEdge]) {
-        for row in rows.iter() {
-            let (effects, errors) = deposed_delete_effects_for_row(row, moved);
-            for effect in effects {
-                self.plan.add_delete(effect);
-            }
-            for error in errors {
-                self.plan.add_error(error);
-            }
-        }
+        add_deposed_rows(self.plan, rows, moved);
     }
 }
 
@@ -483,17 +714,13 @@ impl StatePlanEdits for Plan {
         self.abandon_deposed_generation(id, key);
     }
     fn add_deposed_rows(&mut self, rows: &PlanningStateRows, moved: &[MoveEdge]) {
-        for row in rows.iter() {
-            let (effects, errors) = deposed_delete_effects_for_row(row, moved);
-            for effect in effects {
-                self.add_delete(effect);
-            }
-            for error in errors {
-                self.add_error(error);
-            }
-        }
+        add_deposed_rows(self, rows, moved);
     }
 }
+
+#[cfg(test)]
+#[path = "planning_state/object_tests.rs"]
+mod object_tests;
 
 #[cfg(test)]
 mod tests {
@@ -507,6 +734,7 @@ mod tests {
             identifier: Some(AppliedIdentifier::new("persisted-id").unwrap()),
             persisted_identifier: Some(AppliedIdentifier::new("persisted-id").unwrap()),
             current_kind: PlanningCurrentKind::Applied,
+            persisted_current_kind: PlanningCurrentKind::Applied,
             binding: resource.binding.clone(),
             directives: Default::default(),
             dependency_bindings: Default::default(),

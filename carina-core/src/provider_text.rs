@@ -1530,6 +1530,14 @@ impl DiagnosticText {
     }
 }
 
+pub(crate) fn quoted_provider_identifier(
+    identifier: &crate::provider::AppliedIdentifier,
+) -> DiagnosticText {
+    let mut text = DiagnosticTextBuilder::default();
+    text.push_quoted_str(identifier.as_str(), DiagnosticQuote::Single);
+    text.finish()
+}
+
 /// Incremental form of the same sanitizer, retaining only a bounded prefix.
 /// The final marker includes bytes omitted across every supplied chunk.
 #[derive(Default)]

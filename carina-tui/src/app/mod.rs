@@ -295,6 +295,25 @@ impl App {
             })
             .collect();
 
+        for (id, key) in plan.standalone_abandoned_deposed_generations() {
+            let name_part = format!(
+                "{} {}",
+                id.identity_str(),
+                carina_core::plan_tree::abandoned_deposed_note(key)
+            );
+            nodes.push(TreeNode {
+                effect_label: format!("{} {name_part}", id.display_type()),
+                resource_type: id.display_type(),
+                name_part,
+                symbol: "~".to_string(),
+                kind: EffectKind::Update,
+                detail_rows: Vec::new(),
+                children: Vec::new(),
+                depth: 0,
+                parent: None,
+            });
+        }
+
         if show_completed_reads && !plan.completed_reads().is_empty() {
             let header = nodes.len();
             let children = (header + 1..header + 1 + plan.completed_reads().len()).collect();
@@ -929,13 +948,11 @@ fn effect_to_node<S: Clone, V: carina_core::resource::PlanValueKind>(
     let plan = display.plan();
     let effect = &display.actions()[index];
     if let PlanAction::Remove { id } = effect {
-        detail_rows.extend(
-            plan.abandoned_deposed_generations()
-                .filter(|(abandoned_id, _)| *abandoned_id == id)
-                .map(|(_, key)| DetailRow::Text {
-                    text: format!("abandon deposed generation `{key}`"),
-                }),
-        );
+        detail_rows.extend(plan.abandoned_deposed_generations_for_row(id).map(|key| {
+            DetailRow::Text {
+                text: format!("abandon deposed generation `{key}`"),
+            }
+        }));
     }
 
     Ok(match effect {
