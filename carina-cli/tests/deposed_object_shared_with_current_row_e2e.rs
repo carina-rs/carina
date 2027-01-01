@@ -413,3 +413,118 @@ fn p_destroy_deletes_last_unowned_old_generation_and_prunes_row_with_address_met
     project.assert_object(&x, false);
     assert!(rows(&project.state()).is_empty());
 }
+
+fn assert_unrecorded_z_delete(text: &str, identifier: &str) {
+    for expected in [
+        "Saved plan objects changed. Nothing was changed.",
+        "no longer recorded in state",
+        "carina plan",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+    }
+    for expected in ["mock.test.resource.z", identifier] {
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn q_stale_saved_current_delete_rejects_an_object_removed_from_state() {
+    let project = Project::applied("let z = mock.test.resource { name = 'z' }\n");
+    let x = identifier(row(&project.state(), "z")).to_owned();
+    project.write("main.crn", "");
+    let (text, _) = project.save_plan();
+    assert!(
+        text.contains("- mock.test.resource z") && text.contains("1 to destroy"),
+        "{text}"
+    );
+
+    project.write("rec.crn", "removed { from = mock.test.resource 'z' }\n");
+    project.clear_operations();
+    project.ok(APPLY);
+    project.assert_no_deletes();
+    project.assert_object(&x, true);
+    assert!(find_row(&project.state(), "z").is_none());
+
+    let text = project.assert_stale_plan_rejected(&x);
+    assert_unrecorded_z_delete(&text, &x);
+}
+
+#[test]
+fn r_partly_applied_saved_delete_requires_a_new_plan_before_retry() {
+    let project = Project::applied(
+        "let a = mock.test.resource { name = 'a' }\n\
+         let z = mock.test.resource { name = 'z' }\n",
+    );
+    let state = project.state();
+    let a = identifier(row(&state, "a")).to_owned();
+    let z = identifier(row(&state, "z")).to_owned();
+    project.write(
+        "main.crn",
+        "let a = mock.test.resource { name = 'a' }\n\
+         let q = mock.test.resource { name = 'q' }\n",
+    );
+    let (text, _) = project.save_plan();
+    assert!(
+        text.contains("1 to add") && text.contains("1 to destroy"),
+        "{text}"
+    );
+    project.clear_operations();
+    let text = project.run(
+        APPLY_PLAN,
+        &[("CARINA_MOCK_CREATE_FAIL_FOR", "test.resource.q")],
+        false,
+    );
+    assert!(
+        text.contains("CARINA_MOCK_CREATE_FAIL_FOR requested create failure for test.resource.q"),
+        "{text}"
+    );
+    assert!(
+        project
+            .writes()
+            .iter()
+            .any(|op| op == "delete test.resource.z"),
+        "{text}"
+    );
+    project.assert_object(&z, false);
+    project.assert_object(&a, true);
+    assert!(find_row(&project.state(), "z").is_none());
+
+    let text = project.assert_stale_plan_rejected(&a);
+    assert_unrecorded_z_delete(&text, &z);
+
+    project.save_plan();
+    project.clear_operations();
+    project.ok(APPLY_PLAN);
+    assert_eq!(project.writes(), ["create test.resource.q"]);
+    let state = project.state();
+    assert_eq!(identifier(row(&state, "a")), a);
+    assert_eq!(rows(&state).len(), 2, "{state:#}");
+    assert!(find_row(&state, "z").is_none());
+    project.assert_object(&a, true);
+    project.assert_object(identifier(row(&state, "q")), true);
+    project.assert_object(&z, false);
+    project.assert_converged();
+}
+
+#[test]
+fn s_stale_saved_replacement_rejects_an_object_removed_from_state() {
+    let project = Project::applied("let z = mock.test.resource { name = 'z' }\n");
+    let x = identifier(row(&project.state(), "z")).to_owned();
+    let replacement = "let z = mock.test.resource { name = 'z2' }\n";
+    project.write("main.crn", replacement);
+    let (_, plan) = project.save_plan();
+    assert_eq!(plan.plan.replacement_intents().count(), 1);
+
+    project.write("main.crn", "");
+    project.write("rec.crn", "removed { from = mock.test.resource 'z' }\n");
+    project.clear_operations();
+    project.ok(APPLY);
+    project.assert_no_deletes();
+    project.assert_object(&x, true);
+    assert!(find_row(&project.state(), "z").is_none());
+    project.write("main.crn", replacement);
+    project.write("rec.crn", "");
+
+    let text = project.assert_stale_plan_rejected(&x);
+    assert_unrecorded_z_delete(&text, &x);
+}

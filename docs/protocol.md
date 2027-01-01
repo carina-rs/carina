@@ -1384,12 +1384,15 @@ provider instance and identifier are equal. The plan records the generation with
 the existing abandoned-generation entry and shows it as removed from state.
 
 Before a saved plan is applied, its deletes and forgotten generations are
-compared with the locked state. Apply stops before any provider call when a
-deposed generation to delete or forget is no longer recorded, when the row of a
-current object to delete (or the source row of its move) now records a
-different current object, when another row now holds an object to delete, when a generation to forget has no row left that
-holds its object, or when the plan imports an object that it also deletes. The
-plan must then be created again. Saved-plan and state formats are unchanged.
+compared with the locked state. Apply stops before any provider call unless the
+row of each object to delete (or the source row of its move) still records that
+object. It also stops when a deposed generation to delete or forget is no longer
+recorded, when another row now holds a deposed object to delete, when a
+generation to forget has no row left that holds its object, or when the plan
+imports an object that it also deletes. The plan must then be created again.
+This includes a saved plan that was already applied in part: once one of its
+deletes has succeeded, the same plan is refused. Saved-plan and state formats
+are unchanged.
 
 The only legitimate persisted managed row without a current identifier is an
 empty deposed-only shell: it has no current attributes, binding, or other

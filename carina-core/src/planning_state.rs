@@ -463,6 +463,14 @@ pub enum SavedPlanObjectChange {
         recorded_identifier: AppliedIdentifier,
     },
     #[error(
+        "The object of {id} (identifier {}) is no longer recorded in state",
+        crate::provider_text::quoted_provider_identifier(.identifier),
+    )]
+    CurrentDeleteUnrecorded {
+        id: Box<ResolvedResourceId>,
+        identifier: AppliedIdentifier,
+    },
+    #[error(
         "The deposed generation `{key}` of {id} (identifier {}) is no longer recorded with the planned identifier and provider instance",
         crate::provider_text::quoted_provider_identifier(.identifier),
     )]
@@ -548,16 +556,17 @@ pub fn validate_saved_plan_objects(
             .clone()
             .find(|(_, current)| current != &object)
             .or_else(|| own_currents.next());
-        match (delete.generation, recorded_current) {
-            (EffectGeneration::Current, Some((row, current))) if current != &object => {
+        let owner = owners.iter().find(|(_, current)| current == &object);
+        match (delete.generation, recorded_current, owner) {
+            (EffectGeneration::Current, Some((row, current)), _) if current != &object => {
                 Err(SavedPlanObjectChange::CurrentDeleteChanged {
                     id: Box::new(row.id.clone()),
                     planned_identifier: delete.identifier.clone(),
                     recorded_identifier: current.identifier.clone(),
                 })
             }
-            (EffectGeneration::Current, Some(_)) => Ok(()),
-            (EffectGeneration::Deposed(key), _)
+            (EffectGeneration::Current, Some(_), _) => Ok(()),
+            (EffectGeneration::Deposed(key), _, _)
                 if !recorded_generation(delete.id, key).is_some_and(|old| {
                     old.identifier == delete.identifier.as_str()
                         && old.provider_instance == delete.id.provider_instance
@@ -569,14 +578,18 @@ pub fn validate_saved_plan_objects(
                     identifier: delete.identifier.clone(),
                 })
             }
-            _ => match owners.iter().find(|(_, current)| current == &object) {
-                Some((owner, _)) => Err(SavedPlanObjectChange::DeleteOwned {
+            (_, _, Some((owner, _))) => Err(SavedPlanObjectChange::DeleteOwned {
+                id: Box::new(delete.id.clone()),
+                identifier: delete.identifier.clone(),
+                owner: Box::new(owner.id.clone()),
+            }),
+            (EffectGeneration::Current, None, None) => {
+                Err(SavedPlanObjectChange::CurrentDeleteUnrecorded {
                     id: Box::new(delete.id.clone()),
                     identifier: delete.identifier.clone(),
-                    owner: Box::new(owner.id.clone()),
-                }),
-                None => Ok(()),
-            },
+                })
+            }
+            (EffectGeneration::Deposed(_), _, None) => Ok(()),
         }?;
     }
     for (id, key) in plan.abandoned_deposed_generations() {

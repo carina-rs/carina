@@ -430,21 +430,40 @@ fn saved_current_delete_checks_both_existing_move_rows() {
 }
 
 #[test]
-fn saved_current_delete_still_accepts_rows_without_an_applied_current_object() {
-    let mut plan = Plan::new();
-    plan.add_delete(current_delete(id("a", None)));
-    let plan = saved(plan);
-    for kind in [
-        PlanningCurrentKind::None,
-        PlanningCurrentKind::MissingIdentifier,
-        PlanningCurrentKind::CreateInFlight,
-        PlanningCurrentKind::CreateOutcomeUnknown,
+fn saved_current_delete_rejects_rows_without_an_applied_current_object() {
+    for shape in [
+        DeleteShape::Orphan,
+        DeleteShape::Replacement(false),
+        DeleteShape::Replacement(true),
+        DeleteShape::DeferredReplacement(false),
     ] {
-        validate_saved_plan_objects(
-            &plan,
-            &rows([row(id("a", None), kind, Some("replacement-object"))]),
-        )
-        .unwrap();
+        let plan = saved(deleting_plan(shape));
+        for (kind, recorded_identifier) in [
+            PlanningCurrentKind::None,
+            PlanningCurrentKind::MissingIdentifier,
+            PlanningCurrentKind::CreateInFlight,
+            PlanningCurrentKind::CreateOutcomeUnknown,
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            [None, Some("object"), Some("replacement-object")].map(|identifier| (kind, identifier))
+        })
+        .chain([(PlanningCurrentKind::Applied, None)])
+        {
+            assert!(
+                matches!(
+                    validate_saved_plan_objects(
+                        &plan,
+                        &rows([row(id("a", None), kind, recorded_identifier)]),
+                    ),
+                    Err(SavedPlanObjectChange::CurrentDeleteUnrecorded {
+                        id: missing,
+                        identifier,
+                    }) if *missing == id("a", None) && identifier.as_str() == "object"
+                ),
+                "{shape:?}, {kind:?}, {recorded_identifier:?}"
+            );
+        }
     }
 }
 
@@ -482,6 +501,10 @@ fn saved_object_change_diagnostics_escape_and_bound_provider_identifiers() {
                 id: Box::new(id("a", None)),
                 planned_identifier: AppliedIdentifier::new("planned").unwrap(),
                 recorded_identifier: identifier.clone(),
+            },
+            SavedPlanObjectChange::CurrentDeleteUnrecorded {
+                id: Box::new(id("a", None)),
+                identifier: identifier.clone(),
             },
             SavedPlanObjectChange::DeposedDeleteChanged {
                 id: Box::new(id("a", None)),
@@ -533,7 +556,7 @@ fn forgotten_generation_change_reports_only_its_row_and_key() {
 }
 
 #[test]
-fn saved_current_delete_checks_ownership_but_can_be_rerun_without_a_row() {
+fn saved_current_delete_checks_ownership_and_rejects_an_unrecorded_object() {
     let mut plan = Plan::new();
     plan.add_delete(current_delete(id("a", None)));
     let plan = saved(plan);
@@ -542,7 +565,10 @@ fn saved_current_delete_checks_ownership_but_can_be_rerun_without_a_row() {
         validate_saved_plan_objects(&plan, &rows([owner.clone()])),
         Err(SavedPlanObjectChange::DeleteOwned { .. })
     ));
-    validate_saved_plan_objects(&plan, &PlanningStateRows::default()).unwrap();
+    assert!(matches!(
+        validate_saved_plan_objects(&plan, &PlanningStateRows::default()),
+        Err(SavedPlanObjectChange::CurrentDeleteUnrecorded { .. })
+    ));
     validate_saved_plan_objects(
         &plan,
         &rows([
@@ -565,15 +591,17 @@ fn saved_current_delete_checks_ownership_but_can_be_rerun_without_a_row() {
         ),
         Err(SavedPlanObjectChange::CurrentDeleteChanged { .. })
     ));
-    validate_saved_plan_objects(
-        &plan,
-        &rows([row(
-            id("n", Some("other")),
-            PlanningCurrentKind::Applied,
-            Some("object"),
-        )]),
-    )
-    .unwrap();
+    assert!(matches!(
+        validate_saved_plan_objects(
+            &plan,
+            &rows([row(
+                id("n", Some("other")),
+                PlanningCurrentKind::Applied,
+                Some("object"),
+            )]),
+        ),
+        Err(SavedPlanObjectChange::CurrentDeleteUnrecorded { .. })
+    ));
 }
 
 #[test]
@@ -625,7 +653,15 @@ fn saved_deferred_replacement_checks_absorbed_current_and_deposed_deletes() {
         )));
         let plan = saved(plan);
         let mut state = rows([old]);
-        validate_saved_plan_objects(&plan, &state).unwrap();
+        let result = validate_saved_plan_objects(&plan, &state);
+        if deposed {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(SavedPlanObjectChange::CurrentDeleteUnrecorded { .. })
+            ));
+        }
         state.0.push(row(
             id("n", None),
             PlanningCurrentKind::Applied,
@@ -883,7 +919,15 @@ fn import_comparison_distinguishes_provider_type_instance_and_identifier() {
             add_import(&mut plan, target, string(identifier), deferred);
             validate_plan_import_objects(&mut plan);
             assert!(plan.errors().is_empty());
-            validate_saved_plan_objects(&saved(plan), &PlanningStateRows::default()).unwrap();
+            validate_saved_plan_objects(
+                &saved(plan),
+                &rows([row(
+                    id("a", None),
+                    PlanningCurrentKind::Applied,
+                    Some("object"),
+                )]),
+            )
+            .unwrap();
         }
     }
 }
@@ -900,7 +944,15 @@ fn unknown_imports_and_objects_without_a_delete_keep_the_existing_policy() {
         );
         validate_plan_import_objects(&mut unknown);
         assert!(unknown.errors().is_empty());
-        validate_saved_plan_objects(&saved(unknown), &PlanningStateRows::default()).unwrap();
+        validate_saved_plan_objects(
+            &saved(unknown),
+            &rows([row(
+                id("a", None),
+                PlanningCurrentKind::Applied,
+                Some("object"),
+            )]),
+        )
+        .unwrap();
 
         for remove in [false, true] {
             let mut plan = Plan::new();

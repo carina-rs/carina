@@ -321,7 +321,8 @@ impl Project {
         let state = self.state();
         let mock = self.json(MOCK);
         self.clear_operations();
-        let text = self.run(APPLY_PLAN, &[], false);
+        let (status, text) = self.output(APPLY_PLAN, &[]);
+        assert_eq!(status.code(), Some(1), "{text}");
         assert!(
             text.to_lowercase().contains("new plan"),
             "stale plan must ask for a new plan:\n{text}"
