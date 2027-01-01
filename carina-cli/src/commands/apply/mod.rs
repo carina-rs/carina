@@ -3791,6 +3791,11 @@ async fn run_apply_from_plan_locked_owned(
                 &executable_data_source_values,
                 &historical_display,
             )?;
+            let prev_explicit = observation_authority.observation_state().authoring_for_plan(plan);
+            let moved_origins = plan
+                .move_authorities()
+                .map(|movement| (movement.to().clone(), movement.from().clone()))
+                .collect();
             // Use the same saved binding view for the state-only fast path
             // and executor, including compositions, reads and wait aliases.
             let pre_apply_input_current = carina_core::resource::into_plan_input_current_map(
@@ -3858,8 +3863,8 @@ async fn run_apply_from_plan_locked_owned(
                     DetailLevel::Full,
                     &historical_display,
                     Some(wiring.schemas()),
-                    &HashMap::new(),
-                    None,
+                    &moved_origins,
+                    Some(&prev_explicit),
                     None,
                     &provider,
                     carina_core::detail_rows::DetailComparisons::RecordedEffects,
@@ -3907,8 +3912,8 @@ async fn run_apply_from_plan_locked_owned(
                 DetailLevel::Full,
                 &historical_display,
                 Some(wiring.schemas()),
-                &HashMap::new(),
-                None,
+                &moved_origins,
+                Some(&prev_explicit),
                 None,
                 &provider,
                 carina_core::detail_rows::DetailComparisons::RecordedEffects,

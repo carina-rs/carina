@@ -142,6 +142,51 @@ fn concrete(value: ConcreteValue) -> Value {
     Value::Concrete(value)
 }
 
+#[test]
+fn removed_map_entries_render_outside_annotations() {
+    use carina_core::value::{RenderedKey, render_fixture_value};
+
+    let plain = render_fixture_value(&concrete(ConcreteValue::String("1".into())));
+    let protected: Value = Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(concrete(ConcreteValue::String(
+            "PRIVATE".into(),
+        ))),
+    ));
+    let secret = render_fixture_value(&protected);
+    let entries = vec![
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("managed"),
+            value: plain.clone(),
+            annotation: None,
+        },
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("outside"),
+            value: plain,
+            annotation: Some("# not managed by Carina".into()),
+        },
+        MapDiffEntryIR::Removed {
+            key: RenderedKey::from_raw("protected"),
+            value: secret,
+            annotation: Some("# not managed by Carina".into()),
+        },
+    ];
+    for color in [
+        crate::output_style::ColorMode::Plain,
+        crate::output_style::ColorMode::Ansi,
+    ] {
+        let mut output = String::new();
+        render_map_diff_entries(color, &mut output, &entries, "    ");
+        assert_eq!(
+            strip_ansi(&output),
+            concat!(
+                "      - managed: '1'\n",
+                "      - outside: '1'  # not managed by Carina\n",
+                "      - protected: (secret)  # not managed by Carina\n",
+            )
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_plan_for_test<S: Clone, D: HistoricalDisplaySource<S> + ?Sized>(
     color_mode: crate::output_style::ColorMode,
