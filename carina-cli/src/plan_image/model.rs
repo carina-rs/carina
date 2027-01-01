@@ -1536,6 +1536,7 @@ mod tests {
         let readers = LiveReaders::new(
             &rows,
             std::iter::empty(),
+            [],
             &desired,
             &[],
             &RawSavedAttrs::default().lift(&schemas),

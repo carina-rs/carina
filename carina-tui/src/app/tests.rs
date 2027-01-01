@@ -119,6 +119,7 @@ fn kept_object_notice_is_rendered_without_changes() {
     let readers = LiveReaders::new(
         &rows,
         std::iter::empty(),
+        [],
         &desired,
         &[],
         &RawSavedAttrs::default().lift(&schemas),

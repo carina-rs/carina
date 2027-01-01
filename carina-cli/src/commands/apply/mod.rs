@@ -3754,6 +3754,7 @@ async fn run_apply_from_plan_locked_owned(
                     .map(|state| state.planning_rows())
                     .unwrap_or_default(),
                 actual_states.iter(),
+                removals.confirmed_missing_readers(),
                 &resolved_sorted_resources,
                 &input_sources,
                 &reader_saved_attrs,

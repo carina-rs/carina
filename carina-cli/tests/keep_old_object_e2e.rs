@@ -550,6 +550,71 @@ fn gone_ignored_reader_does_not_keep_replaced_producer() {
 }
 
 #[test]
+fn saved_plan_recreates_gone_reader_and_deletes_its_producer_objects() {
+    let (s, old) = Scenario::kept("gone reader/saved removal");
+    let (r, e) = (s.row("r"), s.row("e"));
+    let mut mock = s.json(MOCK);
+    assert!(
+        mock["states"]
+            .as_object_mut()
+            .unwrap()
+            .remove(identifier(&e))
+            .is_some()
+    );
+    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+    s.write(
+        "main.crn",
+        resource(
+            "e",
+            "e",
+            "comment = 'literal' directives { ignore_changes = [comment] }",
+        ),
+    );
+    let text = s.unchanged(SAVE, 0);
+    assert!(!text.contains("kept"), "{text}");
+    s.saved_deletes_are(&[identifier(&old), identifier(&r)]);
+    s.run(SAVED_APPLY, 0);
+    s.mutations_are(&[
+        "create test.resource.e",
+        "delete test.resource.r",
+        "delete test.resource.r",
+    ]);
+    s.objects_are(&[identifier(&s.row("e"))]);
+    assert_eq!(s.actual("e")["comment"], "literal");
+    assert_eq!(s.rows().len(), 1);
+}
+
+#[test]
+fn moved_gone_ignored_reader_does_not_use_its_producer() {
+    let s = Scenario::base("gone reader/moved");
+    let e = s.row("e");
+    let mut mock = s.json(MOCK);
+    assert!(
+        mock["states"]
+            .as_object_mut()
+            .unwrap()
+            .remove(identifier(&e))
+            .is_some()
+    );
+    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+    s.write(
+        "main.crn",
+        resource(
+            "ee",
+            "e",
+            "comment = 'literal' directives { ignore_changes = [comment] }",
+        ) + "moved { from = mock.test.resource 'e' to = mock.test.resource 'ee' }\n",
+    );
+    let text = s.unchanged(PLAN, 0);
+    assert!(!text.contains("kept"), "{text}");
+    s.run(APPLY, 0);
+    s.mutations_are(&["create test.resource.ee", "delete test.resource.r"]);
+    s.objects_are(&[identifier(&s.row("ee"))]);
+    assert_eq!(s.actual("ee")["comment"], "literal");
+    assert_eq!(s.rows().len(), 1);
+}
+
+#[test]
 fn kept_replacement_no_changes_preserves_serial() {
     // Row 32, next plan.
     let (s, r) = Scenario::kept("32/no-op");
@@ -664,6 +729,42 @@ fn same_name_replacement_reports_live_ignored_reader() {
     s.write("main.crn", configuration("r", "k2", true));
     let text = s.unchanged(PLAN, 1);
     same_name_error(&text);
+}
+
+#[test]
+fn same_name_replacement_succeeds_after_following_ignored_path_advice() {
+    let s = Scenario::base("same name/release reader first");
+    let (r, e) = (s.row("r"), s.row("e"));
+    s.write("main.crn", configuration("r", "k2", true));
+    let text = s.unchanged(PLAN, 1);
+    same_name_error(&text);
+    mentions(
+        &text,
+        &[concat!(
+            "Give the new definition another name or `name_prefix`.",
+            " To keep the name, first set the path to a value that does not come from `mock.test.resource.r`,",
+            " take it out of `ignore_changes`, and apply; then replace the resource.",
+        )],
+    );
+
+    let released_reader = resource("e", "e", "comment = 'external'");
+    s.write("main.crn", producer("r", "r", "k1", "") + &released_reader);
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.e"]);
+    assert_eq!(s.row("r")["current"], r["current"]);
+    assert_eq!(s.actual("e")["comment"], "external");
+    s.edges_are("e", &[]);
+
+    s.write("main.crn", producer("r", "r", "k2", "") + &released_reader);
+    let text = s.unchanged(PLAN, 0);
+    mentions(&text, &["1 to replace"]);
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.r", "create test.resource.r"]);
+    s.before("delete test.resource.r", "create test.resource.r");
+    s.released(&r);
+    assert_eq!(identifier(&s.row("e")), identifier(&e));
+    assert_eq!(s.actual("e")["comment"], "external");
+    s.unchanged(&["plan", ".", "--detailed-exitcode"], 0);
 }
 
 #[test]

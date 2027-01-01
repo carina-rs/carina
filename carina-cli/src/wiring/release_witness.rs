@@ -609,11 +609,14 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                 .iter()
                 .filter_map(|(id, current)| match current {
                     Current::Present(present) => Some((id, present.state())),
-                    Current::Absent(absent) => Some((id, absent.state())),
-                    Current::CreateInFlight(_)
+                    Current::Absent(_)
+                    | Current::CreateInFlight(_)
                     | Current::CreateOutcomeUnknown(_)
                     | Current::MissingIdentifier(_) => None,
                 }),
+            missing_retirements
+                .into_iter()
+                .flat_map(MissingStateRetirements::confirmed_missing_readers),
             final_inputs.inputs().resources(),
             &input_sources,
             &reader_saved_attrs,

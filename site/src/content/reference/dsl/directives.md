@@ -561,8 +561,11 @@ object.
 `plan` stops in these cases:
 
 - The new object needs the same unique name as the old one. Give it another name
-  or use `name_prefix`, or take the path out of `ignore_changes` and apply first.
-  With the same name, `plan` also stops after another tool has changed the value.
+  or use `name_prefix`. To keep the name, first set the path to a value that does
+  not come from the resource, take it out of `ignore_changes`, and apply. Then
+  replace the resource. With the same name, `plan` also stops after another tool
+  has changed the value, as long as the configuration refers to the resource.
+- Objects of its type cannot exist at the same time. The second way above applies.
 - You remove the definition while an old object is still used.
 - You remove the definition of another resource that the old object uses.
 

@@ -354,13 +354,15 @@ impl KeptObject {
         if ignored {
             match cause {
                 CreateBeforeDestroyError::UnchangedUniqueName(_) => message.push_str(
-                    " Give the new definition another name or `name_prefix`, or take the path out of `ignore_changes` and apply first.",
+                    " Give the new definition another name or `name_prefix`. To keep the name, first",
                 ),
                 CreateBeforeDestroyError::ReplacementCannotCoexist(_)
-                | CreateBeforeDestroyError::SchemaNotRegistered(_) => message.push_str(
-                    " Take the path out of `ignore_changes` and apply first.",
-                ),
+                | CreateBeforeDestroyError::SchemaNotRegistered(_) => message.push_str(" First"),
             }
+            message.push_str(&format!(
+                " set the path to a value that does not come from `{}`, take it out of `ignore_changes`, and apply; then replace the resource.",
+                self.resource_id,
+            ));
         }
         if unfinished {
             message
@@ -388,15 +390,20 @@ impl LiveReaders {
     }
 
     /// Join authoritative rows to desired addresses through this plan's moves.
-    /// Observations must be from this run, keyed by desired address. Saved
+    /// Present observations must be from this run, keyed by desired address.
+    /// Confirmed missing readers come from completed reads, keyed by source
+    /// address; this constructor projects them through the same moves as rows.
+    /// An absent snapshot alone is not evidence of a read. Saved
     /// attributes, keyed by persisted address, supply the last accepted
     /// write-only values.
     /// On replay they must come from the state rows read under the lock.
     /// Authored sources retain pre-resolution expressions;
     /// where expansion lost a leaf's provenance, desired dependencies apply.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<'a, S>(
         rows: &PlanningStateRows,
         observations: impl IntoIterator<Item = (&'a ResourceId, &'a SnapshotState)>,
+        confirmed_missing: impl IntoIterator<Item = &'a ResourceId>,
         desired: &[ResolvedResource<S>],
         authored: &[UnresolvedResource<S>],
         saved: &LiftedSavedAttrs,
@@ -408,6 +415,10 @@ impl LiveReaders {
             .into_iter()
             .map(|(id, state)| (id.clone(), state))
             .collect::<HashMap<_, _>>();
+        let confirmed_missing = confirmed_missing
+            .into_iter()
+            .map(|id| project(&ResolvedResourceId::new(id.clone())))
+            .collect::<BTreeSet<_>>();
         let bindings = desired
             .iter()
             .filter_map(|resource| {
@@ -438,9 +449,10 @@ impl LiveReaders {
                 dependencies: row.dependency_bindings().iter().map(project).collect(),
                 unfinished,
                 ignored: resource.ignore_changes().clone(),
-                observation: match observed.get(&resource.id) {
-                    Some(state) if !unfinished && !state.exists => ReaderObservation::Gone,
-                    _ => ReaderObservation::NotRead,
+                observation: if !unfinished && confirmed_missing.contains(&id) {
+                    ReaderObservation::Gone
+                } else {
+                    ReaderObservation::NotRead
                 },
             };
             if !unfinished
@@ -1320,6 +1332,7 @@ mod tests {
         LiveReaders::new(
             rows,
             observations.iter(),
+            [],
             desired,
             &[],
             &RawSavedAttrs::default().lift(schemas),
@@ -1583,6 +1596,7 @@ mod tests {
         let readers = LiveReaders::new(
             &rows,
             observations.iter(),
+            [],
             &desired,
             &[],
             &saved,
@@ -1667,6 +1681,7 @@ mod tests {
         let live_readers = LiveReaders::new(
             &rows,
             observations.iter(),
+            [],
             &desired,
             &[],
             &RawSavedAttrs::default().lift(&schemas),
@@ -1728,6 +1743,7 @@ mod tests {
             let readers = LiveReaders::new(
                 &locked_rows,
                 observations.iter(),
+                [],
                 &saved_desired,
                 &[],
                 &saved,
@@ -1813,6 +1829,7 @@ mod tests {
             let readers = LiveReaders::new(
                 &rows,
                 observations.iter(),
+                [],
                 &desired,
                 source.map(std::slice::from_ref).unwrap_or(&[]),
                 &saved,
@@ -2050,6 +2067,7 @@ mod tests {
         let readers = LiveReaders::new(
             &rows,
             observations.iter(),
+            [],
             &desired,
             &[],
             &saved,
@@ -2161,6 +2179,7 @@ mod tests {
             let readers = LiveReaders::new(
                 &rows,
                 observations.iter(),
+                [],
                 &desired,
                 &[],
                 &saved,
@@ -2669,6 +2688,7 @@ mod tests {
         .into_iter()
         .collect();
         let observations = HashMap::from([(e.id.clone(), SnapshotState::not_found(e.id.clone()))]);
+        let confirmed_missing = [e.id.clone()];
         let desired = [
             r,
             ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
@@ -2693,13 +2713,75 @@ mod tests {
                     plan.add(old.to_delete_effect());
                 }
                 for desired in [desired.as_slice(), &desired[1..]] {
-                    let evidence = readers(&rows, &observations, desired, &schemas, &plan);
+                    let evidence = LiveReaders::new(
+                        &rows,
+                        observations.iter(),
+                        &confirmed_missing,
+                        desired,
+                        &[],
+                        &RawSavedAttrs::default().lift(&schemas),
+                        &schemas,
+                        &plan,
+                    );
+                    assert!(matches!(
+                        evidence.readers[0].observation,
+                        ReaderObservation::Gone
+                    ));
                     for check in [UsedObjectCheck::Build, UsedObjectCheck::SavedReplay] {
                         assert!(evidence.decide(&plan, &schemas, check).unwrap().is_empty());
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn ignored_reader_absent_snapshot_without_read_proof_fails_closed() {
+        let schemas = schemas();
+        let r = ResolvedResource::resolve_raw_fixture(resource("r", &[]), &schemas).unwrap();
+        let e = resource("e", &["comment"]);
+        let rows = [row(
+            &e,
+            &r.resolved_id(),
+            PlanningCurrentKind::Applied,
+            StateDependencyKind::Value,
+        )]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(e.id.clone(), SnapshotState::not_found(e.id.clone()))]);
+        let desired = [
+            r,
+            ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
+        ];
+        let mut plan = Plan::new();
+        plan.add_delete(old_object(
+            "r",
+            "r-old",
+            EffectGeneration::Current,
+            "r",
+            None,
+        ));
+        let evidence = readers(&rows, &observations, &desired, &schemas, &plan);
+        assert!(matches!(
+            evidence.readers[0].observation,
+            ReaderObservation::NotRead
+        ));
+        let used = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::Build)
+            .unwrap();
+        assert_eq!(used.iter().count(), 1);
+        assert_eq!(
+            used.iter().next().unwrap().1.resource_id,
+            desired[0].resolved_id()
+        );
+        let errors = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::SavedReplay)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            errors[0].kind,
+            PlanErrorKind::SavedObjectStillUsed(_)
+        ));
     }
 
     #[test]
@@ -2861,7 +2943,14 @@ mod tests {
                 .display_with_project_dir(std::path::Path::new("."))
                 .to_string();
             assert!(message.contains("mock.Test.e"), "{message}");
-            assert!(message.contains("name_prefix"), "{message}");
+            assert!(
+                message.contains(concat!(
+                    " Give the new definition another name or `name_prefix`.",
+                    " To keep the name, first set the path to a value that does not come from `mock.Test.r`,",
+                    " take it out of `ignore_changes`, and apply; then replace the resource.",
+                )),
+                "{message}"
+            );
             assert!(!message.contains("create_before_destroy"), "{message}");
         }
     }
@@ -2937,7 +3026,10 @@ mod tests {
             "mock.Test.e",
             "mock.Test.pending",
             "comment",
-            "out of `ignore_changes`",
+            concat!(
+                " First set the path to a value that does not come from `mock.Test.r`,",
+                " take it out of `ignore_changes`, and apply; then replace the resource.",
+            ),
             "Restore the previous definition",
         ] {
             assert!(message.contains(expected), "{message}");
@@ -3094,6 +3186,7 @@ mod tests {
         LiveReaders::new(
             rows,
             observations.iter(),
+            [],
             desired,
             &[],
             &RawSavedAttrs::default().lift(schemas),
