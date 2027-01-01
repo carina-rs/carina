@@ -54,6 +54,125 @@ fn forgotten_generation_is_a_remove_row_in_the_tree() {
 }
 
 #[test]
+fn kept_object_notice_is_rendered_without_changes() {
+    use carina_core::input_rules::{InputTypeContext, finalize_plan_for_test};
+    use carina_core::live_readers::LiveReaders;
+    use carina_core::planning_state::{
+        PlanningCurrentKind, PlanningDeposedRow, PlanningStateRow, StatePlanEdits,
+    };
+    use carina_core::provider::{AppliedIdentifier, RawSavedAttrs};
+    use carina_core::resource::{DeposedKey, ResolvedResourceId, StateDestroyDependencies};
+
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        ResourceSchema::new("test.resource")
+            .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
+            .validate()
+            .unwrap(),
+    );
+    let r = resolved(Resource::with_provider("mock", "test.resource", "r", None));
+    let mut e = Resource::with_provider("mock", "test.resource", "e", None).with_attribute(
+        "comment",
+        Value::Concrete(ConcreteValue::String("literal".into())),
+    );
+    e.directives.ignore_changes = vec![
+        serde_json::from_value(serde_json::json!({
+            "segments": [{ "kind": "attribute", "value": "comment" }]
+        }))
+        .expect("valid ignore_changes path"),
+    ];
+    let rows = [
+        PlanningStateRow::from_persisted(
+            r.resolved_id(),
+            Some(AppliedIdentifier::new("r-current").unwrap()),
+            PlanningCurrentKind::Applied,
+            None,
+            Default::default(),
+            Default::default(),
+            vec![PlanningDeposedRow::from_persisted(
+                DeposedKey::new_unique(),
+                "r-old".into(),
+                None,
+                Default::default(),
+                Default::default(),
+            )],
+        ),
+        PlanningStateRow::from_persisted(
+            ResolvedResourceId::new(e.id.clone()),
+            Some(AppliedIdentifier::new("e-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            None,
+            Default::default(),
+            StateDestroyDependencies::from_test_dependencies([r.resolved_id()]),
+            Vec::new(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let desired = [
+        r.clone(),
+        ResolvedResource::resolve_raw_fixture(e, &schemas).unwrap(),
+    ];
+    let mut plan = Plan::new();
+    plan.add_deposed_rows(&rows, &[]);
+    let readers = LiveReaders::new(
+        &rows,
+        std::iter::empty(),
+        [],
+        &desired,
+        &[],
+        &RawSavedAttrs::default().lift(&schemas),
+        &schemas,
+        &plan,
+    );
+    let checked = finalize_plan_for_test(plan)
+        .check_inputs_with_types(
+            &schemas,
+            &HashMap::new(),
+            &InputTypeContext::empty(),
+            &readers,
+        )
+        .unwrap();
+    let historical = HistoricalDisplayAttributes::empty();
+    let classified = carina_core::classified_plan::ClassifiedPlan::from_checked(
+        &checked,
+        &carina_core::data_source_value::ExecutableDataSourceValues::empty(),
+        &historical,
+    )
+    .unwrap();
+    let notice = concat!(
+        "# mock.test.resource.r: the old object is kept, because ",
+        "`mock.test.resource.e` still uses it through \"comment\" (in ignore_changes). ",
+        "It is deleted once nothing uses it.",
+    );
+    let (schemas, provider) = carina_core::provider::comparison_fixture_for_test(
+        &schemas,
+        desired.iter().map(|resource| &resource.id),
+    );
+    let mut app = App::new(
+        &classified,
+        &schemas,
+        &historical,
+        None,
+        &provider,
+        carina_core::detail_rows::DetailComparisons::RecordedEffects,
+        OtherChanges::Absent,
+    )
+    .unwrap();
+    assert_eq!(app.nodes.len(), 1);
+    assert_eq!(app.nodes[0].name_part, notice);
+    assert_eq!(app.plan_summary.create, 0);
+    assert_eq!(app.plan_summary.delete, 0);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(240, 16)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let rendered = crate::test_utils::buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains(notice), "{rendered}");
+}
+
+#[test]
 fn app_from_empty_plan() {
     let plan = Plan::new();
     let app = App::for_plan(&plan, &SchemaRegistry::new());

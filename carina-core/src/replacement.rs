@@ -364,50 +364,29 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
                     .map(ToString::to_string)
                     .unwrap_or_else(|| target.id.identity_display().to_string()),
             })?;
-        match &schema.as_schema().unique_name {
-            UniqueNameSpec::Coexisting => {}
-            UniqueNameSpec::Conflicting => {
-                return Err(ReplacementCannotCoexistError {
-                    resource_type: target.id.display_type(),
-                    resource_identity: target
-                        .binding
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| target.id.identity_display().to_string()),
-                }
-                .into());
-            }
-            UniqueNameSpec::Attribute(attribute) => {
-                if stage != ReplacementStage::Continuation
-                    && let Some(prefix) = target.prefixes.get(attribute)
-                {
-                    let pending = crate::resource::PendingPrefixName::new(prefix.clone().into());
-                    let mut resource = target.as_inner().clone();
-                    resource.set_attr(
-                        attribute,
-                        Value::Deferred(crate::resource::DeferredValue::Unknown(
-                            crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
-                        )),
-                    );
-                    target = target.replace_inner(resource);
-                }
-                if stage != ReplacementStage::Continuation
-                    && !target.prefixes.contains_key(attribute)
-                    && let Some(Value::Concrete(ConcreteValue::String(value))) =
-                        target.get_attr(attribute)
-                    && old_instances.iter().any(|old| {
-                        matches!(old.previous_attributes.get(attribute),
-                            Some(Value::Concrete(ConcreteValue::String(previous)))
-                                if previous.expose_plaintext() == value.expose_plaintext())
-                    })
-                {
-                    return Err(UnchangedUniqueNameError {
-                        attribute: attribute.clone(),
-                        value: value.clone().into_plaintext(),
-                    }
-                    .into());
-                }
-            }
+        if let UniqueNameSpec::Attribute(attribute) = schema.as_schema().unique_name()
+            && stage != ReplacementStage::Continuation
+            && let Some(prefix) = target.prefixes.get(attribute)
+        {
+            let pending = crate::resource::PendingPrefixName::new(prefix.clone().into());
+            let mut resource = target.as_inner().clone();
+            resource.set_attr(
+                attribute,
+                Value::Deferred(crate::resource::DeferredValue::Unknown(
+                    crate::resource::ApplyTimeUnknown::PendingPrefixName(pending),
+                )),
+            );
+            target = target.replace_inner(resource);
+        }
+        if let Some((_, error)) = coexistence_conflict(
+            &target,
+            schema.as_schema().unique_name(),
+            old_instances
+                .iter()
+                .filter(|_| stage != ReplacementStage::Continuation)
+                .map(|old| &old.previous_attributes),
+        ) {
+            return Err(error);
         }
         Admitted::CreateFirst(CreateFirst { target })
     } else {
@@ -419,6 +398,53 @@ pub fn resolve_replacement<S: Clone, P: PlanValueKind>(
         required_by,
         stage,
     })
+}
+
+/// The same coexistence check admits ordinary replacements and kept objects.
+fn coexistence_conflict<'a, S, P: PlanValueKind>(
+    target: &ResolvedResource<S, P>,
+    unique_name: &UniqueNameSpec,
+    previous: impl IntoIterator<Item = &'a BTreeMap<String, SnapshotValue>>,
+) -> Option<(usize, CreateBeforeDestroyError)> {
+    match unique_name {
+        UniqueNameSpec::Coexisting => None,
+        UniqueNameSpec::Conflicting => Some((
+            0,
+            ReplacementCannotCoexistError {
+                resource_type: target.id.display_type(),
+                resource_identity: target
+                    .binding
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| target.id.identity_display().to_string()),
+            }
+            .into(),
+        )),
+        UniqueNameSpec::Attribute(attribute) => {
+            let Value::Concrete(ConcreteValue::String(name)) = target.get_attr(attribute)? else {
+                return None;
+            };
+            previous
+                .into_iter()
+                .enumerate()
+                .find_map(|(index, attributes)| {
+                    let Value::Concrete(ConcreteValue::String(old)) = attributes.get(attribute)?
+                    else {
+                        return None;
+                    };
+                    (name.expose_plaintext() == old.expose_plaintext()).then(|| {
+                        (
+                            index,
+                            UnchangedUniqueNameError {
+                                attribute: attribute.clone(),
+                                value: name.clone().into_plaintext(),
+                            }
+                            .into(),
+                        )
+                    })
+                })
+        }
+    }
 }
 
 /// New consumers require coexistence independently of any old-generation cycle.
@@ -525,9 +551,13 @@ pub struct ReplacementAdmissionError {
     pub(crate) required_by: Option<Dependents>,
     #[source]
     pub(crate) cause: CreateBeforeDestroyError,
+    kept: Option<Box<crate::live_readers::KeptObject>>,
 }
 impl ReplacementAdmissionError {
     pub(crate) fn into_plan_errors(mut self) -> Vec<crate::plan::PlanError> {
+        if self.kept.is_some() {
+            return vec![self.into_plan_error()];
+        }
         let Some(dependents) = self.required_by.take() else {
             return vec![self.into_plan_error()];
         };
@@ -547,14 +577,18 @@ impl ReplacementAdmissionError {
     }
 
     pub(crate) fn into_plan_error(self) -> crate::plan::PlanError {
-        let kind = match self.required_by {
-            Some(dependents) => {
-                crate::plan::PlanErrorKind::CreateBeforeDestroyRequiredByDependent {
-                    dependents,
-                    cause: self.cause,
+        let kind = if let Some(kept) = self.kept {
+            crate::plan::PlanErrorKind::KeptObjectNameConflict(*kept, self.cause)
+        } else {
+            match self.required_by {
+                Some(dependents) => {
+                    crate::plan::PlanErrorKind::CreateBeforeDestroyRequiredByDependent {
+                        dependents,
+                        cause: self.cause,
+                    }
                 }
+                None => self.cause.into(),
             }
-            None => self.cause.into(),
         };
         crate::plan::PlanError::new(*self.resource_id, kind)
     }
@@ -654,7 +688,14 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         registry: &SchemaRegistry,
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
     ) -> Result<Self, ReplacementAdmissionError> {
-        Self::resolve_with_associations(effects, registry, previous, &HashMap::new(), &[])
+        Self::resolve_with_associations(
+            effects,
+            registry,
+            previous,
+            &HashMap::new(),
+            &[],
+            &crate::live_readers::UsedObjects::default(),
+        )
     }
     pub(crate) fn resolve_with_associations(
         effects: &[Effect<S, P>],
@@ -662,6 +703,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         previous: impl Fn(&DeletedInstanceKey) -> BTreeMap<String, SnapshotValue>,
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
         satisfied_waits: &[SatisfiedWait],
+        kept: &crate::live_readers::UsedObjects,
     ) -> Result<Self, ReplacementAdmissionError> {
         Self::resolve_with_context(
             effects,
@@ -670,6 +712,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             associations,
             &HashMap::new(),
             satisfied_waits,
+            kept,
         )
     }
     fn resolve_with_context(
@@ -679,6 +722,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         associations: &HashMap<ResolvedResourceId, HashSet<ResolvedResourceId>>,
         required: &CreateFirstRequirements,
         satisfied_waits: &[SatisfiedWait],
+        kept: &crate::live_readers::UsedObjects,
     ) -> Result<Self, ReplacementAdmissionError> {
         let mut effects = effects.to_vec();
         let mut lineage = ReplacementLineage::default();
@@ -703,14 +747,79 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
         }
         let mut requirements = create_first_requirements(&effects);
         union_requirements(&mut requirements, required.clone());
-        let admit = |request: ReplacementRequest<ResolvedResource<S, P>>| {
+        let admit = |mut request: ReplacementRequest<ResolvedResource<S, P>>| {
             let resource_id = Box::new(request.target().id.clone());
             let required_by = request.required_by().cloned();
-            resolve_replacement(request, registry).map_err(|cause| ReplacementAdmissionError {
-                resource_id,
-                required_by,
-                cause,
-            })
+            let retained = kept
+                .iter()
+                .filter(|(key, notice)| {
+                    lineage.owns(
+                        &request.target().resolved_id(),
+                        &ResolvedResourceId::new(key.id().clone()),
+                    ) || same_state_row(&request.target().resolved_id(), &notice.resource_id)
+                })
+                .collect::<Vec<_>>();
+            if retained.is_empty() {
+                return resolve_replacement(request, registry).map_err(|cause| {
+                    ReplacementAdmissionError {
+                        resource_id,
+                        required_by,
+                        cause,
+                        kept: None,
+                    }
+                });
+            }
+            if retained
+                .iter()
+                .any(|(key, _)| key.generation().is_current())
+            {
+                let readers = retained
+                    .iter()
+                    .filter(|(key, _)| key.generation().is_current())
+                    .flat_map(|(_, object)| &object.readers)
+                    .map(|reader| Dependent::new(reader.resource_id.clone()));
+                request.require_create_first_in_place(
+                    Dependents::try_from_iter(readers).expect("a kept object has a reader"),
+                );
+            }
+            // Check kept generations even for delete-first requests. The order
+            // selector below still owns prefix rotation and ordinary admission.
+            let conflict = |target: &ResolvedResource<S, P>| {
+                let schema = registry.get(
+                    &target.id.provider,
+                    &target.id.resource_type,
+                    SchemaKind::Resource,
+                )?;
+                let attributes = retained
+                    .iter()
+                    .map(|(key, _)| previous(key))
+                    .collect::<Vec<_>>();
+                coexistence_conflict(target, schema.as_schema().unique_name(), &attributes)
+                    .map(|(index, cause)| (retained[index].1.clone(), cause))
+            };
+            let original = request.target().clone();
+            match resolve_replacement(request, registry) {
+                Ok(checked) => {
+                    if let Some((kept, cause)) = conflict(checked.target()) {
+                        return Err(ReplacementAdmissionError {
+                            resource_id,
+                            required_by,
+                            cause,
+                            kept: Some(Box::new(kept)),
+                        });
+                    }
+                    Ok(checked)
+                }
+                Err(cause) => {
+                    let kept = conflict(&original).map(|(notice, _)| Box::new(notice));
+                    Err(ReplacementAdmissionError {
+                        resource_id,
+                        required_by,
+                        cause,
+                        kept,
+                    })
+                }
+            }
         };
         let mut checked_replacements = Vec::new();
         let mut scheduling = ReplacementScheduling::default();
@@ -740,7 +849,45 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                 if let Some(dependent) = lineage.required_by(&target.resolved_id(), &requirements) {
                     request = request.require_create_first(dependent);
                 }
-                checked_replacements.push((Some(index), admit(request)?));
+                let mut checked = admit(request)?;
+                if kept.is_empty() {
+                    checked_replacements.push((Some(index), checked));
+                    continue;
+                }
+                match &mut effects[index] {
+                    Effect::Create(target)
+                    | Effect::ResumeCreate {
+                        resource: target, ..
+                    } => {
+                        *target = checked.target().clone();
+                    }
+                    _ => unreachable!(),
+                }
+                let remaining = checked
+                    .old_instances
+                    .iter()
+                    .filter(|old| kept.retains(&old.to_delete_effect::<S, P>()))
+                    .cloned()
+                    .collect();
+                if let Ok(remaining) = NonEmptyDeletes::try_new(remaining) {
+                    checked.old_instances = remaining;
+                    checked_replacements.push((Some(index), checked));
+                }
+            }
+        }
+
+        if !kept.is_empty() {
+            let mut indices = vec![None; effects.len()];
+            let mut next = 0;
+            for (index, effect) in effects.iter().enumerate() {
+                if kept.retains(effect) {
+                    indices[index] = Some(next);
+                    next += 1;
+                }
+            }
+            effects.retain(|effect| kept.retains(effect));
+            for (index, _) in &mut checked_replacements {
+                *index = (*index).and_then(|index| indices[index]);
             }
         }
 
@@ -885,6 +1032,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
                     resource_id: Box::new(preview.id().as_inner().clone()),
                     required_by: preview.all_required_by(),
                     cause,
+                    kept: None,
                 })?;
             if let Effect::DeferredReplace(payload) = &mut admitted.effects[gate] {
                 **payload = preview;
@@ -958,6 +1106,7 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
             &associations,
             &required,
             &self.satisfied_waits,
+            &crate::live_readers::UsedObjects::default(),
         )
     }
     pub(crate) fn writeback(&self) -> &[ReplacementWriteback] {
@@ -1556,6 +1705,7 @@ mod tests {
         )
         .expect_err("an explicit false cannot suppress a dependent requirement");
         let error = ReplacementAdmissionError {
+            kept: None,
             resource_id: Box::new(request.target().id.clone()),
             required_by: request.required_by().cloned(),
             cause: error,
@@ -1838,6 +1988,7 @@ mod tests {
             &HashMap::new(),
             &required,
             &[],
+            &crate::live_readers::UsedObjects::default(),
         )
         .unwrap_err();
         let existing = AdmittedReplacementEffects::resolve(&effects[..1], &schemas, |_| {
@@ -1875,6 +2026,7 @@ mod tests {
         let cause =
             resolve_replacement(fixture(true), &registry(UniqueNameSpec::Conflicting)).unwrap_err();
         let error = ReplacementAdmissionError {
+            kept: None,
             resource_id: Box::new(fixture(false).target().id.clone()),
             required_by: Some(dependents.clone()),
             cause: cause.clone(),
@@ -1883,6 +2035,7 @@ mod tests {
         assert_eq!(deferred.to_string(), dependents.diagnostic("").to_string());
         let expected = dependents.diagnostic(&format!("{cause}; "));
         let error = ReplacementAdmissionError {
+            kept: None,
             resource_id: Box::new(fixture(false).target().id.clone()),
             required_by: Some(dependents),
             cause,
@@ -2387,6 +2540,7 @@ mod tests {
         let schemas = registry(UniqueNameSpec::Conflicting);
         let request = fixture(false).require_create_first(test_dependent("consumer"));
         let error = ReplacementAdmissionError {
+            kept: None,
             resource_id: Box::new(request.target().id.clone()),
             required_by: request.required_by().cloned(),
             cause: resolve_replacement(request.clone(), &schemas).unwrap_err(),

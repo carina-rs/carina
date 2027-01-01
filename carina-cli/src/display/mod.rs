@@ -619,6 +619,7 @@ fn format_plan_display<S: Clone>(
             "No changes. Infrastructure is up-to-date.".green(color_mode)
         )
         .unwrap();
+        append_kept_objects(color_mode, &mut out, plan);
         return Ok(out);
     }
 
@@ -702,6 +703,7 @@ fn format_plan_display<S: Clone>(
         }
     }
 
+    append_kept_objects(color_mode, &mut out, plan);
     writeln!(out).unwrap();
     let mut parts: Vec<String> = if summary.has_non_directive_changes() {
         summary
@@ -886,6 +888,16 @@ pub fn format_destroy_plan_with_delete_instances<D: HistoricalDisplaySource + ?S
     append_destroy_ordering_warnings(color_mode, &mut out, plan);
 
     Ok(out)
+}
+
+fn append_kept_objects<S>(
+    color_mode: crate::output_style::ColorMode,
+    out: &mut String,
+    plan: &ClassifiedPlan<S>,
+) {
+    for object in plan.kept_objects() {
+        writeln!(out, "{}", object.notice().dimmed(color_mode)).unwrap();
+    }
 }
 
 fn append_destroy_ordering_warnings<S>(

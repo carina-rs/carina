@@ -390,6 +390,13 @@ impl MissingStateRetirements {
         self.0.get(&RetirementId(id))
     }
 
+    /// Only a completed read of a current instance can release a live reader.
+    pub(crate) fn confirmed_missing_readers(&self) -> impl Iterator<Item = &ResourceId> {
+        self.0.values().filter_map(|evidence| {
+            matches!(&evidence.instance, MissingInstance::Current(_)).then_some(&evidence.id)
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -523,6 +530,7 @@ pub(crate) struct ApplyStateRemovals {
     recorded: HashMap<ResolvedResourceId, RecordedSavedPlanRemoval>,
     missing: MissingStateRetirements,
     displaced_missing: MissingStateRetirements,
+    missing_readers: MissingStateRetirements,
     already_removed: HashSet<ResolvedResourceId>,
 }
 
@@ -540,6 +548,7 @@ impl ApplyStateRemovals {
             recorded: HashMap::new(),
             missing,
             displaced_missing: MissingStateRetirements::default(),
+            missing_readers: MissingStateRetirements::default(),
             already_removed: HashSet::new(),
         }
     }
@@ -547,6 +556,19 @@ impl ApplyStateRemovals {
     pub(crate) fn with_displaced_missing(mut self, missing: MissingStateRetirements) -> Self {
         self.displaced_missing = missing;
         self
+    }
+
+    /// Release readers without changing displaced-object writeback.
+    pub(crate) fn with_missing_readers(mut self, missing: MissingStateRetirements) -> Self {
+        self.missing_readers = missing;
+        self
+    }
+
+    pub(crate) fn confirmed_missing_readers(&self) -> impl Iterator<Item = &ResourceId> {
+        self.missing
+            .confirmed_missing_readers()
+            .chain(self.displaced_missing.confirmed_missing_readers())
+            .chain(self.missing_readers.confirmed_missing_readers())
     }
 
     pub(crate) fn confirms_displaced_missing(
@@ -784,6 +806,9 @@ mod tests {
                 .unwrap()
                 .not_found
                 .unwrap();
+            let mut missing = MissingStateRetirements::default();
+            missing.record(Some(evidence.clone()));
+            assert_eq!(missing.confirmed_missing_readers().count(), 0);
             for change in ["identifier", "route"] {
                 let mut changed = StateFile::new();
                 let mut row = original.resources()[0].clone();
@@ -1194,6 +1219,47 @@ mod tests {
         let west =
             ResourceId::with_provider_identity("mock", "test.resource", "r", Some("west".into()));
         assert_eq!(missing.get(&west).unwrap().identifier.as_str(), "new-id");
+        assert_eq!(
+            missing
+                .confirmed_missing_readers()
+                .cloned()
+                .collect::<Vec<_>>(),
+            missing
+                .ids()
+                .map(ResolvedResourceId::into_inner)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_reader_evidence_does_not_authorize_state_writeback() {
+        let state = state();
+        let before = serde_json::to_value(&state).unwrap();
+        let provider = provider(MockBehavior::default());
+        let mut missing = MissingStateRetirements::default();
+        missing.record(
+            read_managed_observation(&provider, &target(&state), Some(&state))
+                .await
+                .unwrap()
+                .not_found,
+        );
+        let removals = ApplyStateRemovals::new(
+            ResolvedRemovedClaims::resolve(&[], None),
+            MissingStateRetirements::default(),
+        )
+        .with_missing_readers(missing);
+        let id = state.resources()[0].id();
+        assert_eq!(
+            removals.confirmed_missing_readers().collect::<Vec<_>>(),
+            vec![id.as_inner()],
+        );
+        assert!(
+            !removals
+                .confirms_displaced_missing(&state, id.as_inner())
+                .unwrap()
+        );
+        assert!(removals.authority(&id).is_err());
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
     }
 
     #[tokio::test]

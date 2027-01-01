@@ -607,7 +607,12 @@ pub fn validate_saved_plan_objects(
         }
         if let Ok(identifier) = AppliedIdentifier::new(old.identifier.as_str()) {
             let object = ProviderObject::from_recorded(id, identifier.clone());
-            if !owners.iter().any(|(_, current)| current == &object) {
+            if !owners.iter().any(|(_, current)| current == &object)
+                && !plan.effects().iter().any(|effect| {
+                    matches!(effect, crate::effect::UnresolvedSavedEffect::Remove { id: removed }
+                        if crate::replacement::same_state_row(removed, id))
+                })
+            {
                 return Err(SavedPlanObjectChange::ForgottenOwnerGone {
                     id: Box::new(id.clone()),
                     key: key.clone(),

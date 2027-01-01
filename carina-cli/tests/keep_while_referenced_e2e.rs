@@ -810,10 +810,7 @@ fn renaming_replacement_preserves_ignored_reader_behavior() {
     s.write("main.crn", config("r2", "k2"));
     s.unchanged(PLAN, 0);
     s.run(APPLY, 0);
-    assert_eq!(
-        s.mutations(),
-        ["create test.resource.r", "delete test.resource.r"]
-    );
+    assert_eq!(s.mutations(), ["create test.resource.r"]);
     assert_ne!(
         s.row("r")["current"]["identifier"],
         r["current"]["identifier"]
@@ -821,8 +818,17 @@ fn renaming_replacement_preserves_ignored_reader_behavior() {
     assert!(
         s.json(MOCK)["states"]
             .get(r["current"]["identifier"].as_str().unwrap())
-            .is_none()
+            .is_some()
     );
+    assert!(
+        s.json(MOCK)["states"]
+            .get(s.row("r")["current"]["identifier"].as_str().unwrap())
+            .is_some()
+    );
+    let row = s.row("r");
+    let deposed = row["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1);
+    assert_eq!(deposed[0]["identifier"], r["current"]["identifier"]);
     assert_eq!(s.row("e")["current"], e["current"]);
     assert_eq!(s.actual("e"), actual_e);
 }

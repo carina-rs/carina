@@ -355,6 +355,12 @@ pub enum PlanErrorKind {
     /// Run-local reader evidence must never enter a saved plan or state file.
     #[serde(skip)]
     RemovedResourceStillUsed(crate::live_readers::RemovedResourceUse),
+    #[serde(skip)]
+    KeptObjectNameConflict(crate::live_readers::KeptObject, CreateBeforeDestroyError),
+    #[serde(skip)]
+    SavedObjectStillUsed(crate::live_readers::KeptObject),
+    #[serde(skip)]
+    ForgottenObjectNoLongerUsed,
     /// Runtime-only rejection of a damaged saved plan; regenerate the plan.
     #[serde(skip)]
     MissingDeleteSnapshot,
@@ -603,10 +609,23 @@ fn fmt_removed_resource_use(
         .iter()
         .filter(|reader| matches!(&reader.usage, LiveReaderUsage::UnfinishedCreate))
         .collect::<Vec<_>>();
-    write!(
-        f,
-        "`{removed}` was removed from the configuration, but other resources still use it, so it cannot be deleted:"
-    )?;
+    if usage.deferred_for {
+        write!(
+            f,
+            "`{removed}` belongs to a `for` whose list is known only during apply, so Carina cannot tell whether this resource will remain; {} cannot be deleted because other resources still use it:",
+            if usage.old { "its old object" } else { "it" },
+        )?;
+    } else if usage.old {
+        write!(
+            f,
+            "the old object of `{removed}` cannot be deleted because other resources still use it, but its definition was removed:"
+        )?;
+    } else {
+        write!(
+            f,
+            "`{removed}` was removed from the configuration, but other resources still use it, so it cannot be deleted:"
+        )?;
+    }
     for reader in &usage.readers {
         let id = &reader.resource_id;
         match &reader.usage {
@@ -630,12 +649,22 @@ fn fmt_removed_resource_use(
                     ", which are in `ignore_changes`, so this apply would not change them."
                 })?;
             }
+            LiveReaderUsage::KeptObject { .. } => {
+                write!(f, "\n  - {}.", reader.reason())?;
+            }
         }
     }
-    write!(
-        f,
-        "\nTo continue, do one of these:\n  - restore the definition of `{removed}`."
-    )?;
+    if usage.deferred_for {
+        write!(
+            f,
+            "\nTo continue, do one of these:\n  - restore the previous list of the `for` containing `{removed}`."
+        )?;
+    } else {
+        write!(
+            f,
+            "\nTo continue, do one of these:\n  - restore the definition of `{removed}`."
+        )?;
+    }
     if !unfinished.is_empty() {
         let creates = if unfinished.len() == 1 {
             "create until it finishes"
@@ -672,6 +701,12 @@ fn fmt_removed_resource_use(
                 " This resolves only these paths; address the other uses listed above too.",
             )?;
         }
+    }
+    if usage.deferred_for {
+        return write!(
+            f,
+            "\n  - remove the definitions of the resources that use `{removed}` too."
+        );
     }
     if unfinished.is_empty() {
         write!(
@@ -876,6 +911,8 @@ impl PlanErrorKind {
             self,
             Self::InputRule { .. }
                 | Self::RemovedResourceStillUsed(_)
+                | Self::KeptObjectNameConflict(..)
+                | Self::SavedObjectStillUsed(_)
                 | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
@@ -917,6 +954,16 @@ impl PlanErrorKind {
             Self::RemovedResourceStillUsed(usage) => {
                 fmt_removed_resource_use(f, usage, project_dir)
             }
+            Self::KeptObjectNameConflict(object, cause) => f.write_str(&object.conflict(cause)),
+            Self::SavedObjectStillUsed(object) => write!(
+                f,
+                "the old object of `{}` is used again since the plan was saved, because {}; create a new plan",
+                object.resource_id,
+                object.reason(),
+            ),
+            Self::ForgottenObjectNoLongerUsed => f.write_str(
+                "the old object has no current owner and is no longer used by a live reader; forgetting it would lose the last record of the object; create a new plan",
+            ),
             Self::MissingDeleteSnapshot => f.write_str(
                 "saved plan is missing the previous attributes for a delete; generate a new plan"
             ),
@@ -1144,7 +1191,8 @@ impl PlanError {
             PlanErrorKind::ValueResolution { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }
-            kind @ PlanErrorKind::UnchangedUniqueName(_) => {
+            kind @ (PlanErrorKind::UnchangedUniqueName(_)
+            | PlanErrorKind::KeptObjectNameConflict(..)) => {
                 write!(f, "{} ", self.resource_id)?;
                 kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
@@ -1163,6 +1211,8 @@ impl PlanError {
             | PlanErrorKind::ReplacementCannotCoexist(_)
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::MissingDeleteSnapshot
+            | PlanErrorKind::SavedObjectStillUsed(_)
+            | PlanErrorKind::ForgottenObjectNoLongerUsed
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
             | PlanErrorKind::CreateOutcomeUnknown(_)
@@ -2006,15 +2056,29 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     /// Admit the final draft and seal it against further mutation.
     pub fn admit(
-        mut self,
+        self,
         schemas: &crate::schema::SchemaRegistry,
     ) -> Result<AdmittedPlan<S, V>, crate::replacement::ReplacementAdmissionError>
     where
         S: Clone,
     {
+        self.admit_with_kept(schemas, &crate::live_readers::UsedObjects::default())
+    }
+
+    pub(crate) fn admit_with_kept(
+        mut self,
+        schemas: &crate::schema::SchemaRegistry,
+        kept: &crate::live_readers::UsedObjects,
+    ) -> Result<AdmittedPlan<S, V>, crate::replacement::ReplacementAdmissionError>
+    where
+        S: Clone,
+    {
         self.own_deferred_child_ops();
-        let admitted = self.admit_replacement_effects(schemas)?;
+        let admitted = self.admit_replacement_effects_with_kept(schemas, kept)?;
         let writeback = admitted.writeback().to_vec();
+        if !kept.is_empty() {
+            self.retain(|effect| kept.retains(effect));
+        }
         self.install_admission(admitted);
         Ok(AdmittedPlan {
             plan: self,
@@ -2041,6 +2105,23 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     pub(crate) fn admit_replacement_effects(
         &self,
         registry: &crate::schema::SchemaRegistry,
+    ) -> Result<
+        crate::replacement::AdmittedReplacementEffects<S, V>,
+        crate::replacement::ReplacementAdmissionError,
+    >
+    where
+        S: Clone,
+    {
+        self.admit_replacement_effects_with_kept(
+            registry,
+            &crate::live_readers::UsedObjects::default(),
+        )
+    }
+
+    fn admit_replacement_effects_with_kept(
+        &self,
+        registry: &crate::schema::SchemaRegistry,
+        kept: &crate::live_readers::UsedObjects,
     ) -> Result<
         crate::replacement::AdmittedReplacementEffects<S, V>,
         crate::replacement::ReplacementAdmissionError,
@@ -2090,6 +2171,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             },
             &associations,
             &self.satisfied_waits,
+            kept,
         )
         .map_err(|mut error| {
             if let Some(dependents) = &mut error.required_by {
@@ -2576,6 +2658,12 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                 Some(metadata)
             })
             .collect();
+        self.destroy_ordering_notices.retain(|notice| {
+            self.effects.iter().any(|effect| {
+                matches!(effect, Effect::Delete { id, generation, .. }
+                    if id == notice.id() && generation == notice.generation())
+            })
+        });
     }
 
     /// Suppress current-instance deletes managed by state-only operations.
@@ -2874,6 +2962,46 @@ mod tests {
             .strip_prefix(&prefix)
             .expect("ordinary plan errors include their resource address")
             .to_string()
+    }
+
+    #[test]
+    fn kept_object_errors_use_their_resource_address_separators() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let object = crate::live_readers::KeptObject {
+            resource_id: ResolvedResourceId::new(id.clone()),
+            readers: vec![crate::live_readers::LiveReader {
+                resource_id: ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "e",
+                    None,
+                ),
+                usage: crate::live_readers::LiveReaderUsage::UnfinishedCreate,
+            }],
+            disposition: crate::live_readers::KeptObjectDisposition::Kept,
+        };
+        for (kind, separator) in [
+            (
+                PlanErrorKind::KeptObjectNameConflict(
+                    object.clone(),
+                    UnchangedUniqueNameError {
+                        attribute: "name".into(),
+                        value: "r".into(),
+                    }
+                    .into(),
+                ),
+                " ",
+            ),
+            (PlanErrorKind::SavedObjectStillUsed(object), ": "),
+            (PlanErrorKind::ForgottenObjectNoLongerUsed, ": "),
+        ] {
+            let error = PlanError::new(id.clone(), kind);
+            let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+            assert!(
+                rendered.starts_with(&format!("{id}{separator}")),
+                "{rendered}"
+            );
+        }
     }
 
     fn unique_name_error_with_dependents(dependents: crate::replacement::Dependents) -> PlanError {

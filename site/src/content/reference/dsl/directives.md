@@ -422,8 +422,9 @@ cloud.function.Function {
 If you remove the definition of `old_key` and refer to a new key instead, the
 function still uses the old one, so Carina does not delete it. `plan` and
 `apply` stop with an error that names the resources and the ignored paths, and
-nothing changes. This check does not cover a resource that is replaced under
-the same definition. To continue, do one of these:
+nothing changes. The same happens when the resource belongs to a `for` whose
+list is no longer known before apply, because Carina cannot tell whether it will
+remain. To continue, do one of these:
 
 - Put the definition of the removed resource back.
 - Take the path out of `ignore_changes` and apply. This sends the configured
@@ -431,7 +432,7 @@ the same definition. To continue, do one of these:
   first check that no other tool manages it. You can add the path to
   `ignore_changes` again afterward.
 - Add a `removed` block for the resource to stop managing it without deleting
-  it.
+  it. This is not possible for a resource of a `for` whose list is not known.
 - Remove the definitions of the resources that use it too.
 
 If another tool has already changed the value to something else, nothing uses
@@ -524,3 +525,80 @@ Use one of the ways above to continue.
 The same rule applies to a resource whose creation did not finish. It may
 already exist with a value of the removed resource, so `plan` stops until the
 creation is resolved.
+
+### Replacing a resource that an ignored path still uses
+
+If a resource is replaced while an ignored path of another resource still holds
+a value of the old one, Carina creates the new object and keeps the old one:
+
+```crn
+let key = cloud.crypto.Key {
+  name = 'key-2'   // was 'key-1'; the name cannot be changed in place
+}
+
+cloud.function.Function {
+  name    = 'api'
+  key_arn = key.arn     // the real function still holds the ARN of 'key-1'
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+`plan` shows the creation, and a line that says which resource still uses the
+old object and through which path. The old object stays in state as an old
+generation and may cost money. Every later `plan` shows the line until nothing
+uses the object. Then the next `apply` deletes it. To release it, take the path
+out of `ignore_changes` and apply, or change the value with the tool that
+manages it.
+
+Carina finds a use in the same way as for a removed resource, with the same
+limits. If the provider decides the same value for the old and the new object,
+such as an owner account number, a path that holds this value keeps every old
+object.
+
+`plan` stops in these cases:
+
+- The new object needs the same unique name as the old one. Give it another name
+  or use `name_prefix`. To keep the name, first set the path to a value that does
+  not come from the resource, take it out of `ignore_changes`, and apply. Then
+  replace the resource. With the same name, `plan` also stops after another tool
+  has changed the value, as long as the configuration refers to the resource.
+- Objects of its type cannot exist at the same time. The second way above applies.
+- You remove the definition while an old object is still used.
+- You remove the definition of another resource that the old object uses.
+
+A `removed` block stops managing the resource. An old object that is still used
+is then not deleted either, and you have to delete it yourself later. An old
+object that nothing uses is deleted.
+
+The old object is also kept while the creation of a resource that may use it is
+not finished.
+
+A resource that an `import` block brings in counts only after the import is
+applied, because its values are read during `apply`. Here the old key is
+deleted, even though the real function still uses it:
+
+```crn
+import {
+  to = cloud.function.Function 'api'
+  id = 'api'
+}
+
+let key = cloud.crypto.Key {
+  name = 'key-2'   // was 'key-1', changed together with the import
+}
+
+let api = cloud.function.Function {
+  name    = 'api'
+  key_arn = key.arn
+
+  directives {
+    ignore_changes = [key_arn]
+  }
+}
+```
+
+Apply the `import` alone first, while the name is still `key-1`. Then change
+the name and apply again. The old key is then kept.
