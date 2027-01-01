@@ -461,6 +461,23 @@ let main_vpc = awscc.ec2.Vpc {
 
 Run `carina plan` to verify the import matches the resource definition, then `carina apply` to record it in state.
 
+`carina plan` reports an error when `id` names an object that the same plan
+deletes. This happens in three cases:
+
+- The object belongs to a resource that is no longer in the configuration, for
+  example because its `let` name changed. Use a
+  [`moved` block](#moving-resources-in-state) instead of `import`, or keep the
+  `import` block and add a `removed` block for the old name.
+- The object belongs to a resource that the plan replaces. Delete the `import`
+  block, give the new definition another `let` name, and move the old name to
+  the address that should keep the object.
+- The object is an old generation, marked `deposed`, that is waiting to be
+  deleted after a replacement. It cannot be imported. Delete the `import` block;
+  a later apply then deletes the object.
+
+The check compares the provider, its instance, the resource type and the
+identifier. It cannot compare an `id` whose value is known only after apply.
+
 A resource address can be the `to` of at most one block, counting `import` and `moved` blocks together across all files of the directory. `carina validate` reports a second one, even when two `import` blocks have the same `id`. Delete one of the two blocks.
 
 ## Moving resources in state
@@ -668,8 +685,9 @@ Run `carina plan` and check that it deletes nothing you still need. Then run
 - If the unfinished create was part of a replacement, state still holds the old
   generation, and the `removed` block also deletes it. The resources that read
   the new address are updated first. The plan marks the old generation as
-  `deposed`. Never import that identifier, and do not write it into the resources
-  that read it: the same plan deletes the object.
+  `deposed`. That identifier cannot be imported: `carina plan` reports an error.
+  Do not write it into the resources that read it either, because the same plan
+  deletes the object.
 
 If a `moved` block still points to the old name, delete it. After the apply,
 delete the `removed` and `import` blocks. To return to the old name after that,

@@ -596,8 +596,8 @@ fn graph_node_width(node: &GraphNode) -> f32 {
     if let Some(discriminator) = &node.anonymous_discriminator {
         widest = widest.max(measured_width(&format!("anonymous #{discriminator}"), 10.5) + 34.0);
     }
-    if let Some(note) = &node.note {
-        widest = widest.max(measured_width(note, 11.0) + 34.0);
+    for note in graph_node_note_lines(node) {
+        widest = widest.max(measured_width(&note, 11.0) + 34.0);
     }
     for attribute in node.attribute_names.iter().take(MAX_ATTRIBUTE_NAMES) {
         work::visit();
@@ -624,7 +624,7 @@ pub(crate) fn graph_node_height(node: &GraphNode) -> f32 {
     if node.anonymous_discriminator.is_some() {
         height += 17.0;
     }
-    if node.note.is_some() {
+    for _ in graph_node_note_lines(node) {
         height += 17.0;
     }
     if matches!(node.kind, EffectKind::Update | EffectKind::Replace)
@@ -641,6 +641,30 @@ pub(crate) fn graph_node_height(node: &GraphNode) -> f32 {
         height += 20.0;
     }
     height
+}
+
+pub(super) fn graph_node_note_lines(node: &GraphNode) -> Vec<String> {
+    let Some(note) = &node.note else {
+        return Vec::new();
+    };
+    if node.kind != EffectKind::Remove {
+        return vec![note.clone()];
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in note.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > MAX_TYPE_CHARS {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 // Character counts are used only to estimate display text widths.

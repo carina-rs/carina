@@ -392,6 +392,7 @@ impl PendingCascadePlan {
             Err(failure) => failure.into_parts().0,
         };
         plan.record_unresolved_delete_ordering_analysis(&analysis);
+        crate::planning_state::validate_plan_import_objects(&mut plan);
         Ok(crate::input_rules::FinalizedPlan::new(plan))
     }
 

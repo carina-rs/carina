@@ -414,7 +414,26 @@ impl<S, V: PlanValueKind> ClassifiedPlan<S, V> {
         self.plan.abandoned_deposed_generations()
     }
     pub fn has_action_changes(&self) -> bool {
-        !self.actions.is_empty() || !self.ignored_change_summaries().is_empty()
+        !self.actions.is_empty()
+            || !self.ignored_change_summaries().is_empty()
+            || self.plan.abandoned_deposed_generations().next().is_some()
+    }
+
+    pub fn standalone_abandoned_deposed_generations(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &crate::resource::ResolvedResourceId,
+            &crate::resource::DeposedKey,
+        ),
+    > {
+        self.plan.standalone_abandoned_deposed_generations()
+    }
+    pub fn abandoned_deposed_generations_for_row<'a>(
+        &'a self,
+        id: &'a crate::resource::ResolvedResourceId,
+    ) -> impl Iterator<Item = &'a crate::resource::DeposedKey> {
+        self.plan.abandoned_deposed_generations_for_row(id)
     }
     pub fn resume_create_count(&self) -> usize {
         self.action_counts().resume_creates

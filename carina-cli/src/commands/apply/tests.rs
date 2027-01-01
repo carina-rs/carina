@@ -3918,6 +3918,24 @@ fn legacy_override_state() -> StateFile {
 }
 
 #[test]
+fn forgotten_generation_disables_export_only_fast_path() {
+    let mut plan = Plan::new();
+    plan.abandon_deposed_generation(
+        carina_core::resource::ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "a",
+            None,
+        ),
+        carina_core::resource::DeposedKey::new_unique(),
+    );
+    assert!(!can_use_export_only_fast_path(
+        &plan,
+        &carina_core::data_source_value::ExecutableDataSourceValues::empty(),
+    ));
+}
+
+#[test]
 fn export_only_fast_path_is_disabled_when_deferred_reads_exist() {
     let mut data_source: DataSource = DataSource::with_provider("mock", "iam.Roles", "roles", None);
     data_source.binding = Some(absolute_binding("roles"));

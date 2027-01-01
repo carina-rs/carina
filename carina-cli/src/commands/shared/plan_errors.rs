@@ -61,6 +61,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             | PlanErrorKind::PriorValueNowThroughWait(_)
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::InvalidImportProviderIdentifier
+            | PlanErrorKind::ImportObjectDeleted { .. }
             | PlanErrorKind::MissingDeposedProviderIdentifier { .. }
             | PlanErrorKind::WaitTargetMissing { .. }
             | PlanErrorKind::WaitTargetIsDataSource { .. }

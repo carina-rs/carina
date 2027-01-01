@@ -324,6 +324,20 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         });
     }
 
+    for (offset, (id, key)) in plan.standalone_abandoned_deposed_generations().enumerate() {
+        nodes.push(GraphNode {
+            id: GraphNodeId::Effect(effect_nodes.len() + offset),
+            label: id.identity_str().to_string(),
+            resource_type: id.display_type(),
+            anonymous_discriminator: None,
+            kind: EffectKind::Remove,
+            attribute_names: Vec::new(),
+            note: Some(carina_core::plan_tree::abandoned_deposed_note(key)),
+            module: None,
+            affected_by: Vec::new(),
+        });
+    }
+
     let dependency_graph = build_dependency_graph_from_actions(
         analysis_effects.iter().copied(),
         plan.replace_display_info(),
@@ -1436,6 +1450,38 @@ mod tests {
             unresolved_resources,
             summary,
         ))
+    }
+
+    #[test]
+    fn forgotten_generation_is_a_remove_node_with_the_full_reason() {
+        let mut plan = Plan::new();
+        let key = carina_core::resource::DeposedKey::new_unique();
+        plan.abandon_deposed_generation(
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None),
+            key.clone(),
+        );
+        let summary = PlanChangeSummary::new(
+            &carina_core::classified_plan::ClassifiedPlan::for_test_plan(&plan),
+            &[],
+            &crate::plan_summary::resolved_deferred_for_for_test([]),
+            &[],
+        );
+        let model = model_from_plan(&plan, &[], &[], &summary);
+        let [node] = model.nodes.as_slice() else {
+            panic!("expected one state cleanup node")
+        };
+        assert_eq!(node.kind, EffectKind::Remove);
+        assert_eq!(node.resource_type, "mock.test.resource");
+        assert_eq!(node.label, "a");
+        let note = carina_core::plan_tree::abandoned_deposed_note(&key);
+        assert_eq!(node.note.as_deref(), Some(note.as_str()));
+        let lines = super::super::layout::graph_node_note_lines(node);
+        assert_eq!(lines.join(" "), note);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= super::super::layout::MAX_TYPE_CHARS)
+        );
     }
 
     fn input<'a>(
