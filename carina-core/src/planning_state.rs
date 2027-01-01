@@ -216,7 +216,7 @@ pub enum DestroyPlanError {
     #[error(transparent)]
     Graph(#[from] crate::resolved_graph::ExpandedGraphResolutionError),
     #[error(transparent)]
-    Admission(#[from] crate::replacement::ReplacementAdmissionError),
+    Admission(#[from] crate::plan::PlanAdmissionError),
     #[error("invalid destroy state")]
     State(Vec<PlanError>),
     #[error("refreshed identifier for {id} does not match its authoritative state row")]
@@ -257,7 +257,14 @@ impl DestroyPlan {
         }
         let aliases = configuration.wait_aliases(plan.effects());
         Ok(Self {
-            admitted: plan.admit(schemas)?,
+            admitted: plan.admit_with_kept(
+                schemas,
+                &crate::live_readers::UsedObjects::default(),
+                crate::delete_cycle::AdmissionPolicy::Destroy {
+                    aliases: &aliases,
+                    kept_targets: &kept_targets,
+                },
+            )?,
             aliases,
             kept_targets,
         })
@@ -267,6 +274,25 @@ impl DestroyPlan {
 impl<S> DestroyPlan<S> {
     pub fn plan(&self) -> &AdmittedPlan<S> {
         &self.admitted
+    }
+
+    /// Seal a reordered display plan using this destroy's graph inputs and policy.
+    pub fn admit_display_plan(
+        &self,
+        plan: Plan<S>,
+        schemas: &SchemaRegistry,
+    ) -> Result<AdmittedPlan<S>, crate::plan::PlanAdmissionError>
+    where
+        S: Clone,
+    {
+        plan.admit_with_kept(
+            schemas,
+            &crate::live_readers::UsedObjects::default(),
+            crate::delete_cycle::AdmissionPolicy::Destroy {
+                aliases: &self.aliases,
+                kept_targets: &self.kept_targets,
+            },
+        )
     }
 }
 

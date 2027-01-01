@@ -1022,13 +1022,13 @@ impl DependencyAnalyzer {
 /// resulting [`DependencyAnalysis`] is indexed by effect position, with
 /// any destroy `aliases` appearing at indices `effects.len()..` so callers
 /// can distinguish real effects from wait-binding bridges.
-pub fn build_effect_dependency_analysis<'a, S, E>(
+pub fn build_effect_dependency_analysis<'a, S, P: PlanValueKind, E>(
     effects: &[E],
     unresolved_resource_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
     inputs: ScheduleInputs<'_>,
 ) -> Result<DependencyAnalysis, DependencyAnalysisFailure>
 where
-    E: AsRef<Effect<S>>,
+    E: AsRef<Effect<S, P>>,
 {
     build_effect_dependency_analysis_impl(
         effects,

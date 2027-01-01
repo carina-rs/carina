@@ -2982,7 +2982,10 @@ mod tests {
                 .resolve_with_schemas(&registry(UniqueNameSpec::Conflicting))
                 .unwrap()
                 .admit(&registry(UniqueNameSpec::Conflicting))
-                .map_err(|error| error.cause),
+                .map_err(|error| match error {
+                    crate::plan::PlanAdmissionError::Replacement(error) => error.cause,
+                    error => panic!("expected replacement admission failure, got {error:?}"),
+                }),
             Err(CreateBeforeDestroyError::ReplacementCannotCoexist(_))
         ));
     }
@@ -3112,7 +3115,10 @@ mod tests {
             dto.resolve_with_schemas(&registry(UniqueNameSpec::Conflicting))
                 .unwrap()
                 .admit(&registry(UniqueNameSpec::Conflicting))
-                .map_err(|error| error.cause),
+                .map_err(|error| match error {
+                    crate::plan::PlanAdmissionError::Replacement(error) => error.cause,
+                    error => panic!("expected replacement admission failure, got {error:?}"),
+                }),
             Err(CreateBeforeDestroyError::ReplacementCannotCoexist(_))
         ));
     }
@@ -3310,6 +3316,10 @@ mod tests {
                                 let error = admission.expect_err(
                                     "known deferred cycles must fail before the parent can execute",
                                 );
+                                let crate::plan::PlanAdmissionError::Replacement(error) = error
+                                else {
+                                    panic!("expected replacement admission failure, got {error:?}");
+                                };
                                 assert!(matches!(
                                     error.cause,
                                     CreateBeforeDestroyError::ReplacementCannotCoexist(_)

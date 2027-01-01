@@ -316,7 +316,7 @@ impl<'plan, S: Clone> DeleteScheduler<'plan, S> {
     }
 }
 
-fn delete_dependencies(
+pub(crate) fn delete_dependencies(
     analysis: &DependencyAnalysis,
     count: usize,
 ) -> HashMap<usize, BTreeSet<usize>> {

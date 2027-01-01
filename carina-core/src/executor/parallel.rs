@@ -168,7 +168,7 @@ pub(super) fn build_dependency_levels(
     result
 }
 
-fn dependency_cycle_components(
+pub(crate) fn dependency_cycle_components(
     deps_of: &HashMap<usize, BTreeSet<usize>>,
     remaining: &HashSet<usize>,
 ) -> Vec<Vec<usize>> {
@@ -179,21 +179,23 @@ fn dependency_cycle_components(
         visited: &mut HashSet<usize>,
         order: &mut Vec<usize>,
     ) {
-        if !visited.insert(node) {
-            return;
+        let mut pending = vec![(node, false)];
+        while let Some((node, exiting)) = pending.pop() {
+            if exiting {
+                order.push(node);
+            } else if visited.insert(node) {
+                pending.push((node, true));
+                pending.extend(
+                    graph
+                        .get(&node)
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .filter(|neighbor| allowed.contains(neighbor))
+                        .map(|&neighbor| (neighbor, false)),
+                );
+            }
         }
-        let mut neighbors = graph
-            .get(&node)
-            .into_iter()
-            .flatten()
-            .filter(|neighbor| allowed.contains(neighbor))
-            .copied()
-            .collect::<Vec<_>>();
-        neighbors.sort_unstable();
-        for neighbor in neighbors {
-            visit(neighbor, graph, allowed, visited, order);
-        }
-        order.push(node);
     }
 
     fn collect(
@@ -202,13 +204,13 @@ fn dependency_cycle_components(
         visited: &mut HashSet<usize>,
         component: &mut Vec<usize>,
     ) {
-        if !visited.insert(node) {
-            return;
-        }
-        component.push(node);
-        if let Some(neighbors) = reverse.get(&node) {
-            for &neighbor in neighbors {
-                collect(neighbor, reverse, visited, component);
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if visited.insert(node) {
+                component.push(node);
+                if let Some(neighbors) = reverse.get(&node) {
+                    pending.extend(neighbors.iter().rev().copied());
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-//! Removed producers must stay safe for ignored and unfinished readers (#4978, #4977).
+//! Removed producers must stay safe for ignored and unfinished readers (#4978, #4977, #5013).
 
 use std::{fs, process::Command};
 
@@ -23,6 +23,18 @@ const RESUME_MODES: &[&str] = &[
     "pending",
     "identifier_reported_read_failed",
 ];
+
+fn assert_two_member_delete_cycle(text: &str, a: &str) {
+    let d = "`mock.test.resource.d`";
+    assert!(
+        [(a, d), (d, a)].into_iter().any(|(first, second)| {
+            text.contains(&format!(
+                "these resources cannot be deleted, because each of them must wait until another is deleted: {first} -> {second} -> {first}."
+            ))
+        }),
+        "{text}"
+    );
+}
 
 fn resource(binding: &str, name: &str, fields: &str) -> String {
     format!("let {binding} = mock.test.resource {{ name = '{name}' {fields} }}\n")
@@ -94,6 +106,75 @@ impl Scenario {
     fn applied(label: &str, main: &str) -> Self {
         let s = Self::new(label, main);
         s.run(APPLY, 0);
+        s
+    }
+
+    fn mutual(label: &str, fields: &str) -> Self {
+        let s = Self::new(label, &resource("a", "a", fields));
+        s.write(
+            "readers.crn",
+            reader(&format!("comment = a.identifier {fields}"), "comment"),
+        );
+        s.run(APPLY, 0);
+        s.write(
+            "main.crn",
+            resource("a", "a", &format!("comment = d.identifier {fields}")),
+        );
+        s.write(
+            "readers.crn",
+            reader(&format!("comment = 'x' {fields}"), "comment"),
+        );
+        s.run(APPLY, 0);
+        s.mutations_are(&["update test.resource.a"]);
+        s.edges_are("a", &["d"]);
+        s.edges_are("d", &["a"]);
+        assert_eq!(s.actual("d")["comment"], s.actual("a")["identifier"]);
+        s
+    }
+
+    fn ring(label: &str, fields: &str) -> Self {
+        let s = Self::applied(
+            label,
+            &(resource("a", "a", fields)
+                + &resource("b", "b", &format!("comment = d.identifier {fields}"))
+                + &reader(&format!("comment = a.identifier {fields}"), "comment")),
+        );
+        s.write(
+            "main.crn",
+            resource("a", "a", &format!("comment = b.identifier {fields}"))
+                + &resource("b", "b", &format!("comment = d.identifier {fields}"))
+                + &reader(&format!("comment = 'x' {fields}"), "comment"),
+        );
+        s.run(APPLY, 0);
+        s.mutations_are(&["update test.resource.a"]);
+        s.edges_are("a", &["b"]);
+        s.edges_are("b", &["d"]);
+        s.edges_are("d", &["a"]);
+        s
+    }
+
+    fn replaced_mutual(label: &str) -> Self {
+        let s = Self::mutual(label, "replacement_key = 'k1'");
+        let (a, d) = (s.row("a"), s.actual("d"));
+        s.write(
+            "main.crn",
+            resource("a", "a2", "replacement_key = 'k2' comment = d.identifier"),
+        );
+        s.unchanged(PLAN, 0);
+        s.run(APPLY, 0);
+        s.mutations_are(&["create test.resource.a"]);
+        let row = s.row("a");
+        let old = row["deposed"].as_array().unwrap();
+        assert_eq!(old.len(), 1, "{}: {row}", s.label);
+        assert_eq!(old[0]["identifier"], a["current"]["identifier"]);
+        assert_eq!(s.actual("a")["name"], "a2");
+        assert_ne!(row["current"]["identifier"], a["current"]["identifier"]);
+        assert_eq!(s.actual("d"), d);
+        assert_eq!(
+            s.json(MOCK)["states"][a["current"]["identifier"].as_str().unwrap()],
+            a["current"]["attributes"]
+        );
+        assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 3);
         s
     }
 
@@ -320,6 +401,30 @@ impl Scenario {
                     "{text}"
                 );
             }
+            outputs.push(text);
+        }
+        outputs
+    }
+
+    fn stopped_delete_cycle(&self, commands: &[&[&str]], expected: &[&str]) -> Vec<String> {
+        let mut outputs = Vec::new();
+        for args in commands {
+            let text = self.unchanged(args, 1);
+            for needle in [
+                "these resources cannot be deleted, because each of them must wait until another is deleted:",
+                "take that attribute out of `ignore_changes`, and run `carina apply",
+                "removed {",
+            ]
+            .into_iter()
+            .chain(expected.iter().copied())
+            {
+                assert!(
+                    text.contains(needle),
+                    "{}: {args:?}: missing {needle:?}\n{text}",
+                    self.label
+                );
+            }
+            assert!(!text.contains("dependency cycle among"), "{text}");
             outputs.push(text);
         }
         outputs
@@ -1285,7 +1390,10 @@ fn destroy_mutual_use_reports_and_accepts_removing_the_ignored_attribute() {
     s.edges_are("a", &["d"]);
     s.edges_are("d", &["a", "n"]);
     let text = s.unchanged(DESTROY, 1);
-    assert!(text.contains("Circular dependency"), "{text}");
+    assert!(
+        text.contains("Circular dependency detected: a -> d -> a"),
+        "{text}"
+    );
     assert!(text.contains("Nothing was deleted."), "{text}");
     assert!(
         text.contains(
@@ -1589,5 +1697,544 @@ fn damaged_saved_plan_without_a_delete_snapshot_returns_an_error_before_mutation
             assert!(text.contains("generate a new plan"), "{text}");
         }
         assert!(!text.contains("panicked"), "{text}");
+    }
+}
+
+#[test]
+fn delete_cycle_stops_removal_and_unignoring_releases_it() {
+    let s = Scenario::mutual("01", "");
+    s.write("main.crn", "");
+    s.write("readers.crn", "");
+    for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+        assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+    }
+    s.write("main.crn", resource("a", "a", "comment = d.identifier"));
+    s.write("readers.crn", reader("comment = 'x'", ""));
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.d"]);
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &[]);
+    assert_eq!(s.actual("d")["comment"], "x");
+    s.write("main.crn", "");
+    s.write("readers.crn", "");
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.a", "delete test.resource.d"]);
+    s.before("delete test.resource.a", "delete test.resource.d");
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn delete_ring_stops_all_removals_but_allows_removing_one_reader() {
+    for (label, all) in [("05/all", true), ("05/b", false)] {
+        let s = Scenario::ring(label, "");
+        let b = s.row("b");
+        s.write(
+            "main.crn",
+            if all {
+                String::new()
+            } else {
+                resource("a", "a", "comment = d.identifier") + &reader("comment = 'x'", "comment")
+            },
+        );
+        if all {
+            s.stopped_delete_cycle(
+                COMMANDS,
+                &[
+                    "`mock.test.resource.a`",
+                    "`mock.test.resource.b`",
+                    "`mock.test.resource.d`",
+                ],
+            );
+        } else {
+            s.unchanged(PLAN, 0);
+            s.run(APPLY, 0);
+            s.mutations_are(&["update test.resource.a", "delete test.resource.b"]);
+            s.before("update test.resource.a", "delete test.resource.b");
+            s.gone("b", &b);
+            assert_eq!(s.rows().len(), 2);
+            s.edges_are("a", &["d"]);
+            s.edges_are("d", &["a"]);
+        }
+    }
+}
+
+#[test]
+fn delete_cycle_stops_renamed_replacements_before_creates() {
+    for (label, next) in [
+        ("06a", resource("a", "a2", "replacement_key = 'k2'")),
+        (
+            "06b",
+            resource("a", "a2", "replacement_key = 'k2' comment = d.identifier")
+                + &resource(
+                    "d",
+                    "d2",
+                    "replacement_key = 'k2' comment = 'x' directives { ignore_changes = [comment] }",
+                ),
+        ),
+    ] {
+        let s = Scenario::mutual(label, "replacement_key = 'k1'");
+        s.write("main.crn", &next);
+        s.write("readers.crn", "");
+        for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+            assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+        }
+        if label == "06b" {
+            s.write(
+                "main.crn",
+                resource("a", "a", "replacement_key = 'k1' comment = d.identifier"),
+            );
+            s.write(
+                "readers.crn",
+                reader("replacement_key = 'k1' comment = 'x'", ""),
+            );
+            s.run(APPLY, 0);
+            s.mutations_are(&["update test.resource.d"]);
+            s.edges_are("d", &[]);
+            s.write("main.crn", next);
+            s.write("readers.crn", "");
+            s.run(APPLY, 0);
+            s.mutations_are(&[
+                "create test.resource.a",
+                "create test.resource.d",
+                "delete test.resource.a",
+                "delete test.resource.d",
+            ]);
+            s.before("delete test.resource.a", "delete test.resource.d");
+            assert!(
+                s.rows()
+                    .iter()
+                    .all(|row| { row["deposed"].as_array().is_none_or(|old| old.is_empty()) })
+            );
+            assert_eq!(s.rows().len(), 2);
+            assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 2);
+            assert_eq!(s.actual("a")["name"], "a2");
+            assert_eq!(s.actual("d")["name"], "d2");
+            s.no_changes();
+        }
+    }
+}
+
+#[test]
+fn delete_cycle_keeps_replaced_producer_with_live_reader() {
+    let s = Scenario::replaced_mutual("06d");
+    let text = s.unchanged(PLAN, 0);
+    for expected in [
+        "Plan: 0 to add, 0 to change, 0 to destroy.",
+        "the old object is kept",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn replacing_delete_ring_stops_before_creates_and_unignoring_releases_it() {
+    let s = Scenario::ring("61", "replacement_key = 'k1'");
+    let next = resource("a", "a2", "replacement_key = 'k2' comment = b.identifier")
+        + &resource("b", "b2", "replacement_key = 'k2' comment = d.identifier")
+        + &resource(
+            "d",
+            "d2",
+            "replacement_key = 'k2' comment = 'x' directives { ignore_changes = [comment] }",
+        );
+    s.write("main.crn", &next);
+    s.stopped_delete_cycle(
+        COMMANDS,
+        &[concat!(
+            "`mock.test.resource.a` -> `mock.test.resource.d` -> ",
+            "`mock.test.resource.b` -> `mock.test.resource.a`",
+        )],
+    );
+    s.write(
+        "main.crn",
+        resource("a", "a", "replacement_key = 'k1' comment = b.identifier")
+            + &resource("b", "b", "replacement_key = 'k1' comment = d.identifier")
+            + &reader("replacement_key = 'k1' comment = 'x'", ""),
+    );
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.d"]);
+    s.edges_are("d", &[]);
+    assert_eq!(s.actual("d")["comment"], "x");
+    s.write("main.crn", next);
+    s.run(APPLY, 0);
+    s.mutations_are(&[
+        "create test.resource.a",
+        "create test.resource.b",
+        "create test.resource.d",
+        "delete test.resource.a",
+        "delete test.resource.b",
+        "delete test.resource.d",
+    ]);
+    s.before("delete test.resource.a", "delete test.resource.b");
+    s.before("delete test.resource.b", "delete test.resource.d");
+    assert!(
+        s.rows()
+            .iter()
+            .all(|row| { row["deposed"].as_array().is_none_or(|old| old.is_empty()) })
+    );
+    assert_eq!(s.rows().len(), 3);
+    assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 3);
+    for identity in ["a", "b", "d"] {
+        assert_eq!(s.actual(identity)["name"], format!("{identity}2"));
+    }
+    s.no_changes();
+}
+
+#[test]
+fn no_change_apply_preserves_delete_cycle_until_an_attribute_changes() {
+    let s = Scenario::mutual("62", "");
+    s.external("d", "comment", json!("ext"));
+    s.write("readers.crn", reader("comment = 'ext'", ""));
+    let text = s.unchanged(APPLY, 0);
+    assert!(text.contains("No changes"), "{text}");
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &["a"]);
+    s.write("main.crn", "");
+    s.write("readers.crn", "");
+    for text in s.stopped_delete_cycle(COMMANDS, &["reports no changes"]) {
+        assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+    }
+    s.write(
+        "main.crn",
+        resource(
+            "a",
+            "a",
+            "comment = d.identifier tags = { refresh = 'dependencies' }",
+        ),
+    );
+    s.write("readers.crn", reader("comment = 'ext'", ""));
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.a"]);
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &[]);
+    assert_eq!(s.actual("d")["comment"], "ext");
+    s.write("main.crn", "");
+    s.write("readers.crn", "");
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.a", "delete test.resource.d"]);
+    s.before("delete test.resource.a", "delete test.resource.d");
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn delete_cycle_stops_removal_of_last_reader_of_old_generation() {
+    let s = Scenario::replaced_mutual("07b");
+    let a = s.row("a");
+    let old = a["deposed"][0]["identifier"].as_str().unwrap();
+    s.write(
+        "main.crn",
+        resource("a", "a2", "replacement_key = 'k2' comment = 'x'"),
+    );
+    s.write("readers.crn", "");
+    for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+        assert_two_member_delete_cycle(&text, "the old object of `mock.test.resource.a`");
+    }
+    s.write(
+        "readers.crn",
+        reader("replacement_key = 'k1' comment = 'x'", ""),
+    );
+    s.run(APPLY, 0);
+    s.mutations_are(&[
+        "update test.resource.a",
+        "update test.resource.d",
+        "delete test.resource.a",
+    ]);
+    assert!(s.json(MOCK)["states"].get(old).is_none());
+    assert!(
+        s.row("a")["deposed"]
+            .as_array()
+            .is_none_or(|old| old.is_empty())
+    );
+    assert_eq!(
+        s.row("a")["current"]["identifier"],
+        a["current"]["identifier"]
+    );
+    assert_eq!(s.rows().len(), 2);
+    assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 2);
+    s.no_changes();
+}
+
+#[test]
+fn delete_cycle_stops_ignored_for_children_before_deletes() {
+    let children = |comment| {
+        format!(
+            "let cs = for (i, k) in ['p','q'] {{\n\
+               mock.test.resource {{ name = \"c-${{i}}-${{k}}\" comment = {comment}\n\
+                 directives {{ ignore_changes = [comment] }} }}\n\
+             }}\n"
+        )
+    };
+    let s = Scenario::applied("09", &(producer("a") + &children("a.identifier")));
+    s.write(
+        "main.crn",
+        resource("a", "a", "comment = cs[0].identifier") + &children("'x'"),
+    );
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.a"]);
+    s.edges_are("a", &["cs[0]"]);
+    for child in ["cs[0]", "cs[1]"] {
+        s.edges_are(child, &["a"]);
+        assert_eq!(s.actual(child)["comment"], s.actual("a")["identifier"]);
+    }
+    s.write("main.crn", "");
+    s.stopped_delete_cycle(
+        COMMANDS,
+        &["`mock.test.resource.a`", "`mock.test.resource.cs[0]`"],
+    );
+}
+
+#[test]
+fn delete_cycle_in_deferred_teardown_stops_before_mutations_and_can_be_released() {
+    let g = "let g = mock.test.deferred_source { name = 'g' }\n";
+    let children = |comment| {
+        format!(
+            "let cs = for (i, n) in ['p','q'] {{\n\
+               mock.test.resource {{ name = \"c-${{n}}\" comment = {comment}\n\
+                 directives {{ ignore_changes = [comment] }} }}\n\
+             }}\n"
+        )
+    };
+    let s = Scenario::applied(
+        "deferred teardown cycle",
+        &(g.to_owned() + &children("a.identifier") + &producer("a")),
+    );
+    let previous =
+        g.to_owned() + &children("'x'") + &resource("a", "a", "comment = cs[0].identifier");
+    s.write("main.crn", &previous);
+    s.run(APPLY, 0);
+    s.edges_are("a", &["cs[0]"]);
+    for child in ["cs[0]", "cs[1]"] {
+        s.edges_are(child, &["a"]);
+        assert_eq!(s.actual(child)["comment"], s.actual("a")["identifier"]);
+    }
+    let next = "let g = mock.test.deferred_source { name = 'g2' }\n\
+                let cs = for v in g.generated_strings {\n\
+                  mock.test.resource {\n\
+                    name = \"c-${v}\"\n\
+                    comment = 'x'\n\
+                    directives { ignore_changes = [comment] }\n\
+                  }\n\
+                }\n"
+    .to_owned()
+        + &producer("zz");
+    s.write("main.crn", &next);
+    let state = fs::read(s.temp.path().join(STATE)).unwrap();
+    let outputs = s.stopped_delete_cycle(
+        &[PLAN, APPLY],
+        &[
+            "`mock.test.resource.a`",
+            "`mock.test.resource.cs[0]`",
+            "Or add `removed { from = mock.test.resource \"a\" }`",
+        ],
+    );
+    let messages: Vec<_> = outputs
+        .iter()
+        .map(|text| {
+            text.split_once("these resources cannot be deleted")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap()
+        })
+        .collect();
+    for message in &messages {
+        for member in ["`mock.test.resource.a`", "`mock.test.resource.cs[0]`"] {
+            assert!(message.contains(member), "{message}");
+        }
+    }
+    assert_eq!(messages[0], messages[1]);
+    assert_eq!(fs::read(s.temp.path().join(STATE)).unwrap(), state);
+    assert_eq!(s.actual("g")["name"], "g");
+    assert!(s.rows().iter().all(|row| row["identity"] != "zz"));
+
+    s.write(
+        "main.crn",
+        previous.replace("directives { ignore_changes = [comment] }", ""),
+    );
+    s.run(APPLY, 0);
+    for child in ["cs[0]", "cs[1]"] {
+        s.edges_are(child, &[]);
+        assert_eq!(s.actual(child)["comment"], "x");
+    }
+    s.write("main.crn", next);
+    s.run(APPLY, 0);
+    assert_eq!(s.rows().len(), 4);
+    assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 4);
+    for (identity, name) in [("g", "g2"), ("cs.x", "c-x"), ("cs.y", "c-y"), ("zz", "zz")] {
+        assert_eq!(s.actual(identity)["name"], name);
+    }
+}
+
+#[test]
+fn delete_cycle_from_explicit_dependency_can_be_released() {
+    let s = Scenario::applied(
+        "10",
+        &configuration("a", "comment = SOURCE.identifier", "comment"),
+    );
+    s.write(
+        "main.crn",
+        resource("a", "a", "directives { depends_on = [d] }") + &reader("comment = 'x'", "comment"),
+    );
+    s.run(APPLY, 0);
+    s.edges_are("a", &[]);
+    s.edges_are("d", &["a"]);
+    assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
+    s.write("main.crn", "");
+    for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+        assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+    }
+    s.write(
+        "main.crn",
+        producer("a") + &reader("comment = 'x'", "comment"),
+    );
+    s.run(APPLY, 0);
+    s.write("main.crn", "");
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.d", "delete test.resource.a"]);
+    s.before("delete test.resource.d", "delete test.resource.a");
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn delete_cycle_after_failed_update_can_be_recovered() {
+    let s = Scenario::applied(
+        "14",
+        &(producer("y") + &resource("n", "n", "comment = y.identifier")),
+    );
+    let reversed = resource("y", "y", "comment = n.identifier") + &producer("n");
+    s.write("main.crn", &reversed);
+    let text = s.run_env(
+        APPLY,
+        &[("CARINA_MOCK_UPDATE_FAIL_FOR", "test.resource.n")],
+        1,
+    );
+    assert!(
+        text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested"),
+        "{text}"
+    );
+    s.mutations_are(&["update test.resource.y"]);
+    s.edges_are("y", &["n"]);
+    s.edges_are("n", &["y"]);
+    s.write("main.crn", "");
+    s.stopped_delete_cycle(
+        COMMANDS,
+        &["`mock.test.resource.y`", "`mock.test.resource.n`"],
+    );
+    s.write("main.crn", reversed);
+    s.run(APPLY, 0);
+    s.mutations_are(&["update test.resource.n"]);
+    s.edges_are("n", &[]);
+    s.write("main.crn", "");
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.y", "delete test.resource.n"]);
+    s.before("delete test.resource.y", "delete test.resource.n");
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn delete_cycle_stops_unrelated_create() {
+    let s = Scenario::mutual("17", "");
+    s.write("main.crn", producer("z"));
+    s.write("readers.crn", "");
+    for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+        assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+    }
+}
+
+#[test]
+fn removed_block_breaks_delete_cycle_without_deleting_producer() {
+    let s = Scenario::mutual("11", "");
+    let (a, d) = (s.actual("a"), s.row("d"));
+    s.write("main.crn", "removed { from = mock.test.resource \"a\" }\n");
+    s.write("readers.crn", "");
+    s.unchanged(PLAN, 0);
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.d"]);
+    s.gone("d", &d);
+    assert!(s.rows().is_empty());
+    let mock = s.json(MOCK);
+    assert_eq!(mock["states"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        mock["states"].as_object().unwrap().values().next().unwrap(),
+        &a
+    );
+}
+
+#[test]
+fn removed_suggestion_breaks_delete_cycle_with_current_and_old_objects() {
+    let s = Scenario::replaced_mutual("11/replaced");
+    let (a, d) = (s.row("a"), s.row("d"));
+    let removed = "removed { from = mock.test.resource \"d\" }";
+    s.write("main.crn", "");
+    s.write("readers.crn", "");
+    s.stopped_delete_cycle(COMMANDS, &[&format!("Or add `{removed}`")]);
+    s.write("main.crn", removed);
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.a", "delete test.resource.a"]);
+    s.gone("a", &a);
+    let mock = s.json(MOCK);
+    assert!(
+        mock["states"]
+            .get(a["deposed"][0]["identifier"].as_str().unwrap())
+            .is_none()
+    );
+    assert!(s.rows().is_empty());
+    assert_eq!(mock["states"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        mock["states"][d["current"]["identifier"].as_str().unwrap()],
+        d["current"]["attributes"]
+    );
+}
+
+#[test]
+fn acyclic_ignored_reader_is_deleted_before_producer() {
+    let s = Scenario::applied(
+        "15",
+        &configuration("a", "comment = SOURCE.identifier", "comment"),
+    );
+    s.write("main.crn", "");
+    s.unchanged(PLAN, 0);
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.d", "delete test.resource.a"]);
+    s.before("delete test.resource.d", "delete test.resource.a");
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn saved_delete_cycle_stops_before_mutations() {
+    let s = Scenario::applied(
+        "04",
+        &configuration("a", "comment = SOURCE.identifier", "comment"),
+    );
+    s.write("main.crn", "");
+    s.unchanged(SAVE, 0);
+    let mut plan = s.json("f.plan");
+    let effects = plan["plan"]["effects"].as_array_mut().unwrap();
+    let d = effects
+        .iter()
+        .filter_map(|effect| effect.get("Delete"))
+        .find(|delete| delete["id"]["identity"] == "d")
+        .unwrap();
+    let dependencies = d["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(dependencies[0]["identity"], "a");
+    let mut dependency = dependencies[0].clone();
+    dependency["identity"] = json!("d");
+    // Stand in for a plan saved before deletion-cycle validation existed.
+    let a = effects
+        .iter_mut()
+        .filter_map(|effect| effect.get_mut("Delete"))
+        .find(|delete| delete["id"]["identity"] == "a")
+        .unwrap();
+    assert_eq!(a["dependencies"], json!([]));
+    a["dependencies"] = json!([dependency]);
+    s.write("f.plan", serde_json::to_vec_pretty(&plan).unwrap());
+    for text in s.stopped_delete_cycle(&[SAVED_APPLY], &["reports no changes"]) {
+        assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
     }
 }
