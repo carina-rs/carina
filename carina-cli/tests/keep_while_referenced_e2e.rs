@@ -1038,15 +1038,24 @@ fn retargeted_ignored_edges_keep_producer_when_destroy_of_reader_fails() {
 }
 
 #[test]
-fn resumed_creates_keep_prior_edges_through_success_and_identifier_read_failure() {
+fn resumed_creates_release_prior_edges_only_after_reading_the_new_value() {
     for mode in ["resumed", "identifier_reported_read_failed"] {
         let mut s = Scenario::pending(&format!("55/{mode}"), "plain");
         s.resume = mode;
         s.write("main.crn", producer("a") + &shaped("plain", "n", false));
         s.run(APPLY, if mode == "resumed" { 0 } else { 1 });
         assert_eq!(s.row("d")["current"]["kind"], "applied");
-        s.edges_are("d", &["a", "n"]);
         let a = s.row("a");
+        if mode == "resumed" {
+            s.edges_are("d", &["n"]);
+            assert_eq!(s.actual("d")["comment"], s.actual("n")["identifier"]);
+            s.write("main.crn", shaped("plain", "n", false));
+            s.run(APPLY, 0);
+            s.gone("a", &a);
+            s.no_changes();
+            continue;
+        }
+        s.edges_are("d", &["a", "n"]);
         s.external("d", "comment", s.actual("a")["identifier"].clone());
         s.write("main.crn", shaped("plain", "n", false));
         s.unchanged(PLAN, 0);
@@ -1071,6 +1080,175 @@ fn resumed_creates_keep_prior_edges_through_success_and_identifier_read_failure(
         assert_eq!(s.actual("d")["comment"], s.actual("n")["identifier"]);
         s.no_changes();
     }
+}
+
+#[test]
+fn released_values_do_not_make_cycles_with_an_unrelated_ignored_attribute() {
+    for case in ["u1b", "ob", "u2", "oa"] {
+        let (ignored, fields) = if case == "oa" {
+            ("comment", "comment = 'img:v1'")
+        } else {
+            ("tags", "tags = { k = 'v' }")
+        };
+        let d = |source| reader(&format!("parent = {source}.identifier {fields}"), ignored);
+        let s = Scenario::applied(case, &(producer("a") + &producer("n") + &d("a")));
+        if case == "oa" {
+            s.external("d", "comment", json!("img:v2"));
+        }
+        if case == "u2" {
+            s.write("main.crn", producer("a") + &producer("n") + &d("n"));
+            s.run(APPLY, 0);
+        }
+        s.write(
+            "main.crn",
+            resource("a", "a", "comment = d.identifier") + &producer("n") + &d("n"),
+        );
+        s.run(APPLY, 0);
+        s.edges_are("d", &["n"]);
+        s.edges_are("a", &["d"]);
+        if case == "oa" {
+            assert_eq!(s.actual("d")["comment"], "img:v2");
+        }
+        let args = if matches!(case, "ob" | "u2") {
+            s.write(
+                "main.crn",
+                if case == "u2" {
+                    producer("n")
+                } else {
+                    String::new()
+                },
+            );
+            s.run(PLAN, 0);
+            APPLY
+        } else {
+            DESTROY
+        };
+        s.run(args, 0);
+        s.before("delete test.resource.a", "delete test.resource.d");
+        if case == "u2" {
+            assert_eq!(s.rows().len(), 1);
+            assert_eq!(s.row("n")["identity"], "n");
+        } else {
+            s.before("delete test.resource.d", "delete test.resource.n");
+            assert!(s.rows().is_empty());
+            assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn resumed_create_with_new_values_can_reverse_the_prior_dependency() {
+    let mut s = Scenario::pending("q3", "plain");
+    s.resume = "resumed";
+    s.write(
+        "main.crn",
+        resource("a", "a", "comment = d.identifier") + &shaped("plain", "n", false),
+    );
+    s.run(PLAN, 0);
+    s.run(APPLY, 0);
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &["n"]);
+    assert_eq!(s.actual("d")["comment"], s.actual("n")["identifier"]);
+    s.run(APPLY, 0);
+    s.run(DESTROY, 0);
+    s.before("delete test.resource.a", "delete test.resource.d");
+    s.before("delete test.resource.d", "delete test.resource.n");
+    assert!(s.rows().is_empty());
+    s.run(APPLY, 0);
+    s.edges_are("a", &["d"]);
+    s.edges_are("d", &["n"]);
+    s.run(DESTROY, 0);
+    assert!(s.rows().is_empty());
+    assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn orphan_with_failed_delete_keeps_the_producer_after_its_move() {
+    let s = Scenario::applied(
+        "o8",
+        &configuration("a", "comment = SOURCE.identifier", "comment"),
+    );
+    let a = s.actual("a");
+    s.write(
+        "main.crn",
+        resource("aa", "a", "")
+            + &producer("n")
+            + "moved { from = mock.test.resource 'a' to = mock.test.resource 'aa' }\n",
+    );
+    let failure = [("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.d")];
+    let text = s.run_env(APPLY, &failure, 1);
+    assert!(
+        text.contains("CARINA_MOCK_DELETE_FAIL_FOR requested"),
+        "{text}"
+    );
+    assert_eq!(s.actual("aa"), a);
+    s.edges_are("d", &["aa"]);
+    s.write("main.crn", producer("n"));
+    s.run(PLAN, 0);
+    let text = s.run_env(APPLY, &failure, 1);
+    assert!(
+        text.contains("CARINA_MOCK_DELETE_FAIL_FOR requested"),
+        "{text}"
+    );
+    s.mutations_are(&[]);
+    assert_eq!(s.actual("aa"), a);
+    s.edges_are("d", &["aa"]);
+    s.run(DESTROY, 0);
+    s.before("delete test.resource.d", "delete test.resource.aa");
+    assert!(s.rows().is_empty());
+}
+
+#[test]
+fn a_configured_tag_value_never_identifies_the_removed_producer() {
+    let d = |source| {
+        reader(
+            &format!("parent = {source}.identifier tags = {{ env = 'dev' }}"),
+            "tags",
+        )
+    };
+    let s = Scenario::new(
+        "f1",
+        &(resource("a", "a", "tags = { owner = 'prod' }") + &d("a")),
+    );
+    s.run_env(APPLY, &[("CARINA_MOCK_IDENTIFIER_SUFFIX", "app-prod")], 0);
+    let a = s.row("a");
+    s.external("d", "tags", json!({"env": "prod"}));
+    s.write("main.crn", producer("n") + &d("n"));
+    s.run(PLAN, 0);
+    s.run(APPLY, 0);
+    s.gone("a", &a);
+    s.edges_are("d", &["n"]);
+    assert_eq!(s.actual("d")["tags"], json!({"env": "prod"}));
+}
+
+#[test]
+fn failed_destroy_of_a_retargeted_reader_does_not_keep_the_released_producer() {
+    let d = |source| {
+        reader(
+            &format!("parent = {source}.identifier tags = {{ k = 'v' }}"),
+            "tags",
+        )
+    };
+    let s = Scenario::applied("v3", &(producer("a") + &producer("n") + &d("a")));
+    let a = s.row("a");
+    s.write("main.crn", producer("a") + &producer("n") + &d("n"));
+    s.run(APPLY, 0);
+    s.edges_are("d", &["n"]);
+    let text = s.run_env(
+        DESTROY,
+        &[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.d")],
+        1,
+    );
+    assert!(
+        text.contains("CARINA_MOCK_DELETE_FAIL_FOR requested"),
+        "{text}"
+    );
+    s.mutations_are(&["delete test.resource.a"]);
+    s.gone("a", &a);
+    s.edges_are("d", &["n"]);
+    assert_eq!(s.rows().len(), 2);
+    s.run(DESTROY, 0);
+    assert!(s.rows().is_empty());
 }
 
 #[test]
@@ -1135,6 +1313,13 @@ fn destroy_mutual_use_reports_and_accepts_removing_the_ignored_attribute() {
     );
     assert!(
         text.contains("this sets the configured value or replaces the resource"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "This does not release a value held through `ignore_changes`: \
+             only taking that attribute out, or removing the use, does."
+        ),
         "{text}"
     );
     // Follow the diagnostic literally: unignore, apply the configured value,

@@ -25,10 +25,12 @@ impl ReleaseWitness {
 
 /// The single CLI-to-state adapter that can unwrap a final desired capability.
 /// Its contents are borrowed only for the immediately following state write.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_resource_state<S: Clone, R: ReferenceEquality>(
     resource: &ResolvedResource<S>,
     source: ResourceStateWrite<'_>,
     existing: Option<&ResourceState>,
+    targets: carina_state::DependencyTargetRows<'_>,
     schema: Option<&carina_core::schema::CompiledResourceSchema>,
     desired: Option<&ReleaseWitness>,
     preferred_hashes: Option<&PersistedAttributes>,
@@ -38,6 +40,7 @@ pub(crate) fn write_resource_state<S: Clone, R: ReferenceEquality>(
         resource,
         source,
         existing,
+        targets,
         schema,
         desired.map(|witness| &witness.release_values),
         preferred_hashes,

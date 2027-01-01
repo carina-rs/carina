@@ -542,6 +542,8 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
         &created,
         &create_state,
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         Some(schema),
         RowBasis::Applied(
             &create_request,
@@ -1752,6 +1754,8 @@ fn test_plan_verify_idempotency_anonymous_resource_with_prefix() {
         &resolved(resources_run1[0].clone()),
         &applied_state,
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         RowBasis::Applied(
             &AcceptedRequest::from_create_permit_for_test(
@@ -1889,6 +1893,8 @@ fn test_plan_verify_idempotency_iam_role_with_prefix_and_path() {
         &resolved(resources_run1[0].clone()),
         &applied_state,
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         RowBasis::Applied(
             &AcceptedRequest::from_create_permit_for_test(

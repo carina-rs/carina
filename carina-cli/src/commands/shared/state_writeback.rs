@@ -4,7 +4,7 @@
 //! `StateFile`: cleaning admitted compatibility records, building the post-apply state,
 //! resolving exports, and (for destroy) removing destroyed resources.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::output_style::Colorize;
@@ -2460,6 +2460,7 @@ fn recover_failed_upsert<S>(
         planned.resource,
         record,
         existing,
+        inputs.prior.dependency_target_rows(inputs.schemas),
         old_generations.into_iter().filter_map(|mut depose| {
             let deleted = |address: &ResourceId| {
                 identifier_was_successfully_deleted(
@@ -2813,6 +2814,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     }
     let create_resources =
         carina_state::CreateRowResources::new(execution_resources(sorted_resources, cumulative));
+    let mut rewritten_rows = std::collections::BTreeSet::new();
     for (id, planned) in &writeback.upserts {
         if writeback.failed_rows.contains(id) {
             continue;
@@ -2850,6 +2852,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                     basis: RowBasis::Applied(request, &metadata),
                                 },
                                 existing,
+                                prior.dependency_target_rows(schemas),
                                 schema,
                                 final_desired,
                                 preferred_hashes,
@@ -2870,6 +2873,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                     basis: RowBasis::Imported,
                                 },
                                 existing,
+                                prior.dependency_target_rows(schemas),
                                 schema,
                                 final_desired,
                                 preferred_hashes,
@@ -2888,6 +2892,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                     basis: RowBasis::Carried(&metadata),
                                 },
                                 existing,
+                                prior.dependency_target_rows(schemas),
                                 schema,
                                 final_desired,
                                 preferred_hashes,
@@ -2901,6 +2906,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                             resource,
                             carina_state::ResourceStateWrite::Observation(identified, &metadata),
                             existing,
+                            prior.dependency_target_rows(schemas),
                             schema,
                             final_desired,
                             preferred_hashes,
@@ -2916,6 +2922,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                     AppError::from_resource_state_encoding(id.clone(), source)
                                 })?,
                                 existing,
+                                prior.dependency_target_rows(schemas),
                                 schema,
                                 preferred_hashes,
                                 &metadata,
@@ -2934,6 +2941,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                                         AppError::from_resource_state_encoding(id.clone(), source)
                                     })?,
                                 existing,
+                                prior.dependency_target_rows(schemas),
                                 schema,
                                 comparison,
                             )
@@ -2942,6 +2950,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 },
             )??;
             state.upsert_resource(resource_state)?;
+            rewritten_rows.insert(resource.resolved_id());
             Ok(())
         })();
         if let Err(error) = row_result {
@@ -3034,6 +3043,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     let mut recovered_fallbacks = HashMap::new();
     for id in &writeback.failed_rows {
         state.restore_resource_row(prior, id);
+        rewritten_rows.remove(&ResolvedResourceId::new(id.clone()));
         if let Some(planned) = upsert_at_address(&writeback.upserts, id)
             && let Some(fallback) = recover_failed_upsert(
                 &mut state,
@@ -3042,10 +3052,12 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 &mut writeback.failures,
             )
         {
+            rewritten_rows.insert(ResolvedResourceId::new(id.clone()));
             recovered_fallbacks.insert(id.clone(), fallback);
         }
     }
 
+    let mut completed_moves = BTreeMap::new();
     for authority in plan.move_authorities() {
         let failed_source = writeback.failed_rows.contains(authority.from());
         let failed_destination = writeback.failed_rows.contains(authority.to());
@@ -3055,17 +3067,31 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             None
         } else if writeback.moved_from_rows.contains(authority.from()) {
             match state.complete_resource_move(authority) {
-                Ok(_) => continue,
+                Ok(_) => {
+                    completed_moves.insert(
+                        ResolvedResourceId::new(authority.from().clone()),
+                        ResolvedResourceId::new(authority.to().clone()),
+                    );
+                    continue;
+                }
                 Err(error) => Some(error),
             }
         } else {
             continue;
         };
         if !recovered_fallbacks.contains_key(authority.from()) {
+            completed_moves.retain(|from, to| {
+                from.as_inner() != authority.from() && to.as_inner() != authority.from()
+            });
             state.restore_resource_row(prior, authority.from());
+            rewritten_rows.remove(&ResolvedResourceId::new(authority.from().clone()));
             restored_rows.insert(authority.from().clone());
         }
+        completed_moves.retain(|from, to| {
+            from.as_inner() != authority.to() && to.as_inner() != authority.to()
+        });
         state.restore_resource_row(prior, authority.to());
+        rewritten_rows.remove(&ResolvedResourceId::new(authority.to().clone()));
         restored_rows.insert(authority.to().clone());
         let planned = writeback.upserts.get(authority.to());
         if let Some(error) = move_error {
@@ -3089,6 +3115,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                 &mut writeback.failures,
             )
         {
+            rewritten_rows.insert(ResolvedResourceId::new(authority.to().clone()));
             recovered_fallbacks.insert(authority.to().clone(), fallback);
         }
     }
@@ -3100,10 +3127,10 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &writeback.upserts,
         plan,
     );
-    // Apply/recovery metadata can conservatively retain any kind of old value
-    // edge. Once neither a current nor a deposed row has the target address,
-    // a non-desired edge cannot protect a managed object anymore. Prune all
-    // such edges: v23 does not record which earlier apply retained an edge.
+    state.map_unwritten_value_dependencies(&rewritten_rows, &completed_moves);
+    // Only a target removed during this write proves its old edges obsolete.
+    // Pre-existing dangling edges may belong to preserved or restored rows;
+    // absence alone cannot retire their dependency evidence after a failure.
     let desired_dependencies = execution_resources(sorted_resources, cumulative)
         .map(|resource| {
             (
@@ -3112,7 +3139,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             )
         })
         .collect();
-    state.prune_absent_value_dependencies(&desired_dependencies);
+    state.prune_absent_value_dependencies(prior, &desired_dependencies);
     let failures = finish_row_failures(
         &state,
         writeback.failures,
@@ -3219,6 +3246,7 @@ pub(crate) fn apply_destroy_to_state(
     destroyed: &[DestroyedInstance],
     write: DestroyStateWrite,
 ) {
+    let prior = state.clone();
     for destroyed in destroyed {
         match &destroyed.generation {
             EffectGeneration::Current => {
@@ -3240,7 +3268,7 @@ pub(crate) fn apply_destroy_to_state(
     }
     // Partial destroy can leave surviving readers with conservative edges to
     // rows that were deleted. Destroy has no desired value edges to preserve.
-    state.prune_absent_value_dependencies(&Default::default());
+    state.prune_absent_value_dependencies(&prior, &Default::default());
     match write {
         DestroyStateWrite::Checkpoint => {}
         DestroyStateWrite::Final(completion) => {
@@ -4090,6 +4118,91 @@ mod apply_state_save_tests {
                 .as_str(),
             "after-id"
         );
+    }
+
+    #[test]
+    fn unwritten_and_deposed_readers_follow_only_completed_producer_moves() {
+        for rolled_back in [false, true] {
+            let destination =
+                resolved(Resource::with_provider("mock", "test.resource", "aa", None));
+            let source =
+                ResolvedResourceId::with_provider_identity("mock", "test.resource", "a", None);
+            let mut reader =
+                ResourceState::try_applied("test.resource", "d", "mock", "d-id").unwrap();
+            reader.dependency_bindings = crate::test_support::persisted([source.clone()]);
+            reader.deposed.push(DeposedInstance::from_persisted_json(
+                DeposedKey::new_unique(),
+                "old-d".into(),
+                None,
+                HashMap::new(),
+                reader.dependency_bindings.clone(),
+            ));
+            let mut prior = StateFile::new();
+            prior
+                .upsert_resource(
+                    ResourceState::try_applied("test.resource", "a", "mock", "a-id").unwrap(),
+                )
+                .unwrap();
+            prior.upsert_resource(reader).unwrap();
+            let mut plan = Plan::new();
+            plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                source.clone(),
+                destination.resolved_id(),
+                None,
+            )));
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![destination.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                if rolled_back {
+                    hooks.fail_state_row = Some(destination.id.to_string());
+                }
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                destination.id.clone(),
+                Applied::Moved {
+                    state: SnapshotState::existing(destination.id.clone(), [])
+                        .with_identifier("a-id"),
+                    from: source.clone(),
+                },
+            );
+            let (state, failures) = inputs
+                .build_state(
+                    prior,
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.is_empty(), !rolled_back);
+            assert_eq!(
+                state.find_resource_for_id(source.as_inner()).is_some(),
+                rolled_back
+            );
+            assert_eq!(
+                state.find_resource_for_id(&destination.id).is_some(),
+                !rolled_back
+            );
+            let reader = state.find_resource("mock", "test.resource", "d").unwrap();
+            let expected = crate::test_support::persisted([if rolled_back {
+                source
+            } else {
+                destination.resolved_id()
+            }]);
+            assert_eq!(
+                reader.dependency_bindings, expected,
+                "rolled_back={rolled_back}"
+            );
+            assert_eq!(
+                reader.deposed[0].dependency_bindings, expected,
+                "rolled_back={rolled_back}",
+            );
+        }
     }
 
     #[test]
@@ -5673,6 +5786,8 @@ mod apply_state_save_tests {
                 &resource,
                 &previous,
                 None,
+                carina_state::StateFile::new()
+                    .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
                 Some(comparison.owner_schema().schema().as_schema()),
                 RowBasis::Imported,
                 None,
@@ -7903,6 +8018,8 @@ mod apply_state_save_tests {
                 .in_flight(&fresh)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -7932,6 +8049,8 @@ mod apply_state_save_tests {
                 .in_flight(&repended)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -7952,6 +8071,8 @@ mod apply_state_save_tests {
                 .in_flight(&repended)
                 .unwrap(),
             Some(&existing),
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -7995,6 +8116,8 @@ mod apply_state_save_tests {
                 .in_flight(&source_pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -8019,6 +8142,8 @@ mod apply_state_save_tests {
                 .in_flight(&destination_pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -8125,6 +8250,18 @@ mod apply_state_save_tests {
                 ),
             )
             .expect("deposed fixture is valid");
+        // Keep the deposed reader's dependency assertion about a live producer.
+        initial
+            .upsert_resource(
+                ResourceState::try_applied(
+                    "test.Dependency",
+                    "dependency",
+                    "mock",
+                    "dependency-id",
+                )
+                .unwrap(),
+            )
+            .unwrap();
         let before = initial
             .find_resource_for_id(&id)
             .expect("row with deposed generation")
@@ -9097,6 +9234,13 @@ mod apply_state_save_tests {
         state_file
             .upsert_resource(existing)
             .expect("test state setup must be valid");
+        // The displaced generation protects a producer that is still managed.
+        state_file
+            .upsert_resource(
+                ResourceState::try_applied("ec2.InternetGateway", "igw", "awscc", "igw-id")
+                    .unwrap(),
+            )
+            .unwrap();
         let applied_state = State::<carina_core::resource::NoPlaceholder>::existing(
             id.clone(),
             HashMap::from([(

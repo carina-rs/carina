@@ -402,10 +402,11 @@ cloud.function.Function {
 }
 ```
 
-If you replace `old_key` with a new key in the configuration, the function
-still uses the old one. Carina does not delete a resource in that state.
-`plan` and `apply` stop with an error that names the resources and the ignored
-paths, and nothing changes. To continue, do one of these:
+If you remove the definition of `old_key` and refer to a new key instead, the
+function still uses the old one, so Carina does not delete it. `plan` and
+`apply` stop with an error that names the resources and the ignored paths, and
+nothing changes. This check does not cover a resource that is replaced under
+the same definition. To continue, do one of these:
 
 - Put the definition of the removed resource back.
 - Take the path out of `ignore_changes` and apply. This sends the configured

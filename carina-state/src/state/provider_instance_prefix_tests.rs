@@ -220,6 +220,7 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
                 ResourceState::from_in_flight(
                     index.in_flight(pending).unwrap(),
                     None,
+                    StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                     None,
                     None,
                     &CarriedMetadata::unchanged_for_test(),
@@ -235,6 +236,7 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
                 ResourceState::from_unknown_create_outcome(
                     index.outcome_unknown(unknown).unwrap(),
                     None,
+                    StateFile::new().dependency_target_rows(&SchemaRegistry::new()),
                     None,
                     &comparison,
                 )

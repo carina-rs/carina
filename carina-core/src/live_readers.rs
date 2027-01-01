@@ -6,7 +6,7 @@ use crate::{
     effect::{DeletedInstanceKey, Effect, EffectGeneration, deps::UnresolvedResource},
     plan::{Plan, PlanError, PlanErrorKind},
     planning_state::{PlanningCurrentKind, PlanningStateRows},
-    provider::LiftedSavedAttrs,
+    provider::{LiftedSavedAttrs, NestedWriteOnlyRecord},
     resource::{
         AbsoluteBindingAddress, ConcreteValue, ResolvedResource, ResolvedResourceId, ResourceId,
         SnapshotState, SnapshotValue, Value, ValueKind,
@@ -51,7 +51,7 @@ impl IgnoredValue {
     fn retains(
         &self,
         deleted: &BTreeSet<ResolvedResourceId>,
-        producer: &IdentifyingStrings<'_>,
+        producer: &IdentifyingStrings,
     ) -> bool {
         let independent = self.desired_equal && self.desired_dependencies.is_disjoint(deleted);
         retained_use(&self.leaf.value, independent, producer)
@@ -343,19 +343,8 @@ impl LiveReaders {
             let schema = schemas
                 .get(&id.provider, &id.resource_type, SchemaKind::Resource)
                 .map(|schema| schema.schema());
-            let producer = attributes
-                .iter()
-                .flat_map(|(key, value)| {
-                    string_leaves(
-                        key,
-                        value,
-                        schema
-                            .and_then(|schema| schema.effective_attribute(key))
-                            .map(|attribute| attribute.value_type()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let producer = IdentifyingStrings::new(identifier.as_str(), &producer, schema);
+            let producer =
+                IdentifyingStrings::from_attributes(identifier.as_str(), &attributes, None, schema);
             let mut uses = Vec::new();
             for reader in readers {
                 let usage = if reader.unfinished {
@@ -663,16 +652,91 @@ fn token_contains(text: &str, token: &str) -> bool {
         })
 }
 
-/// Computed once per deleted resource, shared by all of its ignored readers.
-struct IdentifyingStrings<'a> {
-    equality: BTreeSet<&'a str>,
-    substring: BTreeSet<&'a str>,
+/// Identifying values of one producer generation, shared by planning and state
+/// writeback. Values have no diagnostic or serialization interface.
+pub struct IdentifyingStrings {
+    equality: BTreeSet<String>,
+    substring: BTreeSet<String>,
 }
 
-impl<'a> IdentifyingStrings<'a> {
+impl IdentifyingStrings {
+    pub fn from_attributes<P: ValueKind>(
+        identifier: &str,
+        attributes: &BTreeMap<String, Value<P>>,
+        nested: Option<&NestedWriteOnlyRecord>,
+        schema: Option<&ValidatedResourceSchema>,
+    ) -> Self {
+        let mut leaves = attributes
+            .iter()
+            .flat_map(|(key, value)| {
+                string_leaves(
+                    key,
+                    value,
+                    schema
+                        .and_then(|schema| schema.effective_attribute(key))
+                        .map(|attribute| attribute.value_type()),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Walk accepted leaves directly: grafting into a partial read can lose
+        // a list leaf when its earlier elements were not returned.
+        for (attribute, accepted) in nested.into_iter().flat_map(NestedWriteOnlyRecord::iter) {
+            for (path, value) in accepted {
+                let Some(value) = value.decode() else {
+                    continue;
+                };
+                let mut ty = schema
+                    .and_then(|schema| schema.effective_attribute(attribute))
+                    .map(|attribute| attribute.value_type());
+                for segment in path.segments() {
+                    ty = ty.and_then(|ty| match segment {
+                        LeafPathSegment::ListIndex(_) => {
+                            container_child(&ty, Container::List, &mut ShapeWalkBudget::new(64))
+                        }
+                        LeafPathSegment::MapKey(_) => {
+                            container_child(&ty, Container::Map, &mut ShapeWalkBudget::new(64))
+                        }
+                        LeafPathSegment::StructField(field) => ty
+                            .find_field_with_budget(field, &mut ShapeWalkBudget::new(64))
+                            .map(|field| field.value_type()),
+                    });
+                }
+                for mut leaf in string_leaves(attribute, &value, ty) {
+                    leaf.path = LeafPath::from_segments(
+                        path.segments().iter().chain(leaf.path.segments()).cloned(),
+                    );
+                    leaves.push(leaf);
+                }
+            }
+        }
+        Self::new(identifier, &leaves, schema)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.equality.is_empty()
+    }
+
+    /// Match readable string leaves under a path. Secret hashes never supply
+    /// plain strings. This does not apply the independent-configuration exception.
+    pub fn is_held_in<P: ValueKind>(&self, value: &Value<P>, path: &LeafPath) -> bool {
+        value_at(value, path.segments()).is_some_and(|value| {
+            string_leaves("", value, None)
+                .iter()
+                .any(|leaf| self.matches(&leaf.value))
+        })
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        self.equality.contains(value)
+            || self
+                .substring
+                .iter()
+                .any(|token| token_contains(value, token))
+    }
+
     fn new(
-        identifier: &'a str,
-        producer: &'a [StringLeaf],
+        identifier: &str,
+        producer: &[StringLeaf],
         schema: Option<&ValidatedResourceSchema>,
     ) -> Self {
         let unique_name = schema.and_then(|schema| match schema.as_schema().unique_name() {
@@ -693,6 +757,13 @@ impl<'a> IdentifyingStrings<'a> {
             .iter()
             .filter(|leaf| !leaf.populated)
             .filter(|leaf| {
+                !leaf
+                    .path
+                    .segments()
+                    .iter()
+                    .any(|segment| matches!(segment, LeafPathSegment::MapKey(_)))
+            })
+            .filter(|leaf| {
                 (unique_name == Some(leaf.attribute.as_str()) && leaf.path.segments().is_empty())
                     || token_contains(identifier, &leaf.value)
                     || populated
@@ -705,6 +776,7 @@ impl<'a> IdentifyingStrings<'a> {
             .chain(populated.iter().copied())
             .chain(identifying_configured.iter().copied())
             .filter(|value| !value.is_empty())
+            .map(str::to_owned)
             .collect();
         let substring = std::iter::once(identifier)
             .chain(populated.iter().copied().filter(|value| {
@@ -715,6 +787,7 @@ impl<'a> IdentifyingStrings<'a> {
             }))
             // Configured strings, including provider echoes, are equality-only evidence.
             .filter(|value| !configured.contains(*value))
+            .map(str::to_owned)
             .collect();
         Self {
             equality,
@@ -723,13 +796,8 @@ impl<'a> IdentifyingStrings<'a> {
     }
 }
 
-fn retained_use(value: &str, independent_desired: bool, producer: &IdentifyingStrings<'_>) -> bool {
-    !independent_desired
-        && (producer.equality.contains(value)
-            || producer
-                .substring
-                .iter()
-                .any(|token| token_contains(value, token)))
+fn retained_use(value: &str, independent_desired: bool, producer: &IdentifyingStrings) -> bool {
+    !independent_desired && producer.matches(value)
 }
 
 #[cfg(test)]
@@ -864,6 +932,42 @@ mod tests {
             path: LeafPath::from_segments([]),
             value: value.into(),
             populated,
+        }
+    }
+
+    #[test]
+    fn configured_map_values_do_not_identify_a_producer_even_inside_its_identifier() {
+        let schema = ResourceSchema::new("Test")
+            .attribute(AttributeSchema::optional("alias", AttributeType::string()).build())
+            .attribute(
+                AttributeSchema::optional("tags", AttributeType::map(AttributeType::string()))
+                    .build(),
+            )
+            .attribute(AttributeSchema::provider_populated("arn", AttributeType::string()).build())
+            .validate()
+            .unwrap();
+        let attributes = BTreeMap::<String, SnapshotValue>::from([
+            ("alias".into(), text("app")),
+            (
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                    "owner".into(),
+                    text("prod"),
+                )]))),
+            ),
+            ("arn".into(), text("arn:service:role/app-prod")),
+        ]);
+        let producer =
+            IdentifyingStrings::from_attributes("role-app-prod", &attributes, None, Some(&schema));
+        for (value, held) in [("prod", false), ("app", true), ("role-app-prod", true)] {
+            assert_eq!(
+                producer.is_held_in(
+                    &text::<crate::resource::NoPlaceholder>(value),
+                    &LeafPath::from_segments([]),
+                ),
+                held,
+                "{value}",
+            );
         }
     }
 

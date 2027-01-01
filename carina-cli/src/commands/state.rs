@@ -2586,6 +2586,7 @@ fn diff_display_update_resource_with_provider(
                                 basis: RowBasis::Refreshed,
                             },
                             Some(existing_rs),
+                            state.dependency_target_rows(schemas),
                             resource_schema,
                             final_desired,
                             None,
@@ -5045,6 +5046,8 @@ mod tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -6524,6 +6527,8 @@ mod tests {
             &applied,
             &provider_state,
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             RowBasis::Applied(
                 &accepted_create,
@@ -6570,6 +6575,8 @@ mod tests {
             &desired,
             &provider_state,
             Some(&prior),
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             RowBasis::Carried(&metadata),
             None,

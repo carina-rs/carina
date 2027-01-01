@@ -742,7 +742,9 @@ validated_config.provider_plan())
              take that attribute out of `ignore_changes`, run `{apply}`, then run `{destroy}`; \
              this sets the configured value or replaces the resource\n\
              If that `{apply}` reports no changes, the recorded dependencies stay as they are: \
-             change one attribute of any resource, run `{apply}`, then run `{destroy}`.",
+             change one attribute of any resource, run `{apply}`, then run `{destroy}`. \
+             This does not release a value held through `ignore_changes`: \
+             only taking that attribute out, or removing the use, does.",
             apply = ProjectCommand::for_display_path("apply", base_dir.display()),
             destroy = ProjectCommand::for_display_path("destroy", base_dir.display()),
         ))
@@ -4090,6 +4092,61 @@ mod tests {
                 guarded: 1
             }
         );
+    }
+
+    #[test]
+    fn apply_destroy_to_state_prunes_only_edges_to_the_last_removed_generation() {
+        use carina_core::resource::StateDestroyDependencies;
+        use carina_state::{DeposedInstance, DeposedKey, ResourceState, StateFile};
+
+        let id =
+            |name| ResolvedResourceId::with_provider_identity("mock", "test.Resource", name, None);
+        let mut a = ResourceState::try_applied("test.Resource", "a", "mock", "new-a").unwrap();
+        let old_key = DeposedKey::new_unique();
+        a.deposed.push(DeposedInstance::from_persisted_json(
+            old_key.clone(),
+            "old-a".into(),
+            None,
+            HashMap::new(),
+            Default::default(),
+        ));
+        let mut d = ResourceState::try_applied("test.Resource", "d", "mock", "d-id").unwrap();
+        let edges = StateDestroyDependencies::from_test_dependencies([id("a"), id("dangling")]);
+        d.dependency_bindings = edges.clone();
+        d.deposed.push(DeposedInstance::from_persisted_json(
+            DeposedKey::new_unique(),
+            "old-d".into(),
+            None,
+            HashMap::new(),
+            edges.clone(),
+        ));
+        let mut state = StateFile::new();
+        state.upsert_resource(a).unwrap();
+        state.upsert_resource(d).unwrap();
+        apply_destroy_to_state(
+            &mut state,
+            &[DestroyedInstance {
+                id: id("a"),
+                generation: EffectGeneration::Current,
+            }],
+            DestroyStateWrite::Checkpoint,
+        );
+        let reader = state.find_resource_for_id(id("d").as_inner()).unwrap();
+        assert_eq!(reader.dependency_bindings, edges);
+        assert_eq!(reader.deposed[0].dependency_bindings, edges);
+
+        apply_destroy_to_state(
+            &mut state,
+            &[DestroyedInstance {
+                id: id("a"),
+                generation: EffectGeneration::Deposed(old_key),
+            }],
+            DestroyStateWrite::Checkpoint,
+        );
+        let reader = state.find_resource_for_id(id("d").as_inner()).unwrap();
+        let expected = StateDestroyDependencies::from_test_dependencies([id("dangling")]);
+        assert_eq!(reader.dependency_bindings, expected);
+        assert_eq!(reader.deposed[0].dependency_bindings, expected);
     }
 
     #[test]

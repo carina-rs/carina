@@ -434,6 +434,8 @@ mod tests {
                 .in_flight(&pending)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             None,
             &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -455,6 +457,8 @@ mod tests {
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
+            carina_state::StateFile::new()
+                .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
         );

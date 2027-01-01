@@ -5818,6 +5818,8 @@ fn moved_in_flight_rebinds_resume_to_destination() {
             .in_flight(&pending)
             .unwrap(),
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         None,
         &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -6134,6 +6136,8 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
             .in_flight(&pending)
             .unwrap(),
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         None,
         &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -6388,6 +6392,8 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
             .in_flight(&pending)
             .unwrap(),
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         None,
         &carina_core::executor::CarriedMetadata::unchanged_for_test(),
@@ -9017,6 +9023,8 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
             .in_flight(&pending)
             .unwrap(),
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         None,
         &carina_core::executor::CarriedMetadata::unchanged_for_test(),

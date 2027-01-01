@@ -533,6 +533,8 @@ pub(crate) fn fixture_in_flight_create(
             .in_flight(&pending)
             .expect("fixture continuation matches its resource"),
         None,
+        carina_state::StateFile::new()
+            .dependency_target_rows(&carina_core::schema::SchemaRegistry::new()),
         None,
         None,
         &carina_core::executor::CarriedMetadata::unchanged_for_test(),

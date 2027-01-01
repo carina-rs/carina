@@ -1607,6 +1607,19 @@ impl CarriedMetadata {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn failed_write_for_test(sent: bool) -> Self {
+        Self {
+            policy: if sent {
+                CarriedPolicy::SentUpdate
+            } else {
+                CarriedPolicy::NotSent
+            },
+            moves: HashMap::new(),
+        }
+    }
+
     /// Select desired prefixes for unchanged rows; otherwise use prefixes
     /// evidenced by stored values, whether or not an update was dispatched.
     pub fn prefixes(
