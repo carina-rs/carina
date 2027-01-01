@@ -765,16 +765,17 @@ fn m2_moved_delete_first_record_has_no_deposed_generation() {
 }
 
 #[test]
-fn i1_import_waits_for_unanswered_create() {
+fn i1_import_beside_unanswered_create_keeps_the_record() {
     let (project, identifier) = import_fixture();
     project.write_main(&import_with_app(&identifier));
-    let pending = project.start_create(".", APP);
-    pending.assert_record(&[]);
-    assert!(
-        find_row(&pending.state, "test.resource.ext").is_none(),
-        "{:#}",
-        pending.state
+    let mut pending = project.start_create(".", APP);
+    let first_record = pending.assert_record(&[]).clone();
+    pending.wait_for_applied(&project, "test.resource.ext");
+    assert_eq!(
+        assert_applied(&pending.state, "test.resource.ext")["current"]["identifier"],
+        identifier
     );
+    assert_eq!(pending.assert_record(&[]), &first_record);
     pending.kill_and_plan(&project);
 }
 
@@ -784,11 +785,6 @@ fn i1_released_create_and_import_become_applied() {
     project.write_main(&import_with_app(&identifier));
     let pending = project.start_create(".", APP);
     pending.assert_record(&[]);
-    assert!(
-        find_row(&pending.state, "test.resource.ext").is_none(),
-        "{:#}",
-        pending.state
-    );
     let state = pending.release(&project);
     assert_applied(&state, APP);
     assert_eq!(
@@ -806,13 +802,15 @@ fn i2_imported_child_is_applied_while_sibling_create_is_unanswered() {
         "{}import {{ to = mock.test.resource \"kids.a\" id = \"{identifier}\" }}\n",
         children("p1", "", false)
     ));
-    let pending = project.start_create(".", "test.resource.kids.b");
-    pending.assert_record(&[]);
+    let mut pending = project.start_create(".", "test.resource.kids.b");
+    let first_record = pending.assert_record(&[]).clone();
     assert_applied(&pending.state, PRODUCER);
+    pending.wait_for_applied(&project, KID);
     assert_eq!(
         assert_applied(&pending.state, KID)["current"]["identifier"],
         identifier
     );
+    assert_eq!(pending.assert_record(&[]), &first_record);
     pending.kill_and_plan(&project);
 }
 
