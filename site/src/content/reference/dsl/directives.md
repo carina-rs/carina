@@ -364,9 +364,9 @@ directives {
 }
 ```
 
-Carina then never sends the map after creation. Later changes to the map in the
-configuration, including changes to the provider's `default_tags`, no longer
-reach that resource. A map the resource block does not write, such as `tags`
+Updates then never send the map. Later changes to the map in the configuration,
+including changes to the provider's `default_tags`, no longer reach that
+resource unless it is replaced. A map the resource block does not write, such as `tags`
 filled only by `default_tags`, cannot be ignored.
 
 Managed-resource observations retain their configured secret sensitivity in text

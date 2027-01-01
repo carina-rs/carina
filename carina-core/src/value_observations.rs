@@ -50,14 +50,16 @@ impl ObservationState {
         self.document
     }
 
-    pub(crate) fn stored_explicit_for_update<S, V: crate::resource::PlanValueKind>(
+    pub(crate) fn authoring_for_update<S, V: crate::resource::PlanValueKind>(
         &self,
         plan: &Plan<S, V>,
         id: &ResourceId,
-    ) -> Option<&crate::explicit::StoredExplicit> {
+    ) -> Option<crate::explicit::ExplicitFieldsView> {
         let origin = observation_origin_for_plan(plan, id);
         let row = &self.document.resources[*self.rows.get(origin)?];
         Some(&row.stored_explicit)
+            .filter(|stored| !stored.is_empty())
+            .map(|stored| stored.view())
     }
 
     /// Display records use the same moved-row lookup as execution.
@@ -69,9 +71,8 @@ impl ObservationState {
             .iter()
             .filter_map(|effect| {
                 let id = effect.resource_id();
-                self.stored_explicit_for_update(plan, id)
-                    .filter(|stored| !stored.is_empty())
-                    .map(|stored| (id.clone(), stored.view()))
+                self.authoring_for_update(plan, id)
+                    .map(|view| (id.clone(), view))
             })
             .collect()
     }

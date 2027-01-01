@@ -594,10 +594,7 @@ impl<'a> PriorAuthoring<'a> {
         id: &ResourceId,
     ) -> Self {
         Self {
-            view: state
-                .stored_explicit_for_update(plan, id)
-                .filter(|stored| !stored.is_empty())
-                .map(|stored| Cow::Owned(stored.view())),
+            view: state.authoring_for_update(plan, id).map(Cow::Owned),
         }
     }
 
@@ -3454,12 +3451,13 @@ mod tests {
         .unwrap();
         let plan = crate::plan::Plan::new();
         let empty_id = ResourceId::with_provider_identity("mock", "test.Resource", "empty", None);
-        assert!(
-            state
-                .stored_explicit_for_update(&plan, &empty_id)
-                .unwrap()
-                .is_empty()
-        );
+        let document = state.clone().into_document();
+        let empty_row = document
+            .resources()
+            .iter()
+            .find(|row| row.id().as_inner() == &empty_id)
+            .expect("empty stored row is present in the document");
+        assert!(empty_row.stored_explicit.is_empty());
         for identity in ["empty", "absent"] {
             let id = ResourceId::with_provider_identity("mock", "test.Resource", identity, None);
             assert!(
