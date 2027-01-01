@@ -315,6 +315,27 @@ fn saved_malformed_generation_can_still_be_abandoned_under_remove() {
 }
 
 #[test]
+fn saved_ownerless_forget_requires_remove_of_the_same_row() {
+    let old = old_row("old-object", None);
+    let mut plan = Plan::new();
+    plan.abandon_deposed_generation(old.id.clone(), old.deposed[0].key.clone());
+    let rows = rows([old]);
+    assert!(matches!(
+        validate_saved_plan_objects(&saved(plan.clone()), &rows),
+        Err(SavedPlanObjectChange::ForgottenOwnerGone { .. })
+    ));
+    plan.add(Effect::Remove {
+        id: id("other", None),
+    });
+    assert!(matches!(
+        validate_saved_plan_objects(&saved(plan.clone()), &rows),
+        Err(SavedPlanObjectChange::ForgottenOwnerGone { .. })
+    ));
+    plan.add(Effect::Remove { id: id("a", None) });
+    validate_saved_plan_objects(&saved(plan), &rows).unwrap();
+}
+
+#[test]
 fn saved_current_delete_rejects_a_different_applied_object_in_its_row() {
     for shape in [
         DeleteShape::Orphan,

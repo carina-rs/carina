@@ -2161,7 +2161,13 @@ fn cascade_dependent_updates(
     // Settle cascade replacements and their protection errors before order
     // admission. Admission preserves targets, so it cannot change this closure.
     if plan.errors().len() == errors_before_cascade {
-        let _ = promote_referenced_replaces_to_cbd(plan, pending_replaces, dependents, registry);
+        let _ = promote_referenced_replaces_to_cbd(
+            plan,
+            pending_replaces,
+            dependents,
+            current_states,
+            registry,
+        );
     }
     Ok(())
 }
@@ -2170,6 +2176,7 @@ fn promote_referenced_replaces_to_cbd(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
     dependents: &CascadeDependents<'_>,
+    current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
 ) -> std::ops::ControlFlow<()> {
     let mut outcome = std::ops::ControlFlow::Continue(());
@@ -2194,10 +2201,66 @@ fn promote_referenced_replaces_to_cbd(
         .collect::<HashMap<_, _>>();
 
     let managed_dependencies = dependents.managed().map(|resource| {
+        let masked = current_states
+            .get(&resource.id)
+            .filter(|current| {
+                matches!(current.current(), Current::Present(_))
+                    && !pending_replaces.contains_key(&resource.resolved_id())
+                    && !plan.effects().iter().any(|effect| {
+                        matches!(effect, Effect::Create(created) | Effect::ResumeCreate { resource: created, .. }
+                            if created.id == resource.id)
+                    })
+            })
+            .map(|current| {
+                let schema = registry
+                    .get(
+                        &resource.id.provider,
+                        &resource.id.resource_type,
+                        SchemaKind::Resource,
+                    )
+                    .map(|schema| schema.schema().as_schema());
+                PlanInputDesired::with_resource_schema(resource, schema)
+                    .masked_comparison(current.comparison_attributes(), None, schema)
+            });
         (
             Dependent::new(resource.resolved_id()),
             resource
                 .all_dependencies()
+                .filter(|dependency| {
+                    let Some(masked) = &masked else {
+                        return true;
+                    };
+                    if resource.explicit_dependencies().contains(dependency) {
+                        return true;
+                    }
+                    if resource.referencing_attributes(dependency).next().is_none() {
+                        return true;
+                    }
+                    let binding = dependents
+                        .managed()
+                        .find(|producer| producer.resolved_id() == **dependency)
+                        .and_then(|producer| producer.binding.as_ref());
+                    cascade_ref_attrs(resource, dependency, masked)
+                        .iter()
+                        .any(|reference| {
+                            let Some(original) = resource.get_attr(&reference.attribute) else {
+                                return true;
+                            };
+                            let roots = original.root_bindings();
+                            if roots.is_empty() {
+                                return true;
+                            }
+                            let Some(value) = masked.desired().get(&reference.attribute) else {
+                                return false;
+                            };
+                            let remaining = value.root_bindings();
+                            // Folded or indirect provenance remains conservative.
+                            match binding.filter(|binding| roots.contains(*binding)) {
+                                Some(binding) => remaining.contains(binding),
+                                None => !remaining.is_empty(),
+                            }
+                        })
+                })
                 .cloned()
                 .collect::<ResolvedDependencies>(),
         )

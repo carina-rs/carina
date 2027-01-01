@@ -314,6 +314,21 @@ impl App {
             });
         }
 
+        for object in plan.kept_objects() {
+            let notice = object.notice();
+            nodes.push(TreeNode {
+                effect_label: notice.clone(),
+                resource_type: String::new(),
+                name_part: notice,
+                symbol: String::new(),
+                kind: EffectKind::Read,
+                detail_rows: Vec::new(),
+                children: Vec::new(),
+                depth: 0,
+                parent: None,
+            });
+        }
+
         if show_completed_reads && !plan.completed_reads().is_empty() {
             let header = nodes.len();
             let children = (header + 1..header + 1 + plan.completed_reads().len()).collect();

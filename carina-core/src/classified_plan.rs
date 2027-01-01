@@ -160,6 +160,7 @@ pub struct ClassifiedPlan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     reads: Vec<PlanRead<S, V>>,
     historical: HistoricalDisplayAttributes,
     pending_rows: BTreeMap<usize, Vec<DetailRow>>,
+    kept_objects: Vec<crate::live_readers::KeptObject>,
 }
 
 impl<S, V: PlanValueKind> std::fmt::Debug for ClassifiedPlan<S, V> {
@@ -251,6 +252,7 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
             reads,
             historical: historical.clone(),
             pending_rows: BTreeMap::new(),
+            kept_objects: Vec::new(),
         })
     }
 
@@ -349,6 +351,7 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
             reads: Vec::new(),
             historical: HistoricalDisplayAttributes::for_test_plan(plan),
             pending_rows: BTreeMap::new(),
+            kept_objects: Vec::new(),
         }
     }
 }
@@ -360,6 +363,7 @@ impl<S: Clone> ClassifiedPlan<S> {
         historical: &HistoricalDisplayAttributes,
     ) -> HostResult<Self> {
         let mut result = Self::new(plan.plan(), values, historical)?;
+        result.kept_objects = plan.kept_objects().to_vec();
         for index in result.actions.indices() {
             result.pending_rows.insert(index, plan.pending_rows(index));
         }
@@ -368,6 +372,10 @@ impl<S: Clone> ClassifiedPlan<S> {
 }
 
 impl<S, V: PlanValueKind> ClassifiedPlan<S, V> {
+    pub fn kept_objects(&self) -> &[crate::live_readers::KeptObject] {
+        &self.kept_objects
+    }
+
     pub fn actions(&self) -> &PlanActions<S, V> {
         &self.actions
     }

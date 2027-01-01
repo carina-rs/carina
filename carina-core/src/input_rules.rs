@@ -860,7 +860,7 @@ impl<S> FinalizedPlan<S> {
     /// Admit writes and removed-resource deletes using immutable declaration
     /// context and live-reader evidence from the current invocation.
     pub fn check_inputs_with_types(
-        mut self,
+        self,
         schemas: &SchemaRegistry,
         current: &HashMap<ResourceId, Current>,
         types: &InputTypeContext<S>,
@@ -869,9 +869,65 @@ impl<S> FinalizedPlan<S> {
     where
         S: Clone,
     {
+        self.check_inputs_for(
+            schemas,
+            current,
+            types,
+            readers,
+            crate::live_readers::UsedObjectCheck::Build,
+        )
+    }
+
+    pub(crate) fn check_inputs_for(
+        mut self,
+        schemas: &SchemaRegistry,
+        current: &HashMap<ResourceId, Current>,
+        types: &InputTypeContext<S>,
+        readers: &crate::live_readers::LiveReaders,
+        check: crate::live_readers::UsedObjectCheck,
+    ) -> Result<InputCheckedPlan<S>, InputAdmissionFailure<S>>
+    where
+        S: Clone,
+    {
+        let kept = match readers.decide(&self.plan, schemas, check) {
+            Ok(kept) => kept,
+            Err(errors) => {
+                for error in errors {
+                    self.plan.add_error(error);
+                }
+                return Err(InputAdmissionFailure {
+                    plan: Box::new(self.plan),
+                });
+            }
+        };
+        for (key, notice) in kept.iter() {
+            if notice.disposition == crate::live_readers::KeptObjectDisposition::Forgotten
+                && let EffectGeneration::Deposed(generation) = key.generation()
+            {
+                self.plan.abandon_deposed_generation(
+                    crate::resource::ResolvedResourceId::new(key.id().clone()),
+                    generation.clone(),
+                );
+            }
+        }
+        // Earlier previews had no live-use evidence. Final admission replaces
+        // their order diagnostics for these rows with the kept-object decision.
+        self.plan.retain_errors(|error| {
+            !kept.iter().any(|(_, object)| {
+                crate::replacement::same_state_row(
+                    &object.resource_id,
+                    &crate::resource::ResolvedResourceId::new(error.resource_id.clone()),
+                ) && matches!(
+                    &error.kind,
+                    PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. }
+                        | PlanErrorKind::UnchangedUniqueName(_)
+                        | PlanErrorKind::ReplacementCannotCoexist(_)
+                )
+            })
+        });
         // Classify the exact effects and order from replacement admission,
         // never the draft that preceded that seam.
-        let admitted = match self.plan.clone().admit(schemas) {
+        let admitted = match self.plan.clone().admit_with_kept(schemas, &kept) {
             Ok(plan) => plan,
             Err(error) => {
                 self.plan.add_replacement_errors(error);
@@ -987,9 +1043,6 @@ impl<S> FinalizedPlan<S> {
                 },
             ));
         }
-        for error in readers.errors(&self.plan, schemas) {
-            self.plan.add_error(error);
-        }
         if self.plan.has_errors() {
             Err(InputAdmissionFailure {
                 plan: Box::new(self.plan),
@@ -1001,6 +1054,7 @@ impl<S> FinalizedPlan<S> {
                     pending,
                     write_checks,
                 }),
+                kept_objects: kept.notices(),
             })
         }
     }
@@ -1746,6 +1800,7 @@ fn project_known_value<P: crate::resource::PlaceholderKind, B: crate::resource::
 pub struct InputCheckedPlan<S = ModuleSource> {
     plan: crate::plan::AdmittedPlan<S>,
     obligations: Box<InputObligations>,
+    kept_objects: Vec<crate::live_readers::KeptObject>,
 }
 
 #[derive(Debug, Clone)]
@@ -1762,6 +1817,10 @@ impl<S> Deref for InputCheckedPlan<S> {
 }
 
 impl<S> InputCheckedPlan<S> {
+    pub fn kept_objects(&self) -> &[crate::live_readers::KeptObject] {
+        &self.kept_objects
+    }
+
     pub(crate) fn execution_input_checks(&self) -> Vec<PendingInputObligation> {
         self.obligations.write_checks.clone()
     }

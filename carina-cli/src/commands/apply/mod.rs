@@ -2264,6 +2264,9 @@ async fn run_apply_locked_owned(
                     && name_override_cleanup.is_empty()
                 {
                     println!("{}", "No changes needed.".green(color_mode));
+                    for object in plan.classified().kept_objects() {
+                        println!("{}", object.notice().dimmed(color_mode));
+                    }
                     return Ok(SourceApplyAfterHeartbeat::Done(None));
                 }
 
@@ -3867,6 +3870,9 @@ async fn run_apply_from_plan_locked_owned(
                 let directive_change_count = directive_changes.len();
                 if directive_change_count == 0 && name_override_cleanup.is_empty() {
                     println!("{}", "No changes needed.".green(color_mode));
+                    for object in display_plan.kept_objects() {
+                        println!("{}", object.notice().dimmed(color_mode));
+                    }
                     return Ok(SavedPlanApplyAfterHeartbeat::Done(None));
                 }
 

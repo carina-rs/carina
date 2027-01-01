@@ -4,6 +4,7 @@
 mod mock_scenario;
 
 use mock_scenario::{Scenario, success};
+use serde_json::Value;
 
 const IGNORED_TAG_BEFORE: &str = r#"let r = mock.test.resource { name = 'r1' }
 let e = mock.test.resource {
@@ -47,10 +48,31 @@ fn assert_comment_only_update(scenario: &Scenario, binding: &str, comment: &str)
     assert_eq!(attributes["tags"]["outside"], "1");
 }
 
+fn assert_kept_producer(scenario: &Scenario, old: &Value) {
+    let state = scenario.json("carina.state.json");
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let deposed = row["deposed"].as_array().unwrap();
+    assert_eq!(deposed.len(), 1, "{row:#}");
+    assert_eq!(deposed[0]["identifier"], old["identifier"]);
+    assert_eq!(deposed[0]["attributes"], old["attributes"]);
+    let provider = scenario.json("mock-state.json");
+    let objects = provider["states"].as_object().unwrap();
+    let current = scenario.current("r");
+    assert_ne!(current["identifier"], old["identifier"]);
+    assert!(objects.contains_key(old["identifier"].as_str().unwrap()));
+    assert!(objects.contains_key(current["identifier"].as_str().unwrap()));
+}
+
 #[test]
 fn ignored_map_key_with_outside_tag_does_not_update_reader_of_replacement() {
     let scenario = Scenario::with_main(IGNORED_TAG_BEFORE);
     scenario.apply();
+    let old = scenario.current("r");
     let original = scenario.provider_attributes("e")["tags"]["k"].clone();
     scenario.add_outside_tag();
     scenario.write(
@@ -61,19 +83,14 @@ fn ignored_map_key_with_outside_tag_does_not_update_reader_of_replacement() {
     let plan = scenario.plan(&[]);
     scenario.apply();
 
-    assert_plan_summary(
-        &plan,
-        "Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.",
-    );
-    assert_eq!(
-        scenario.mutations(),
-        ["create test.resource.r", "delete test.resource.r"],
-    );
+    assert_plan_summary(&plan, "Plan: 1 to add, 0 to change, 0 to destroy.");
+    assert_eq!(scenario.mutations(), ["create test.resource.r"]);
     assert!(scenario.update_ops("e").is_empty());
     let attributes = scenario.provider_attributes("e");
     assert_eq!(attributes["tags"]["k"], original);
     assert_eq!(attributes["tags"]["outside"], "1");
     assert_eq!(scenario.provider_attributes("r")["name"], "r2");
+    assert_kept_producer(&scenario, &old);
 }
 
 #[test]
@@ -131,6 +148,7 @@ fn apply_time_widening_does_not_send_unchanged_tags_with_outside_key() {
 fn ignored_map_key_with_outside_tag_and_comment_change_sends_only_comment() {
     let scenario = Scenario::with_main(IGNORED_TAG_BEFORE);
     scenario.apply();
+    let old = scenario.current("r");
     let original = scenario.provider_attributes("e")["tags"]["k"].clone();
     scenario.add_outside_tag();
     scenario.write(
@@ -143,20 +161,14 @@ fn ignored_map_key_with_outside_tag_and_comment_change_sends_only_comment() {
     let plan = scenario.plan(&[]);
     scenario.apply();
 
-    assert_plan_summary(
-        &plan,
-        "Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.",
-    );
+    assert_plan_summary(&plan, "Plan: 1 to add, 1 to change, 0 to destroy.");
     assert_eq!(
         scenario.mutations(),
-        [
-            "create test.resource.r",
-            "delete test.resource.r",
-            "update test.resource.e",
-        ],
+        ["create test.resource.r", "update test.resource.e"],
     );
     assert_comment_only_update(&scenario, "e", "z");
     assert_eq!(scenario.provider_attributes("e")["tags"]["k"], original);
+    assert_kept_producer(&scenario, &old);
 }
 
 #[test]
@@ -254,9 +266,10 @@ fn changed_map_reference_with_outside_tag_still_updates_reader_of_replacement() 
     assert_eq!(scenario.provider_attributes("e")["tags"]["a"], "d");
 }
 
-fn check(readers: &str, reader_operations: &[&str]) -> (Scenario, String) {
+fn check(readers: &str, reader_operations: &[&str], keep_old: bool) -> (Scenario, String) {
     let scenario = Scenario::new(readers);
     scenario.apply();
+    let old = scenario.current("r");
     let old_identifier = scenario.current("r")["attributes"]["identifier"]
         .as_str()
         .expect("producer's original exported identifier")
@@ -271,12 +284,15 @@ fn check(readers: &str, reader_operations: &[&str]) -> (Scenario, String) {
         .iter()
         .filter(|line| line.starts_with("update "))
         .count();
-    let replacements = 1 + reader_operations
-        .iter()
-        .filter(|line| line.starts_with("delete "))
-        .count();
-    let summary =
-        format!("Plan: 0 to add, {updates} to change, {replacements} to replace, 0 to destroy.");
+    let summary = if keep_old {
+        format!("Plan: 1 to add, {updates} to change, 0 to destroy.")
+    } else {
+        let replacements = 1 + reader_operations
+            .iter()
+            .filter(|line| line.starts_with("delete "))
+            .count();
+        format!("Plan: 0 to add, {updates} to change, {replacements} to replace, 0 to destroy.")
+    };
     assert_eq!(
         stdout.lines().find(|line| line.starts_with("Plan:")),
         Some(summary.as_str()),
@@ -285,13 +301,20 @@ fn check(readers: &str, reader_operations: &[&str]) -> (Scenario, String) {
     assert!(scenario.mutations().is_empty(), "plan must only read");
 
     scenario.apply();
-    let mut expected = ["create test.resource.r", "delete test.resource.r"]
+    let mut producer_operations = vec!["create test.resource.r"];
+    if !keep_old {
+        producer_operations.push("delete test.resource.r");
+    }
+    let mut expected = producer_operations
         .into_iter()
         .chain(reader_operations.iter().copied())
         .map(str::to_owned)
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(scenario.mutations(), expected, "readers:\n{readers}");
+    if keep_old {
+        assert_kept_producer(&scenario, &old);
+    }
 
     scenario.apply();
     assert!(
@@ -312,6 +335,10 @@ fn check(readers: &str, reader_operations: &[&str]) -> (Scenario, String) {
          zero actions with \"ignored attribute(s) differ\" notes\nreaders:\n{readers}\nstdout:\n{stdout}"
     );
     assert!(scenario.mutations().is_empty());
+    if keep_old {
+        assert!(stdout.contains("old object is kept"), "{stdout}");
+        assert_kept_producer(&scenario, &old);
+    }
     (scenario, old_identifier)
 }
 
@@ -324,6 +351,7 @@ fn wholly_ignored_create_only_read_does_not_replace() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -336,6 +364,7 @@ fn wholly_ignored_read_with_prevent_destroy_plans_and_applies() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -348,6 +377,7 @@ fn wholly_ignored_interpolated_read_does_not_replace() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -361,6 +391,7 @@ fn wholly_ignored_updatable_read_does_not_update() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -374,6 +405,7 @@ fn wholly_ignored_write_only_read_does_not_update() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -387,6 +419,7 @@ fn anonymous_wholly_ignored_read_does_not_update() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -402,6 +435,7 @@ fn for_list_wholly_ignored_reads_do_not_update() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -415,6 +449,7 @@ fn wholly_ignored_map_read_does_not_update() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -429,6 +464,7 @@ fn non_ignored_updatable_read_updates_and_preserves_ignored_value() {
 }
 "#,
         &["update test.resource.e"],
+        true,
     );
     let current = scenario.current("e");
     let provider = scenario.json("mock-state.json");
@@ -449,6 +485,7 @@ fn ignored_create_only_read_with_non_ignored_updatable_read_only_updates() {
 }
 "#,
         &["update test.resource.e"],
+        true,
     );
 }
 
@@ -462,6 +499,7 @@ fn ignored_updatable_read_with_non_ignored_create_only_read_replaces() {
 }
 "#,
         &["create test.resource.e", "delete test.resource.e"],
+        false,
     );
 }
 
@@ -475,6 +513,7 @@ fn partially_ignored_map_with_another_reading_key_still_updates() {
 }
 "#,
         &["update test.resource.e"],
+        true,
     );
 }
 
@@ -488,6 +527,7 @@ fn partially_ignored_map_with_only_the_ignored_key_reading_stays_unchanged() {
 }
 "#,
         &[],
+        true,
     );
 }
 
@@ -497,6 +537,7 @@ fn non_ignored_create_only_read_still_replaces() {
         r#"let e = mock.test.resource { name = r.identifier }
 "#,
         &["create test.resource.e", "delete test.resource.e"],
+        false,
     );
 }
 
@@ -510,6 +551,7 @@ fn ignored_read_stops_the_cascade_before_the_next_hop() {
 let f = mock.test.resource { name = 'f' comment = e.identifier }
 "#,
         &[],
+        true,
     );
 }
 
@@ -535,17 +577,19 @@ let f = mock.test.resource { name = 'f' comment = e.name }
     assert_eq!(scenario.provider_attributes("r")["name"], "alpha");
     assert_eq!(scenario.provider_attributes("e")["name"], "alpha-id");
     assert_eq!(scenario.provider_attributes("f")["comment"], "alpha-id");
+    let old = scenario.current("r");
 
     scenario.producer("beta");
     scenario.apply();
     assert_eq!(
         scenario.mutations(),
-        ["create test.resource.r", "delete test.resource.r"],
-        "first apply must only replace r",
+        ["create test.resource.r"],
+        "first apply must create r and keep its old object",
     );
     assert_eq!(scenario.provider_attributes("r")["name"], "beta");
     assert_eq!(scenario.provider_attributes("e")["name"], "alpha-id");
     assert_eq!(scenario.provider_attributes("f")["comment"], "alpha-id");
+    assert_kept_producer(&scenario, &old);
 
     // Readers receive the configured name even though e retains its original name.
     scenario.apply();
@@ -557,6 +601,7 @@ let f = mock.test.resource { name = 'f' comment = e.name }
     assert_eq!(scenario.provider_attributes("r")["name"], "beta");
     assert_eq!(scenario.provider_attributes("e")["name"], "alpha-id");
     assert_eq!(scenario.provider_attributes("f")["comment"], "beta-id");
+    assert_kept_producer(&scenario, &old);
 
     scenario.apply();
     assert!(
@@ -566,6 +611,7 @@ let f = mock.test.resource { name = 'f' comment = e.name }
     assert_eq!(scenario.provider_attributes("r")["name"], "beta");
     assert_eq!(scenario.provider_attributes("e")["name"], "alpha-id");
     assert_eq!(scenario.provider_attributes("f")["comment"], "beta-id");
+    assert_kept_producer(&scenario, &old);
 }
 
 #[test]
@@ -591,21 +637,19 @@ let e = mock.test.resource { name = 'e' comment = d.comment }
     assert_eq!(scenario.provider_attributes("r")["name"], "alpha");
     assert_eq!(scenario.provider_attributes("d")["comment"], "alpha");
     assert_eq!(scenario.provider_attributes("e")["comment"], "alpha");
+    let old = scenario.current("r");
 
     scenario.producer("beta");
     scenario.apply();
     assert_eq!(
         scenario.mutations(),
-        [
-            "create test.resource.r",
-            "delete test.resource.r",
-            "update test.resource.e",
-        ],
-        "first apply must replace r and update e once",
+        ["create test.resource.r", "update test.resource.e"],
+        "first apply must create r, keep its old object and update e once",
     );
     assert_eq!(scenario.provider_attributes("r")["name"], "beta");
     assert_eq!(scenario.provider_attributes("d")["comment"], "alpha");
     assert_eq!(scenario.provider_attributes("e")["comment"], "beta");
+    assert_kept_producer(&scenario, &old);
 
     scenario.apply();
     assert!(
@@ -615,4 +659,5 @@ let e = mock.test.resource { name = 'e' comment = d.comment }
     assert_eq!(scenario.provider_attributes("r")["name"], "beta");
     assert_eq!(scenario.provider_attributes("d")["comment"], "alpha");
     assert_eq!(scenario.provider_attributes("e")["comment"], "beta");
+    assert_kept_producer(&scenario, &old);
 }

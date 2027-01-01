@@ -338,6 +338,21 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         });
     }
 
+    let notice_start = effect_nodes.len() + plan.standalone_abandoned_deposed_generations().count();
+    for (offset, object) in plan.kept_objects().iter().enumerate() {
+        nodes.push(GraphNode {
+            id: GraphNodeId::Effect(notice_start + offset),
+            label: object.resource_id.identity_str().to_string(),
+            resource_type: object.resource_id.display_type(),
+            anonymous_discriminator: None,
+            kind: EffectKind::Unchanged,
+            attribute_names: Vec::new(),
+            note: Some(object.notice()),
+            module: None,
+            affected_by: Vec::new(),
+        });
+    }
+
     let dependency_graph = build_dependency_graph_from_actions(
         analysis_effects.iter().copied(),
         plan.replace_display_info(),
@@ -422,6 +437,7 @@ pub(crate) fn build_model(input: PlanImageInput<'_>) -> GraphModel {
         .iter()
         .filter(|node| {
             node.kind != EffectKind::Unchanged
+                || node.note.is_some()
                 || (downstream_of_changes.contains(&node.id)
                     && upstream_of_changes.contains(&node.id))
         })
