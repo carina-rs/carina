@@ -1564,11 +1564,24 @@ fn damaged_saved_plan_without_a_delete_snapshot_returns_an_error_before_mutation
             s.write(STATE, serde_json::to_vec_pretty(&state).unwrap());
         }
         let text = s.unchanged(SAVED_APPLY, 1);
-        assert!(
-            text.contains("saved plan is missing the previous attributes"),
-            "{text}"
-        );
-        assert!(text.contains("generate a new plan"), "{text}");
+        if missing_row {
+            assert!(
+                text.contains(
+                    "Saved plan objects changed. Nothing was changed. Create a new plan with"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("State no longer records identifier"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("saved plan is missing the previous attributes"),
+                "{text}"
+            );
+            assert!(text.contains("generate a new plan"), "{text}");
+        }
         assert!(!text.contains("panicked"), "{text}");
     }
 }
