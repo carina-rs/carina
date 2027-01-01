@@ -595,6 +595,55 @@ fn fmt_issued_names(
     Ok(())
 }
 
+fn fmt_released_reader_advice(
+    f: &mut std::fmt::Formatter<'_>,
+    resource_id: &ResourceId,
+    dependents: &crate::replacement::Dependents,
+) -> std::fmt::Result {
+    for advice in dependents.released_reader_advice() {
+        let paths = advice
+            .ignored_paths
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (value, reference, verb, check) = if advice.ignored_paths.len() == 1 {
+            ("value", "reference", "is", "Check that value first: if it")
+        } else {
+            (
+                "values",
+                "references",
+                "are",
+                "Check those values first: if one",
+            )
+        };
+        let ignored = if advice.ignored_paths.len() == 1 {
+            paths.as_str()
+        } else {
+            "they"
+        };
+        f.write_str("\n  ")?;
+        for sentence in [
+            format!(
+                "If `{}` no longer uses `{resource_id}`, write the {value} that the real resource has at {paths} \
+                 instead of the {reference}, and apply.",
+                advice.reader,
+            ),
+            format!(
+                " {check} is still a value of `{resource_id}`, such as its identifier, \
+                 even in another spelling, do not write it, because the apply would then delete a resource that is in use."
+            ),
+            format!(" The {value} {verb} not sent, because {ignored} {verb} in `ignore_changes`."),
+            format!(" You can write the {reference} again after the apply."),
+        ] {
+            let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+            text.push_inline_str(&sentence);
+            write!(f, "{}", text.finish())?;
+        }
+    }
+    Ok(())
+}
+
 fn fmt_removed_resource_use(
     f: &mut std::fmt::Formatter<'_>,
     usage: &crate::live_readers::RemovedResourceUse,
@@ -995,15 +1044,18 @@ impl PlanErrorKind {
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
             Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None, project_dir),
             Self::PriorValueNowThroughWait(error) => write!(f, "{error}"),
-            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => match cause {
-                CreateBeforeDestroyError::UnchangedUniqueName(err) => {
-                    err.fmt_replacement(f, Some(dependents), project_dir)
+            Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => {
+                match cause {
+                    CreateBeforeDestroyError::UnchangedUniqueName(err) => {
+                        err.fmt_replacement(f, Some(dependents), project_dir)?;
+                    }
+                    CreateBeforeDestroyError::SchemaNotRegistered(_)
+                    | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
+                        write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))?;
+                    }
                 }
-                CreateBeforeDestroyError::SchemaNotRegistered(_)
-                | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
-                    write!(f, "{}", dependents.diagnostic(&format!("{cause}; ")))
-                }
-            },
+                fmt_released_reader_advice(f, resource_id, dependents)
+            }
             Self::MissingProviderIdentifier => f.write_str(
                 "saved state has no provider identifier; add a `removed` block for this resource and apply it, then add an `import` block with the provider identifier to restore management",
             ),
@@ -2582,6 +2634,13 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         self.errors.retain(f);
     }
 
+    pub(crate) fn retain_errors_mut<F>(&mut self, f: F)
+    where
+        F: FnMut(&mut PlanError) -> bool,
+    {
+        self.errors.retain_mut(f);
+    }
+
     /// Record one deposed generation to forget without a provider delete.
     pub fn abandon_deposed_generation(&mut self, id: ResolvedResourceId, key: DeposedKey) {
         let generation = AbandonedDeposedGeneration { id, key };
@@ -3016,6 +3075,93 @@ mod tests {
                 .into(),
             },
         )
+    }
+
+    #[test]
+    fn released_reader_advice_keeps_every_warning_with_many_readers() {
+        let readers = (0..40)
+            .map(|index| {
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    crate::resource::ResourceIdentity::new(format!("e{index:02}")),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut dependents = crate::replacement::Dependents::try_from_iter(
+            readers
+                .iter()
+                .cloned()
+                .map(crate::replacement::Dependent::new),
+        )
+        .unwrap();
+        dependents.set_released_reader_advice(
+            readers
+                .iter()
+                .map(|reader| crate::live_readers::ReleasedReaderAdvice {
+                    reader: reader.clone(),
+                    ignored_paths: vec!["comment".into()],
+                })
+                .collect(),
+        );
+        let error = unique_name_error_with_dependents(dependents);
+        let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+        let groups = rendered
+            .lines()
+            .filter(|line| line.starts_with("  If `"))
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), readers.len(), "{rendered}");
+        for (group, reader) in groups.iter().zip(&readers) {
+            assert!(
+                group.starts_with(&format!("  If `{reader}` no longer uses ")),
+                "{group}"
+            );
+            assert!(
+                group.contains(
+                    "Check that value first: if it is still a value of `mock.test.resource.v`, such as its identifier, \
+                     even in another spelling, do not write it, because the apply would then delete a resource that is in use."
+                ),
+                "{group}"
+            );
+        }
+    }
+
+    #[test]
+    fn released_reader_advice_keeps_every_warning_with_many_ignored_paths() {
+        let reader = ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
+        let ignored_paths = (0..300)
+            .map(|index| format!("ignored_attribute_path_{index:03}_value"))
+            .collect::<Vec<_>>();
+        let mut dependents = crate::replacement::Dependents::from(
+            crate::replacement::Dependent::new(reader.clone()),
+        );
+        dependents.set_released_reader_advice(vec![crate::live_readers::ReleasedReaderAdvice {
+            reader,
+            ignored_paths: ignored_paths.clone(),
+        }]);
+        let error = unique_name_error_with_dependents(dependents);
+        let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+        assert!(
+            rendered.contains(
+                "Check those values first: if one is still a value of `mock.test.resource.v`, such as its identifier, \
+                 even in another spelling, do not write it, because the apply would then delete a resource that is in use."
+            ),
+            "{rendered}"
+        );
+        let before_warning = rendered.split_once("Check those values first:").unwrap().0;
+        assert!(
+            before_warning.contains(
+                "write the values that the real resource has at `ignored_attribute_path_000_value`, \
+                 `ignored_attribute_path_001_value`"
+            ),
+            "{rendered}"
+        );
+        assert!(before_warning.contains("truncated"), "{rendered}");
+        assert!(
+            rendered.contains("The values are not sent, because they are in `ignore_changes`."),
+            "{rendered}"
+        );
     }
 
     #[test]

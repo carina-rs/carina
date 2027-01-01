@@ -11,8 +11,9 @@ use crate::{
     planning_state::{PlanningCurrentKind, PlanningStateRows},
     provider::{LiftedSavedAttrs, NestedWriteOnlyRecord},
     resource::{
-        AbsoluteBindingAddress, ConcreteValue, ResolvedIgnoreChanges, ResolvedResource,
-        ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, Value, ValueKind,
+        AbsoluteBindingAddress, ConcreteValue, DeferredValue, ResolvedIgnoreChanges,
+        ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, Value,
+        ValueKind, decompose_binding_address,
     },
     schema::{
         EffectiveType, LeafPath, LeafPathSegment, SchemaKind, SchemaRegistry, ShapeWalkBudget,
@@ -20,7 +21,7 @@ use crate::{
     },
 };
 
-/// Evidence of persisted readers and observations from this invocation.
+/// Run-local evidence of persisted readers and available observations.
 /// Values have no public accessor, Debug implementation or serialization path.
 ///
 /// ```compile_fail,E0451
@@ -31,16 +32,39 @@ use crate::{
 /// ```
 pub struct LiveReaders {
     desired: BTreeSet<ResolvedResourceId>,
+    bindings: HashMap<AbsoluteBindingAddress, ResolvedResourceId>,
     readers: Vec<Reader>,
     deposed: Vec<DeferredReplaceDelete>,
 }
 
 struct Reader {
     id: ResolvedResourceId,
-    dependencies: BTreeSet<ResolvedResourceId>,
+    recorded_dependencies: BTreeSet<ResolvedResourceId>,
+    configured_dependencies: BTreeSet<ResolvedResourceId>,
     unfinished: bool,
     ignored: ResolvedIgnoreChanges,
     observation: ReaderObservation,
+    authored: Option<ReaderSource>,
+}
+
+impl Reader {
+    fn may_use(&self, target: &ResolvedResourceId) -> bool {
+        // An unfinished create was sent with the values described by its recorded edges.
+        self.recorded_dependencies.contains(target)
+            || (!self.unfinished && self.configured_dependencies.contains(target))
+    }
+}
+
+struct ReaderSource {
+    attributes: Option<indexmap::IndexMap<String, Value>>,
+    protected_ignored_paths: BTreeSet<String>,
+    explicit_dependencies: BTreeSet<ResolvedResourceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleasedReaderAdvice {
+    pub reader: ResolvedResourceId,
+    pub ignored_paths: Vec<String>,
 }
 
 enum ReaderObservation {
@@ -250,15 +274,18 @@ pub(crate) enum UsedObjectCheck {
 }
 
 #[derive(Default)]
-pub(crate) struct UsedObjects(Vec<(DeletedInstanceKey, KeptObject)>);
+pub(crate) struct UsedObjects {
+    objects: Vec<(DeletedInstanceKey, KeptObject)>,
+    advice_excluded: BTreeSet<ResolvedResourceId>,
+}
 
 impl UsedObjects {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.objects.is_empty()
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&DeletedInstanceKey, &KeptObject)> {
-        self.0.iter().map(|(key, notice)| (key, notice))
+        self.objects.iter().map(|(key, notice)| (key, notice))
     }
 
     pub(crate) fn retains<S, P: crate::resource::PlanValueKind>(
@@ -266,11 +293,11 @@ impl UsedObjects {
         effect: &Effect<S, P>,
     ) -> bool {
         !matches!(effect, Effect::Delete { .. } if effect.deleted_resource_attribute_keys().iter()
-            .any(|key| self.0.iter().any(|(used, _)| used == key)))
+            .any(|key| self.objects.iter().any(|(used, _)| used == key)))
     }
 
     pub(crate) fn notices(self) -> Vec<KeptObject> {
-        self.0.into_iter().map(|(_, notice)| notice).collect()
+        self.objects.into_iter().map(|(_, notice)| notice).collect()
     }
 }
 
@@ -403,13 +430,14 @@ impl LiveReaders {
     pub fn without_persisted_rows() -> Self {
         Self {
             desired: BTreeSet::new(),
+            bindings: HashMap::new(),
             readers: Vec::new(),
             deposed: Vec::new(),
         }
     }
 
     /// Join authoritative rows to desired addresses through this plan's moves.
-    /// Present observations must be from this run, keyed by desired address.
+    /// Present observations are keyed by desired address.
     /// Confirmed missing readers come from completed reads, keyed by source
     /// address; this constructor projects them through the same moves as rows.
     /// An absent snapshot alone is not evidence of a read. Saved
@@ -463,9 +491,23 @@ impl LiveReaders {
                 | PlanningCurrentKind::MissingIdentifier
                 | PlanningCurrentKind::CreateOutcomeUnknown => continue,
             };
+            let schema = schemas
+                .get(
+                    &resource.id.provider,
+                    &resource.id.resource_type,
+                    SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema());
+            let saved_id = row.resolved_id().as_inner();
             let mut reader = Reader {
                 id: resource.resolved_id(),
-                dependencies: row.dependency_bindings().iter().map(project).collect(),
+                recorded_dependencies: row.dependency_bindings().iter().map(project).collect(),
+                configured_dependencies: resource
+                    .value_dependencies()
+                    .iter()
+                    .chain(resource.state_value_destroy_dependencies().iter())
+                    .map(address)
+                    .collect(),
                 unfinished,
                 ignored: resource.ignore_changes().clone(),
                 observation: if !unfinished && confirmed_missing.contains(&id) {
@@ -473,17 +515,50 @@ impl LiveReaders {
                 } else {
                     ReaderObservation::NotRead
                 },
+                authored: authored.map(|source| {
+                    let source = source.as_resource();
+                    ReaderSource {
+                        attributes: (source.loop_provenance.is_empty()
+                            && source.module_source.is_none()
+                            && schema.is_some()
+                            && source.binding.as_ref().is_none_or(|binding| {
+                                decompose_binding_address(binding.as_str()).is_some_and(|address| {
+                                    address.candidate_ancestors().next().is_none()
+                                })
+                            }))
+                        .then(|| source.attributes.clone()),
+                        protected_ignored_paths: resource
+                            .ignore_changes()
+                            .iter()
+                            .filter(|path| {
+                                let Some(value) = saved
+                                    .get(saved_id)
+                                    .and_then(|attributes| attributes.get(path.attribute()))
+                                else {
+                                    return false;
+                                };
+                                let segments = path.leaf().segments();
+                                (0..=segments.len()).any(|len| {
+                                    value_at(value, &segments[..len]).is_some_and(|value| {
+                                        (len == segments.len()
+                                            || matches!(value, Value::Deferred(_)))
+                                            && crate::value::contains_redacted_secret(value)
+                                    })
+                                })
+                            })
+                            .map(|path| path.authored().to_string())
+                            .collect(),
+                        explicit_dependencies: resource
+                            .explicit_dependencies()
+                            .iter()
+                            .map(address)
+                            .collect(),
+                    }
+                }),
             };
             if !unfinished
                 && let Some(state) = observed.get(&resource.id).filter(|state| state.exists)
             {
-                let schema = schemas
-                    .get(
-                        &resource.id.provider,
-                        &resource.id.resource_type,
-                        SchemaKind::Resource,
-                    )
-                    .map(|schema| schema.schema());
                 let mut attributes = state
                     .attributes
                     .iter()
@@ -506,7 +581,6 @@ impl LiveReaders {
                     .collect::<BTreeMap<_, _>>();
                 // Top-level write-only values live in saved attributes; nested
                 // leaves have their own accepted-value record, just as in diff.
-                let saved_id = row.resolved_id().as_inner();
                 if let (Some(schema), Some(saved_attributes)) = (schema, saved.get(saved_id)) {
                     for attribute in schema
                         .effective_attributes()
@@ -537,6 +611,7 @@ impl LiveReaders {
                 .iter()
                 .map(|resource| address(&resource.resolved_id()))
                 .collect(),
+            bindings,
             readers,
             deposed: crate::planning_state::classify_deposed_generations(rows, &[]).deletes,
         }
@@ -550,7 +625,30 @@ impl LiveReaders {
         check: UsedObjectCheck,
     ) -> Result<UsedObjects, Vec<PlanError>> {
         let mut deleted = BTreeSet::new();
+        let mut kept = UsedObjects::default();
         for effect in plan.effects() {
+            if !matches!(
+                effect,
+                Effect::Update { .. }
+                    | Effect::Read { .. }
+                    | Effect::Wait { .. }
+                    | Effect::Move(_)
+                    | Effect::ReleaseListKeys { .. }
+            ) {
+                kept.advice_excluded.insert(address(&effect.scheduler_id()));
+            }
+            for edge in effect.move_authorities() {
+                let from = address(&ResolvedResourceId::new(edge.from().clone()));
+                let to = address(&ResolvedResourceId::new(edge.to().clone()));
+                if from != to {
+                    kept.advice_excluded.insert(to);
+                }
+            }
+            for operation in effect.deferred_child_ops() {
+                if let crate::effect::DeferredChildOp::Import { id, .. } = operation {
+                    kept.advice_excluded.insert(address(id));
+                }
+            }
             match effect {
                 Effect::Delete {
                     id,
@@ -560,6 +658,8 @@ impl LiveReaders {
                     deleted.insert(address(id));
                 }
                 Effect::DeferredReplace(payload) => {
+                    kept.advice_excluded
+                        .extend(payload.deletes.iter().map(|old| address(&old.id)));
                     deleted.extend(
                         payload
                             .deletes
@@ -680,7 +780,7 @@ impl LiveReaders {
                         .map(|edge| projected_address(edge, plan))
                         .collect()
                 },
-                |reader| reader.dependencies.clone(),
+                |reader| reader.recorded_dependencies.clone(),
             );
             objects.push(Object {
                 key,
@@ -702,7 +802,7 @@ impl LiveReaders {
             for reader in self.readers.iter().filter(|reader| {
                 address(&reader.id) != object.target
                     && !deleted.contains(&address(&reader.id))
-                    && reader.dependencies.contains(&object.target)
+                    && reader.may_use(&object.target)
                     && (reader.unfinished || !reader.ignored.is_empty())
             }) {
                 let usage = if reader.unfinished {
@@ -794,7 +894,7 @@ impl LiveReaders {
             let live = self.readers.iter().any(|reader| {
                 !deleted.contains(&address(&reader.id))
                     && !matches!(reader.observation, ReaderObservation::Gone)
-                    && reader.dependencies.contains(&target)
+                    && reader.may_use(&target)
                     && (reader.unfinished || !reader.ignored.is_empty())
             });
             if live
@@ -808,7 +908,6 @@ impl LiveReaders {
                 ));
             }
         }
-        let mut kept = UsedObjects::default();
         for object in objects {
             let removed = plan.effects().iter().any(
                 |effect| matches!(effect, Effect::Remove { id } if address(id) == object.target),
@@ -845,7 +944,7 @@ impl LiveReaders {
             } else if !object.forgotten && matches!(check, UsedObjectCheck::SavedReplay) {
                 Some(PlanErrorKind::SavedObjectStillUsed(notice))
             } else {
-                kept.0.push((object.key, notice));
+                kept.objects.push((object.key, notice));
                 None
             };
             if let Some(kind) = kind {
@@ -857,6 +956,108 @@ impl LiveReaders {
         } else {
             Err(errors)
         }
+    }
+
+    pub(crate) fn add_released_reader_advice(&self, error: &mut PlanError, kept: &UsedObjects) {
+        let PlanErrorKind::CreateBeforeDestroyRequiredByDependent { dependents, cause } =
+            &mut error.kind
+        else {
+            return;
+        };
+        if !matches!(
+            cause,
+            CreateBeforeDestroyError::UnchangedUniqueName(_)
+                | CreateBeforeDestroyError::ReplacementCannotCoexist(_)
+        ) {
+            return;
+        }
+        let replaced = address(&ResolvedResourceId::new(error.resource_id.clone()));
+        let is_replaced =
+            |root: &AbsoluteBindingAddress| self.bindings.get(root) == Some(&replaced);
+        let advice = dependents
+            .iter()
+            .map(|dependent| {
+                let reader = self
+                    .readers
+                    .iter()
+                    .find(|reader| address(&reader.id) == address(dependent.resource_id()))?;
+                let ReaderObservation::Present(leaves) = &reader.observation else {
+                    return None;
+                };
+                let source = reader.authored.as_ref()?;
+                let attributes = source.attributes.as_ref()?;
+                let mut remaining = attributes.clone();
+                if kept.advice_excluded.contains(&address(&reader.id))
+                    || source.explicit_dependencies.contains(&replaced)
+                {
+                    return None;
+                }
+                let mut paths = BTreeSet::new();
+                for path in reader.ignored.iter() {
+                    let Some(value) = attributes
+                        .get(path.attribute())
+                        .and_then(|value| value_at(value, path.leaf().segments()))
+                    else {
+                        continue;
+                    };
+                    let roots = value.root_bindings();
+                    if !roots.iter().any(is_replaced) {
+                        continue;
+                    }
+                    if path.is_write_only()
+                        || crate::value::contains_secret(value)
+                        || source
+                            .protected_ignored_paths
+                            .contains(&path.authored().to_string())
+                        || !roots.iter().all(is_replaced)
+                    {
+                        return None;
+                    }
+                    for observed in leaves.0.iter().filter(|observed| {
+                        observed.leaf.attribute == path.attribute()
+                            && observed
+                                .leaf
+                                .path
+                                .segments()
+                                .starts_with(path.leaf().segments())
+                    }) {
+                        let leaf = &observed.leaf;
+                        let value =
+                            value_at(attributes.get(&leaf.attribute)?, leaf.path.segments())?;
+                        if !value.root_bindings().iter().any(is_replaced) {
+                            continue;
+                        }
+                        if observed.write_only
+                            || !matches!(value, Value::Deferred(DeferredValue::ResourceRef { .. }))
+                        {
+                            return None;
+                        }
+                        paths.insert(path.authored().to_string());
+                        crate::resource::set_leaf(
+                            remaining.get_mut(&leaf.attribute)?,
+                            leaf.path.segments(),
+                            Some(Value::Concrete(ConcreteValue::String("".into()))),
+                        );
+                    }
+                }
+                // Unreadable or unignored references remain in the authored tree.
+                if paths.is_empty()
+                    || remaining.values().any(|value| {
+                        value
+                            .root_bindings()
+                            .iter()
+                            .any(|root| self.bindings.get(root).is_none_or(|id| id == &replaced))
+                    })
+                {
+                    return None;
+                }
+                Some(ReleasedReaderAdvice {
+                    reader: reader.id.clone(),
+                    ignored_paths: paths.into_iter().collect(),
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        dependents.set_released_reader_advice(advice.unwrap_or_default());
     }
 
     #[cfg(test)]
@@ -2646,6 +2847,1087 @@ mod tests {
             .unwrap();
         assert_eq!(used.iter().count(), 1);
         assert_eq!(used.iter().next().unwrap().1.resource_id, r_id);
+    }
+
+    #[test]
+    fn unrecorded_desired_value_edge_uses_only_matching_ignored_leaves() {
+        let schemas = schemas();
+        let r = resource("r", &[]).with_attribute("name", text("r2"));
+        let e = resource("e", &["comment"]).with_attribute(
+            "comment",
+            Value::root_resource_ref("r", "identifier", vec![]),
+        );
+        let index = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[
+            r.clone(),
+            e.clone(),
+        ])
+        .unwrap();
+        let desired = [r, e.clone()]
+            .into_iter()
+            .map(|resource| index.resolve_resource(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        let r_id = desired[0].resolved_id();
+        assert!(desired[1].value_dependencies().contains(&r_id));
+        let rows = [PlanningStateRow::from_persisted(
+            desired[1].resolved_id(),
+            Some(AppliedIdentifier::new("e-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            e.binding.clone(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        )]
+        .into_iter()
+        .collect::<PlanningStateRows>();
+        assert!(rows[0].dependency_bindings().is_empty());
+        let mut plan = Plan::new();
+        delete(&mut plan, r_id.clone(), EffectGeneration::Current);
+        plan.add(Effect::Create(desired[0].clone()));
+        let authored = [UnresolvedResource::from_pre_resolve(e.clone())];
+        for (observed, expected) in [(Some("old-id"), 1), (Some("other"), 0), (None, 1)] {
+            let observations = observed.map(|value| {
+                (
+                    e.id.clone(),
+                    SnapshotState::existing(e.id.clone(), [("comment".into(), text(value))]),
+                )
+            });
+            let evidence = LiveReaders::new(
+                &rows,
+                observations.as_ref().map(|(id, state)| (id, state)),
+                [],
+                &desired,
+                &authored,
+                &RawSavedAttrs::default().lift(&schemas),
+                &schemas,
+                &plan,
+            );
+            let used = evidence
+                .decide(&plan, &schemas, UsedObjectCheck::Build)
+                .unwrap();
+            assert_eq!(used.iter().count(), expected, "observed={observed:?}");
+            if expected == 1 {
+                let (_, notice) = used.iter().next().unwrap();
+                assert_eq!(notice.resource_id, r_id);
+                assert_eq!(
+                    notice.readers,
+                    [LiveReader {
+                        resource_id: desired[1].resolved_id(),
+                        usage: LiveReaderUsage::Ignored {
+                            paths: vec![LiveReaderPath {
+                                path: "comment".into(),
+                                write_only: false,
+                            }],
+                        },
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_create_uses_recorded_edges_instead_of_current_configuration() {
+        let schemas = schemas();
+        let r = resource("r", &[]).with_attribute("name", text("r2"));
+        let e = resource("e", &["comment"]).with_attribute(
+            "comment",
+            Value::root_resource_ref("r", "identifier", vec![]),
+        );
+        let index = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[
+            r.clone(),
+            e.clone(),
+        ])
+        .unwrap();
+        let desired = [r, e.clone()]
+            .into_iter()
+            .map(|resource| index.resolve_resource(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        let r_id = desired[0].resolved_id();
+        assert!(desired[1].value_dependencies().contains(&r_id));
+        for recorded in [false, true] {
+            let rows = [PlanningStateRow::from_persisted(
+                desired[1].resolved_id(),
+                Some(AppliedIdentifier::new("e-id").unwrap()),
+                PlanningCurrentKind::CreateInFlight,
+                e.binding.clone(),
+                Default::default(),
+                if recorded {
+                    StateDestroyDependencies::from_graph_projection(
+                        [r_id.clone()],
+                        StateDependencyKind::Value,
+                    )
+                } else {
+                    Default::default()
+                },
+                Vec::new(),
+            )]
+            .into_iter()
+            .collect();
+            for snapshot in [false, true] {
+                let old = old_object("r", "old-id", EffectGeneration::Current, "r", None);
+                let mut plan = Plan::new();
+                if snapshot {
+                    plan.add_delete(old);
+                } else {
+                    plan.add(old.to_delete_effect());
+                }
+                plan.add(Effect::Create(desired[0].clone()));
+                let evidence = readers(&rows, &HashMap::new(), &desired, &schemas, &plan);
+                let result = evidence.decide(&plan, &schemas, UsedObjectCheck::Build);
+                if recorded && !snapshot {
+                    let errors = result.err().unwrap();
+                    assert_eq!(errors.len(), 1);
+                    assert!(matches!(
+                        errors[0].kind,
+                        PlanErrorKind::MissingDeleteSnapshot
+                    ));
+                } else {
+                    let used = result.unwrap();
+                    assert_eq!(used.iter().count(), usize::from(recorded));
+                    if recorded {
+                        assert!(matches!(
+                            used.iter().next().unwrap().1.readers[0].usage,
+                            LiveReaderUsage::UnfinishedCreate,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_only_value_edge_does_not_extend_kept_object_closure() {
+        let schemas = schemas();
+        let r = resource("r", &[]).with_attribute(
+            "comment",
+            Value::root_resource_ref("v", "identifier", vec![]),
+        );
+        let v = resource("v", &[]);
+        let e = resource("e", &["comment"]);
+        let index = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[
+            r.clone(),
+            v.clone(),
+            e.clone(),
+        ])
+        .unwrap();
+        let desired = [r.clone(), v, e.clone()]
+            .into_iter()
+            .map(|resource| index.resolve_resource(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        let (r_id, v_id) = (desired[0].resolved_id(), desired[1].resolved_id());
+        assert!(desired[0].value_dependencies().contains(&v_id));
+        let rows = [
+            row(
+                &e,
+                &r_id,
+                PlanningCurrentKind::Applied,
+                StateDependencyKind::Value,
+            ),
+            PlanningStateRow::from_persisted(
+                r_id.clone(),
+                Some(AppliedIdentifier::new("r-old").unwrap()),
+                PlanningCurrentKind::Applied,
+                r.binding.clone(),
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let observations = HashMap::from([(
+            e.id.clone(),
+            SnapshotState::existing(e.id.clone(), [("comment".into(), text("r-old"))]),
+        )]);
+        let mut old = old_object("r", "r-old", EffectGeneration::Current, "r", None);
+        old.previous_attributes
+            .insert("comment".into(), text("v-old"));
+        let mut plan = Plan::new();
+        plan.add_delete(old);
+        plan.add_delete(old_object(
+            "v",
+            "v-old",
+            EffectGeneration::Current,
+            "v",
+            None,
+        ));
+        let evidence = readers(&rows, &observations, &desired, &schemas, &plan);
+        let used = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::Build)
+            .unwrap();
+        assert_eq!(used.iter().count(), 1);
+        assert_eq!(used.iter().next().unwrap().1.resource_id, r_id);
+    }
+
+    #[test]
+    fn depends_on_only_edge_never_counts_as_live_value_use() {
+        let schemas = schemas();
+        let r = resource("r", &[]);
+        let mut e = resource("e", &["comment"]);
+        e.dependencies.depends_on = crate::parser::UnexpandedDependencies::new_for_test(vec![
+            crate::parser::UnexpandedDependencyOperand::BareBinding(r.binding.clone().unwrap()),
+        ]);
+        let index = crate::resolved_graph::ExpandedBindingIndex::for_test_resources(&[
+            r.clone(),
+            e.clone(),
+        ])
+        .unwrap();
+        let desired = [r, e.clone()]
+            .into_iter()
+            .map(|resource| index.resolve_resource(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        assert!(desired[1].value_dependencies().is_empty());
+        assert!(
+            desired[1]
+                .explicit_dependencies()
+                .contains(&desired[0].resolved_id())
+        );
+        let rows = [PlanningStateRow::from_persisted(
+            desired[1].resolved_id(),
+            Some(AppliedIdentifier::new("e-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            e.binding.clone(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        )]
+        .into_iter()
+        .collect();
+        let mut plan = Plan::new();
+        delete(
+            &mut plan,
+            desired[0].resolved_id(),
+            EffectGeneration::Current,
+        );
+        for observed in [true, false] {
+            let observations = if observed {
+                HashMap::from([(
+                    e.id.clone(),
+                    SnapshotState::existing(e.id.clone(), [("comment".into(), text("old-id"))]),
+                )])
+            } else {
+                HashMap::new()
+            };
+            let used = readers(&rows, &observations, &desired, &schemas, &plan)
+                .decide(&plan, &schemas, UsedObjectCheck::Build)
+                .unwrap();
+            assert!(used.is_empty(), "observed={observed}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::iter_over_hash_type)] // Observations are reindexed by resource ID.
+    fn released_reader_advice_requires_every_reader_to_be_safe() {
+        use crate::{
+            differ::{
+                CascadeDependents, CascadeSource, ResolvedDeferredCreateTargets,
+                create_plan_with_cascades,
+            },
+            parser::{
+                UnexpandedDependencies, UnexpandedDependencyOperand, UntilPredicateAst, WaitBinding,
+            },
+            resource::{Current, DataSource, InterpolationPart, SecretPayload},
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            UnignoredPath,
+            OtherAttribute,
+            RestOfMap,
+            ExplicitDependency,
+            UnignoredSecondReader,
+            NewReader,
+            GoneReader,
+            UnfinishedCreate,
+            ReplacedReader,
+            KeptObject,
+            UnreadKeptObject,
+            WriteOnly,
+            ProtectedSecret,
+            Upper,
+            Interpolation,
+            MixedInterpolation,
+            SecretReference,
+            Coalesce,
+            IgnoredMapOtherRoot,
+            IgnoredMapSecret,
+            ForChild,
+            ForMember,
+            UnboundForChild,
+            ModuleChild,
+            ThroughDataSource,
+            OtherDataSourceAttribute,
+            ThroughWait,
+            AuthoredCreateBeforeDestroy,
+            Eligible,
+            Anonymous,
+            EligibleUpdate,
+            TwoIgnoredPaths,
+            EmptyIgnoredString,
+            MissingIgnoredString,
+            NonStringIgnoredValue,
+            TwoEligibleReaders,
+        }
+
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            ResourceSchema::new("Test")
+                .attribute(AttributeSchema::optional("name", AttributeType::string()).build())
+                .attribute(
+                    AttributeSchema::optional("replacement_key", AttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .attribute(AttributeSchema::optional("comment", AttributeType::string()).build())
+                .attribute(AttributeSchema::optional("parent", AttributeType::string()).build())
+                .attribute(
+                    AttributeSchema::optional("password", AttributeType::string())
+                        .write_only()
+                        .build(),
+                )
+                .attribute(
+                    AttributeSchema::optional("tags", AttributeType::map(AttributeType::string()))
+                        .build(),
+                )
+                .attribute(
+                    AttributeSchema::provider_populated("identifier", AttributeType::string())
+                        .build(),
+                )
+                .with_unique_name_attribute("name")
+                .validate()
+                .unwrap(),
+        );
+        schemas.insert(
+            "mock",
+            ResourceSchema::new("Lookup")
+                .as_data_source()
+                .attribute(AttributeSchema::optional("input", AttributeType::string()).build())
+                .attribute(
+                    AttributeSchema::provider_populated("identifier", AttributeType::string())
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+
+        for case in [
+            Case::UnignoredPath,
+            Case::OtherAttribute,
+            Case::RestOfMap,
+            Case::ExplicitDependency,
+            Case::UnignoredSecondReader,
+            Case::NewReader,
+            Case::GoneReader,
+            Case::UnfinishedCreate,
+            Case::ReplacedReader,
+            Case::KeptObject,
+            Case::UnreadKeptObject,
+            Case::WriteOnly,
+            Case::ProtectedSecret,
+            Case::Upper,
+            Case::Interpolation,
+            Case::MixedInterpolation,
+            Case::SecretReference,
+            Case::Coalesce,
+            Case::IgnoredMapOtherRoot,
+            Case::IgnoredMapSecret,
+            Case::ForChild,
+            Case::ForMember,
+            Case::UnboundForChild,
+            Case::ModuleChild,
+            Case::ThroughDataSource,
+            Case::OtherDataSourceAttribute,
+            Case::ThroughWait,
+            Case::AuthoredCreateBeforeDestroy,
+            Case::Eligible,
+            Case::Anonymous,
+            Case::EligibleUpdate,
+            Case::TwoIgnoredPaths,
+            Case::EmptyIgnoredString,
+            Case::MissingIgnoredString,
+            Case::NonStringIgnoredValue,
+            Case::TwoEligibleReaders,
+        ] {
+            let reference = || Value::root_resource_ref("r", "identifier", vec![]);
+            let mut r = resource("r", &[])
+                .with_attribute("name", text("r"))
+                .with_attribute("replacement_key", text("k2"))
+                .with_attribute("comment", text("ready"));
+            let identity = match case {
+                Case::ForChild => "es[0]",
+                Case::ForMember => "es.a",
+                Case::UnboundForChild => "anonymous-e",
+                Case::ModuleChild => "m.e",
+                _ => "e",
+            };
+            let mut e = resource(identity, &["comment"])
+                .with_attribute("name", text("e"))
+                .with_attribute("replacement_key", text("k1"))
+                .with_attribute("comment", reference());
+            let mut extra = Vec::new();
+            let mut data_sources = Vec::new();
+            let mut waits = Vec::new();
+            let mut observed = BTreeMap::from([
+                ("name".into(), text::<crate::resource::SnapshotLeaf>("e")),
+                ("replacement_key".into(), text("k1")),
+                ("comment".into(), text("private-observed")),
+                ("identifier".into(), text("e-id")),
+            ]);
+            if matches!(case, Case::MixedInterpolation | Case::IgnoredMapOtherRoot) {
+                extra.push(
+                    resource("u", &[])
+                        .with_attribute("name", text("u2"))
+                        .with_attribute("replacement_key", text("k2")),
+                );
+            }
+            match case {
+                Case::UnignoredPath => e.directives.ignore_changes.clear(),
+                Case::OtherAttribute => {
+                    e.attributes.insert("parent".into(), reference());
+                    observed.insert("parent".into(), text("private-observed"));
+                }
+                Case::TwoIgnoredPaths => {
+                    e.attributes.insert("parent".into(), reference());
+                    e.directives
+                        .ignore_changes
+                        .extend(resource("e", &["parent"]).directives.ignore_changes);
+                    observed.insert("parent".into(), text("private-observed"));
+                }
+                Case::EligibleUpdate => {
+                    e.attributes.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                            "label".into(),
+                            text("after"),
+                        )]))),
+                    );
+                    observed.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                            "label".into(),
+                            text("before"),
+                        )]))),
+                    );
+                }
+                Case::RestOfMap => {
+                    e.attributes.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("ignored".into(), reference()),
+                            ("active".into(), reference()),
+                        ]))),
+                    );
+                    e.directives.ignore_changes.push(ParsedIgnorePath::new(vec![
+                        ParsedIgnorePathSegment::Attribute("tags".into()),
+                        ParsedIgnorePathSegment::MapKey("ignored".into()),
+                    ]));
+                    observed.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("ignored".into(), text("private-observed")),
+                            ("active".into(), text("private-observed")),
+                        ]))),
+                    );
+                }
+                Case::ExplicitDependency => {
+                    e.dependencies.depends_on = UnexpandedDependencies::new_for_test(vec![
+                        UnexpandedDependencyOperand::BareBinding(r.binding.clone().unwrap()),
+                    ]);
+                }
+                Case::UnignoredSecondReader | Case::TwoEligibleReaders => {
+                    extra.push(
+                        resource(
+                            "f",
+                            if matches!(case, Case::TwoEligibleReaders) {
+                                &["comment"]
+                            } else {
+                                &[]
+                            },
+                        )
+                        .with_attribute("name", text("f"))
+                        .with_attribute("comment", reference()),
+                    );
+                }
+                Case::ReplacedReader => {
+                    e.attributes.insert("replacement_key".into(), text("k2"));
+                    e.attributes.insert("name".into(), text("e2"));
+                }
+                Case::KeptObject | Case::UnreadKeptObject => {
+                    observed.insert("comment".into(), text("r-old"));
+                }
+                Case::WriteOnly => {
+                    e.attributes.shift_remove("comment");
+                    e.attributes.insert("password".into(), reference());
+                    e.directives.ignore_changes =
+                        resource("e", &["password"]).directives.ignore_changes;
+                    observed.remove("comment");
+                }
+                Case::ProtectedSecret => {
+                    let secret: Value = Value::Deferred(crate::resource::DeferredValue::Secret(
+                        SecretPayload::from_observation(text("private-observed")),
+                    ));
+                    observed.insert(
+                        "comment".into(),
+                        crate::value::redact_secrets_in_value(&secret).unwrap(),
+                    );
+                }
+                Case::Upper => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::FunctionCall {
+                            name: crate::builtins::BuiltinFunction::upper,
+                            args: vec![reference().try_into().unwrap()],
+                            source_line: Default::default(),
+                        }),
+                    );
+                }
+                Case::Interpolation | Case::MixedInterpolation => {
+                    let mut parts = vec![
+                        InterpolationPart::Literal("prefix/".into()),
+                        InterpolationPart::Expr(reference()),
+                    ];
+                    if matches!(case, Case::MixedInterpolation) {
+                        parts.push(InterpolationPart::Expr(Value::root_resource_ref(
+                            "u",
+                            "identifier",
+                            vec![],
+                        )));
+                    }
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Interpolation(parts)),
+                    );
+                }
+                Case::SecretReference => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+                            reference(),
+                        ))),
+                    );
+                }
+                Case::Coalesce => {
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::Deferred(DeferredValue::Coalesce {
+                            value: Box::new(reference()),
+                            default: Box::new(text("fallback")),
+                        }),
+                    );
+                }
+                Case::IgnoredMapOtherRoot | Case::IgnoredMapSecret => {
+                    e.attributes.shift_remove("comment");
+                    observed.remove("comment");
+                    e.directives.ignore_changes =
+                        resource("e", &["tags"]).directives.ignore_changes;
+                    let q = if matches!(case, Case::IgnoredMapSecret) {
+                        Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+                            text("private-secret"),
+                        )))
+                    } else {
+                        Value::root_resource_ref("u", "identifier", vec![])
+                    };
+                    e.attributes.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("p".into(), reference()),
+                            ("q".into(), q),
+                        ]))),
+                    );
+                    observed.insert(
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([
+                            ("p".into(), text("private-observed")),
+                            (
+                                "q".into(),
+                                text(if matches!(case, Case::IgnoredMapSecret) {
+                                    "public-observed"
+                                } else {
+                                    "u-old"
+                                }),
+                            ),
+                        ]))),
+                    );
+                }
+                Case::UnboundForChild => {
+                    use crate::resource::{
+                        ForLoopElement, LegacyLoopAddress, LoopElementOrigin, LoopKind,
+                        LoopOriginKind, LoopProvenance, LoopSource,
+                    };
+                    e.binding = None;
+                    e.loop_provenance = LoopProvenance::direct(LoopElementOrigin::new(
+                        LoopOriginKind::For {
+                            element: ForLoopElement::Index(0),
+                        },
+                        LoopSource::authored(
+                            std::path::Path::new("main.crn"),
+                            crate::parser::SourceSpan::dummy(),
+                            "for item in ['e']",
+                            LoopKind::For,
+                        ),
+                        LegacyLoopAddress::new("_for0[0]"),
+                    ));
+                }
+                Case::ModuleChild => {
+                    use crate::resource::{
+                        CompositionCall, CompositionCallPath, ModuleInstanceScope, ModuleSource,
+                    };
+                    e.module_source = Some(ModuleSource::expanded_module(
+                        "shared",
+                        "m",
+                        ModuleInstanceScope::for_call("shared", Some("m"), "m"),
+                        CompositionCallPath::direct(CompositionCall {
+                            id: crate::parser::ModuleCallId::test_dummy_in("main.crn"),
+                            module_name: "shared".into(),
+                            binding: Some(crate::resource::absolute_binding_address_for_test("m")),
+                            instance: "m".into(),
+                            module_source: Some("./shared".into()),
+                            module_directory: None,
+                            loop_origin: None,
+                        }),
+                    ));
+                }
+                Case::ThroughDataSource | Case::OtherDataSourceAttribute => {
+                    let mut source = DataSource::with_provider("mock", "Lookup", "lookup", None)
+                        .with_attribute(
+                            "input",
+                            if matches!(case, Case::ThroughDataSource) {
+                                reference()
+                            } else {
+                                text("independent")
+                            },
+                        );
+                    source.binding =
+                        Some(crate::resource::absolute_binding_address_for_test("lookup"));
+                    data_sources.push(source);
+                    e.attributes.insert(
+                        if matches!(case, Case::ThroughDataSource) {
+                            "comment".into()
+                        } else {
+                            observed.insert("parent".into(), text("r-old"));
+                            "parent".into()
+                        },
+                        Value::root_resource_ref("lookup", "identifier", vec![]),
+                    );
+                }
+                Case::ThroughWait => {
+                    waits.push(WaitBinding {
+                        binding: crate::resource::absolute_binding_address_for_test("ready"),
+                        target: r.binding.clone().unwrap(),
+                        until_raw: "r.comment == 'ready'".into(),
+                        until_predicate: UntilPredicateAst {
+                            root: r.binding.clone().unwrap(),
+                            attribute_segments: vec!["comment".into()],
+                            rhs: crate::wait::WaitRhs::literal(
+                                serde_json::from_value(serde_json::json!("'ready'")).unwrap(),
+                            ),
+                        },
+                        timeout_secs: Some(1),
+                        depends_on: Default::default(),
+                        line: 1,
+                        declaration: Default::default(),
+                    });
+                    e.attributes.insert(
+                        "comment".into(),
+                        Value::root_resource_ref("ready", "identifier", vec![]),
+                    );
+                }
+                Case::AuthoredCreateBeforeDestroy => r.directives.create_before_destroy = true,
+                Case::EmptyIgnoredString => {
+                    observed.insert("comment".into(), text(""));
+                }
+                Case::MissingIgnoredString => {
+                    observed.remove("comment");
+                }
+                Case::NonStringIgnoredValue => {
+                    observed.insert(
+                        "comment".into(),
+                        Value::Concrete(ConcreteValue::Bool(false)),
+                    );
+                }
+                Case::Anonymous => e.binding = None,
+                Case::ForChild | Case::ForMember => {
+                    assert!(e.loop_provenance.is_empty());
+                    e.binding = Some(crate::resource::absolute_binding_address_for_test(identity));
+                }
+                Case::NewReader | Case::GoneReader | Case::UnfinishedCreate | Case::Eligible => {}
+            }
+            let r_id = ResolvedResourceId::new(r.id.clone());
+            let mut raw = vec![r.clone(), e.clone()];
+            raw.extend(extra.iter().cloned());
+            let graph = crate::resolved_graph::resolve_expanded_graph(
+                crate::parser::ExpandedParsedFile {
+                    resources: raw.clone(),
+                    data_sources: data_sources.clone(),
+                    wait_bindings: waits.clone(),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .unwrap();
+            let canonical = raw
+                .iter()
+                .cloned()
+                .map(|mut resource| {
+                    for attribute in ["comment", "parent", "password"] {
+                        if resource
+                            .get_attr(attribute)
+                            .is_some_and(|value| matches!(value, Value::Deferred(_)))
+                        {
+                            resource.attributes.insert(attribute.into(), text("r-old"));
+                        }
+                    }
+                    if let Some(Value::Concrete(ConcreteValue::Map(tags))) =
+                        resource.attributes.get_mut("tags")
+                    {
+                        for value in tags.values_mut() {
+                            if matches!(value, Value::Deferred(_)) {
+                                *value = text(if value.ref_binding() == Some("u") {
+                                    "u-old"
+                                } else {
+                                    "r-old"
+                                });
+                            }
+                        }
+                    }
+                    resource
+                })
+                .collect::<Vec<_>>();
+            let desired = canonical
+                .iter()
+                .cloned()
+                .zip(raw.iter().cloned())
+                .map(|(canonical, authored)| {
+                    graph
+                        .resolve_resource_with_dependency_source(canonical, authored, &schemas)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let data_values = crate::data_source_value::DataSourceValues::from_data_sources(
+                &data_sources,
+                |_| crate::data_source_value::DataSourceValue::deferred_to_apply(Vec::new()),
+            );
+            let sources = data_sources
+                .into_iter()
+                .map(|source| graph.resolve_data_source(source).unwrap())
+                .collect::<Vec<_>>();
+            let waits = waits
+                .iter()
+                .map(|wait| graph.resolve_wait_binding(wait).unwrap())
+                .collect::<Vec<_>>();
+            let r_state = SnapshotState::existing(
+                r.id.clone(),
+                [
+                    ("name".into(), text("r")),
+                    ("replacement_key".into(), text("k1")),
+                    ("comment".into(), text("ready")),
+                    ("identifier".into(), text("r-old")),
+                ],
+            )
+            .with_identifier("r-old");
+            let mut snapshots = HashMap::from([(r.id.clone(), r_state)]);
+            let mut rows = vec![PlanningStateRow::from_persisted(
+                r_id.clone(),
+                Some(AppliedIdentifier::new("r-old").unwrap()),
+                PlanningCurrentKind::Applied,
+                r.binding.clone(),
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+            )];
+            if !matches!(case, Case::NewReader) {
+                rows.push(row(
+                    &e,
+                    &r_id,
+                    if matches!(case, Case::UnfinishedCreate) {
+                        PlanningCurrentKind::CreateInFlight
+                    } else {
+                        PlanningCurrentKind::Applied
+                    },
+                    StateDependencyKind::Value,
+                ));
+                let state = if matches!(case, Case::GoneReader) {
+                    SnapshotState::not_found(e.id.clone())
+                } else {
+                    SnapshotState::existing(e.id.clone(), observed.clone())
+                        .with_identifier("e-id")
+                        .with_dependency_bindings(StateDestroyDependencies::from_graph_projection(
+                            [r_id.clone()],
+                            StateDependencyKind::Value,
+                        ))
+                };
+                snapshots.insert(e.id.clone(), state);
+            }
+            for other in &extra {
+                if matches!(case, Case::MixedInterpolation | Case::IgnoredMapOtherRoot) {
+                    rows.push(PlanningStateRow::from_persisted(
+                        ResolvedResourceId::new(other.id.clone()),
+                        Some(AppliedIdentifier::new("u-old").unwrap()),
+                        PlanningCurrentKind::Applied,
+                        other.binding.clone(),
+                        Default::default(),
+                        Default::default(),
+                        Vec::new(),
+                    ));
+                    snapshots.insert(
+                        other.id.clone(),
+                        SnapshotState::existing(
+                            other.id.clone(),
+                            [
+                                ("name".into(), text("u")),
+                                ("replacement_key".into(), text("k1")),
+                            ],
+                        )
+                        .with_identifier("u-old"),
+                    );
+                    continue;
+                }
+                rows.push(row(
+                    other,
+                    &r_id,
+                    PlanningCurrentKind::Applied,
+                    StateDependencyKind::Value,
+                ));
+                snapshots.insert(
+                    other.id.clone(),
+                    SnapshotState::existing(
+                        other.id.clone(),
+                        [
+                            ("name".into(), text("f")),
+                            ("comment".into(), text("private-observed")),
+                        ],
+                    )
+                    .with_identifier("f-id")
+                    .with_dependency_bindings(
+                        StateDestroyDependencies::from_graph_projection(
+                            [r_id.clone()],
+                            StateDependencyKind::Value,
+                        ),
+                    ),
+                );
+            }
+            let saved = RawSavedAttrs::from_decoded_values_for_test(HashMap::from([(
+                e.id.clone(),
+                if matches!(case, Case::WriteOnly) {
+                    let mut attributes = observed;
+                    attributes.insert("password".into(), text("private-observed"));
+                    attributes
+                } else {
+                    observed
+                },
+            )]))
+            .lift(&schemas);
+            let mut current = snapshots
+                .iter()
+                .map(|(id, state)| (id.clone(), Current::from_snapshot(state.clone())))
+                .collect::<HashMap<_, _>>();
+            if matches!(case, Case::UnfinishedCreate) {
+                let pending = crate::provider::CreateAttempt::new(e.id.clone())
+                    .0
+                    .pending(
+                        crate::provider::PendingToken::new("private-token"),
+                        crate::provider::Sent::AllRequestAttributes,
+                        1,
+                    )
+                    .persist(Default::default(), Default::default());
+                current.insert(e.id.clone(), Current::create_in_flight(pending));
+                snapshots.remove(&e.id);
+            }
+            let (planning_schemas, provider) = crate::provider::comparison_fixture_for_test(
+                &schemas,
+                desired.iter().map(|resource| &resource.id),
+            );
+            let inputs = crate::resource::into_plan_input_current_map(
+                current.clone(),
+                &planning_schemas,
+                &raw,
+            );
+            let plan_desired =
+                crate::resource::plan_input_desired_resources(&desired, &planning_schemas);
+            let cascade_sources = canonical
+                .iter()
+                .zip(raw.iter().cloned())
+                .map(|(canonical, authored)| {
+                    CascadeSource::new(canonical, authored, &graph, &planning_schemas).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let desired_ids = desired
+                .iter()
+                .map(ResolvedResource::resolved_id)
+                .collect::<Vec<_>>();
+            let plan = create_plan_with_cascades(
+                &plan_desired,
+                CascadeDependents::new(
+                    &cascade_sources,
+                    ResolvedDeferredCreateTargets::default(),
+                    &data_values,
+                ),
+                &sources,
+                &provider,
+                crate::differ::PlanPriorStates::new(&inputs, &crate::differ::Orphans::new()),
+                &HashMap::new(),
+                &planning_schemas,
+                &saved,
+                &HashMap::new(),
+                &waits,
+                &std::collections::HashSet::new(),
+                &crate::identifier::OtherInstanceMatches::empty(),
+                &crate::references::prepare_empty_for_tests(),
+            )
+            .unwrap()
+            .finish(&desired_ids, |_| {});
+            if matches!(case, Case::IgnoredMapOtherRoot) {
+                assert!(plan.effects().iter().any(|effect| {
+                    matches!(effect, Effect::Create(resource) if resource.id == extra[0].id)
+                }));
+                assert!(plan.effects().iter().any(|effect| {
+                    matches!(effect, Effect::Delete { id, .. } if id.as_inner() == &extra[0].id)
+                }));
+            }
+            if matches!(case, Case::EligibleUpdate) {
+                assert!(
+                    plan.effects()
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Update { to, .. } if to.id == e.id)),
+                    "{case:?}: the reader must have an in-place update",
+                );
+            }
+            if matches!(case, Case::UnreadKeptObject) {
+                snapshots.remove(&e.id);
+            }
+            let missing = if matches!(case, Case::GoneReader) {
+                vec![e.id.clone()]
+            } else {
+                Vec::new()
+            };
+            let authored = raw
+                .into_iter()
+                .map(UnresolvedResource::from_pre_resolve)
+                .collect::<Vec<_>>();
+            let evidence = LiveReaders::new(
+                &rows.into_iter().collect(),
+                snapshots.iter(),
+                &missing,
+                &desired,
+                &authored,
+                &saved,
+                &schemas,
+                &plan,
+            );
+            let failure = plan
+                .check_inputs_with_types(&schemas, &current, &InputTypeContext::empty(), &evidence)
+                .err()
+                .unwrap_or_else(|| panic!("{case:?}: same-name replacement must stop"));
+            assert_eq!(
+                failure.errors().len(),
+                1,
+                "{case:?}: {:?}",
+                failure.errors()
+            );
+            assert!(
+                failure.errors().iter().any(|error| {
+                    error.resource_id == r.id
+                        && match case {
+                            Case::KeptObject | Case::UnreadKeptObject | Case::UnfinishedCreate => {
+                                matches!(
+                                    &error.kind,
+                                    PlanErrorKind::KeptObjectNameConflict(
+                                        _,
+                                        CreateBeforeDestroyError::UnchangedUniqueName(_),
+                                    )
+                                )
+                            }
+                            Case::AuthoredCreateBeforeDestroy => {
+                                matches!(&error.kind, PlanErrorKind::UnchangedUniqueName(_))
+                            }
+                            _ => matches!(
+                                &error.kind,
+                                PlanErrorKind::CreateBeforeDestroyRequiredByDependent {
+                                    cause: CreateBeforeDestroyError::UnchangedUniqueName(_),
+                                    ..
+                                }
+                            ),
+                        }
+                }),
+                "{case:?}: {:?}",
+                failure.errors(),
+            );
+            let rendered = failure
+                .errors()
+                .iter()
+                .map(|error| {
+                    error
+                        .display_with_project_dir(std::path::Path::new("."))
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !rendered.contains("private-observed"),
+                "{case:?}: {rendered}"
+            );
+            assert!(!rendered.contains("private-token"), "{case:?}: {rendered}");
+            assert!(!rendered.contains("private-secret"), "{case:?}: {rendered}");
+            if matches!(
+                case,
+                Case::Eligible
+                    | Case::Anonymous
+                    | Case::EligibleUpdate
+                    | Case::TwoIgnoredPaths
+                    | Case::TwoEligibleReaders
+            ) {
+                let expected = if matches!(case, Case::TwoEligibleReaders) {
+                    &["e", "f"][..]
+                } else {
+                    &["e"][..]
+                };
+                for reader in expected {
+                    let (paths, value, reference, verb, check, ignored) =
+                        if matches!(case, Case::TwoIgnoredPaths) {
+                            (
+                                "`comment`, `parent`",
+                                "values",
+                                "references",
+                                "are",
+                                "Check those values first: if one",
+                                "they",
+                            )
+                        } else {
+                            (
+                                "`comment`",
+                                "value",
+                                "reference",
+                                "is",
+                                "Check that value first: if it",
+                                "`comment`",
+                            )
+                        };
+                    let advice = format!(
+                        "If `mock.Test.{reader}` no longer uses `mock.Test.r`, write the {value} that the real resource has at {paths} \
+                         instead of the {reference}, and apply. {check} is still a value of `mock.Test.r`, such as its identifier, \
+                         even in another spelling, do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {ignored} {verb} in `ignore_changes`. \
+                         You can write the {reference} again after the apply."
+                    );
+                    assert_eq!(rendered.matches(&advice).count(), 1, "{case:?}: {rendered}");
+                }
+                assert_eq!(
+                    rendered
+                        .matches("no longer uses `mock.Test.r`, write the")
+                        .count(),
+                    expected.len(),
+                    "{case:?}: {rendered}"
+                );
+            } else {
+                for phrase in [
+                    "no longer uses",
+                    "write the value that the real resource has",
+                    "The value is not sent",
+                    "You can write the reference again",
+                ] {
+                    assert!(!rendered.contains(phrase), "{case:?}: {rendered}");
+                }
+            }
+        }
     }
 
     #[test]
