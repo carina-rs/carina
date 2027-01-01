@@ -1404,6 +1404,84 @@ fn released_reader_advice_respects_parsed_reader_sources() {
 }
 
 #[test]
+fn released_reader_advice_checks_persisted_secrets_only_in_affected_ignored_paths() {
+    for (label, initial, edited, secret_path) in [
+        (
+            "secret comment",
+            "comment = secret('made-up')",
+            "comment = r.identifier directives { ignore_changes = [comment] }",
+            "/current/attributes/comment",
+        ),
+        (
+            "secret sibling in ignored map",
+            "tags = { p = 'old', q = secret('made-up') }",
+            "tags = { p = r.identifier, q = 'made-up' } directives { ignore_changes = [tags] }",
+            "/current/attributes/tags/q",
+        ),
+    ] {
+        let s = Scenario::applied(
+            &format!("released reader/persisted secret/{label}"),
+            &(producer("r", "r", "k1", "") + &resource("e", "e", initial)),
+        );
+        let e = s.row("e");
+        assert!(
+            e.pointer(secret_path).unwrap()["$secret"].is_string(),
+            "{}: expected a persisted secret marker at {secret_path}: {e}",
+            s.label
+        );
+        assert!(!e.to_string().contains("made-up"), "{}: {e}", s.label);
+
+        s.write(
+            "main.crn",
+            producer("r", "r", "k2", "") + &resource("e", "e", edited),
+        );
+        for args in [PLAN, SAVE, APPLY] {
+            let text = s.unchanged(args, 1);
+            mentions(
+                &text,
+                &[
+                    "mock.test.resource.r",
+                    "mock.test.resource.e",
+                    "must be replaced before it is deleted (create before destroy)",
+                ],
+            );
+            name_conflict_error(&text);
+            for phrase in ["no longer uses", "made-up"] {
+                assert!(!text.contains(phrase), "{}: {text}", s.label);
+            }
+        }
+        assert!(!s.temp.path().join("f.plan").exists());
+    }
+
+    let config = |key| {
+        producer("r", "r", key, "")
+            + &resource(
+                "e",
+                "e",
+                "comment = r.identifier tags = { q = secret('made-up') } \
+                 directives { ignore_changes = [comment, tags] }",
+            )
+    };
+    let s = Scenario::applied("released reader/unrelated ignored secret", &config("k1"));
+    let e = s.row("e");
+    assert!(e["current"]["attributes"]["tags"]["q"]["$secret"].is_string());
+    assert!(!e.to_string().contains("made-up"), "{e}");
+    s.external("e", "comment", json!("ext"));
+    s.write("main.crn", config("k2"));
+    for args in [PLAN, SAVE, APPLY] {
+        let text = s.unchanged(args, 1);
+        mentions(
+            &text,
+            &["must be replaced before it is deleted (create before destroy)"],
+        );
+        name_conflict_error(&text);
+        released_reader_advice(&text, "mock.test.resource.e");
+        assert!(!text.contains("made-up"), "{text}");
+    }
+    assert!(!s.temp.path().join("f.plan").exists());
+}
+
+#[test]
 fn same_name_replacement_after_external_release_still_stops_for_upper() {
     let configuration = |key| {
         producer("r", "r", key, "")

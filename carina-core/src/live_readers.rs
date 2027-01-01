@@ -57,6 +57,7 @@ impl Reader {
 
 struct ReaderSource {
     attributes: Option<indexmap::IndexMap<String, Value>>,
+    protected_ignored_paths: BTreeSet<String>,
     explicit_dependencies: BTreeSet<ResolvedResourceId>,
 }
 
@@ -497,6 +498,7 @@ impl LiveReaders {
                     SchemaKind::Resource,
                 )
                 .map(|schema| schema.schema());
+            let saved_id = row.resolved_id().as_inner();
             let mut reader = Reader {
                 id: resource.resolved_id(),
                 recorded_dependencies: row.dependency_bindings().iter().map(project).collect(),
@@ -525,6 +527,27 @@ impl LiveReaders {
                                 })
                             }))
                         .then(|| source.attributes.clone()),
+                        protected_ignored_paths: resource
+                            .ignore_changes()
+                            .iter()
+                            .filter(|path| {
+                                let Some(value) = saved
+                                    .get(saved_id)
+                                    .and_then(|attributes| attributes.get(path.attribute()))
+                                else {
+                                    return false;
+                                };
+                                let segments = path.leaf().segments();
+                                (0..=segments.len()).any(|len| {
+                                    value_at(value, &segments[..len]).is_some_and(|value| {
+                                        (len == segments.len()
+                                            || matches!(value, Value::Deferred(_)))
+                                            && crate::value::contains_redacted_secret(value)
+                                    })
+                                })
+                            })
+                            .map(|path| path.authored().to_string())
+                            .collect(),
                         explicit_dependencies: resource
                             .explicit_dependencies()
                             .iter()
@@ -558,7 +581,6 @@ impl LiveReaders {
                     .collect::<BTreeMap<_, _>>();
                 // Top-level write-only values live in saved attributes; nested
                 // leaves have their own accepted-value record, just as in diff.
-                let saved_id = row.resolved_id().as_inner();
                 if let (Some(schema), Some(saved_attributes)) = (schema, saved.get(saved_id)) {
                     for attribute in schema
                         .effective_attributes()
@@ -984,6 +1006,9 @@ impl LiveReaders {
                     }
                     if path.is_write_only()
                         || crate::value::contains_secret(value)
+                        || source
+                            .protected_ignored_paths
+                            .contains(&path.authored().to_string())
                         || !roots.iter().all(is_replaced)
                     {
                         return None;
@@ -3857,7 +3882,7 @@ mod tests {
                     &["e"][..]
                 };
                 for reader in expected {
-                    let (paths, value, reference, verb, check) =
+                    let (paths, value, reference, verb, check, ignored) =
                         if matches!(case, Case::TwoIgnoredPaths) {
                             (
                                 "`comment`, `parent`",
@@ -3865,6 +3890,7 @@ mod tests {
                                 "references",
                                 "are",
                                 "Check those values first: if one",
+                                "they",
                             )
                         } else {
                             (
@@ -3873,12 +3899,13 @@ mod tests {
                                 "reference",
                                 "is",
                                 "Check that value first: if it",
+                                "`comment`",
                             )
                         };
                     let advice = format!(
                         "If `mock.Test.{reader}` no longer uses `mock.Test.r`, write the {value} that the real resource has at {paths} \
                          instead of the {reference}, and apply. {check} is still a value of `mock.Test.r`, such as its identifier, \
-                         even in another spelling, do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} {verb} in `ignore_changes`. \
+                         even in another spelling, do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {ignored} {verb} in `ignore_changes`. \
                          You can write the {reference} again after the apply."
                     );
                     assert_eq!(rendered.matches(&advice).count(), 1, "{case:?}: {rendered}");

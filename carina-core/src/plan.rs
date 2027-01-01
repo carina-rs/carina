@@ -601,7 +601,6 @@ fn fmt_released_reader_advice(
     dependents: &crate::replacement::Dependents,
 ) -> std::fmt::Result {
     for advice in dependents.released_reader_advice() {
-        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
         let paths = advice
             .ignored_paths
             .iter()
@@ -618,15 +617,29 @@ fn fmt_released_reader_advice(
                 "Check those values first: if one",
             )
         };
-        text.push_str("\n  ");
-        text.push_inline_str(&format!(
-            "If `{}` no longer uses `{resource_id}`, write the {value} that the real resource has at {paths} \
-             instead of the {reference}, and apply. {check} is still a value of `{resource_id}`, such as its identifier, \
-             even in another spelling, do not write it, because the apply would then delete a resource that is in use. The {value} {verb} not sent, because {paths} \
-             {verb} in `ignore_changes`. You can write the {reference} again after the apply.",
-            advice.reader,
-        ));
-        write!(f, "{}", text.finish())?;
+        let ignored = if advice.ignored_paths.len() == 1 {
+            paths.as_str()
+        } else {
+            "they"
+        };
+        f.write_str("\n  ")?;
+        for sentence in [
+            format!(
+                "If `{}` no longer uses `{resource_id}`, write the {value} that the real resource has at {paths} \
+                 instead of the {reference}, and apply.",
+                advice.reader,
+            ),
+            format!(
+                " {check} is still a value of `{resource_id}`, such as its identifier, \
+                 even in another spelling, do not write it, because the apply would then delete a resource that is in use."
+            ),
+            format!(" The {value} {verb} not sent, because {ignored} {verb} in `ignore_changes`."),
+            format!(" You can write the {reference} again after the apply."),
+        ] {
+            let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+            text.push_inline_str(&sentence);
+            write!(f, "{}", text.finish())?;
+        }
     }
     Ok(())
 }
@@ -3112,6 +3125,43 @@ mod tests {
                 "{group}"
             );
         }
+    }
+
+    #[test]
+    fn released_reader_advice_keeps_every_warning_with_many_ignored_paths() {
+        let reader = ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
+        let ignored_paths = (0..300)
+            .map(|index| format!("ignored_attribute_path_{index:03}_value"))
+            .collect::<Vec<_>>();
+        let mut dependents = crate::replacement::Dependents::from(
+            crate::replacement::Dependent::new(reader.clone()),
+        );
+        dependents.set_released_reader_advice(vec![crate::live_readers::ReleasedReaderAdvice {
+            reader,
+            ignored_paths: ignored_paths.clone(),
+        }]);
+        let error = unique_name_error_with_dependents(dependents);
+        let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+        assert!(
+            rendered.contains(
+                "Check those values first: if one is still a value of `mock.test.resource.v`, such as its identifier, \
+                 even in another spelling, do not write it, because the apply would then delete a resource that is in use."
+            ),
+            "{rendered}"
+        );
+        let before_warning = rendered.split_once("Check those values first:").unwrap().0;
+        assert!(
+            before_warning.contains(
+                "write the values that the real resource has at `ignored_attribute_path_000_value`, \
+                 `ignored_attribute_path_001_value`"
+            ),
+            "{rendered}"
+        );
+        assert!(before_warning.contains("truncated"), "{rendered}");
+        assert!(
+            rendered.contains("The values are not sent, because they are in `ignore_changes`."),
+            "{rendered}"
+        );
     }
 
     #[test]
