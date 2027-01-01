@@ -77,19 +77,22 @@ impl DeleteCycle {
             ".\nTo continue, do one of these, and then make this change again:\n  \
              - if one of them uses another through an attribute in `ignore_changes`: put its definition back if you removed it, take that attribute out of `ignore_changes`, and run `{apply}`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value."
         )?;
+        write!(
+            f,
+            "\n  \
+             - if an earlier apply failed partway: put the previous configuration back and run `{apply}` until it succeeds.\n  \
+             - put the definitions back, change them so that one of these resources no longer uses another, including through `depends_on`, and run `{apply}`.\n"
+        )?;
         if self
             .members
             .iter()
             .any(|member| !member.generation.is_current())
         {
-            f.write_str(" It does not release a value that an old object holds; for that, use the last of these ways.")?;
+            f.write_str("An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it.\n")?;
         }
         write!(
             f,
-            "\n  \
-             - if an earlier apply failed partway: put the previous configuration back and run `{apply}` until it succeeds.\n  \
-             - put the definitions back, change them so that one of these resources no longer uses another, including through `depends_on`, and run `{apply}`.\n\
-             If that `{apply}` reports no changes, the recorded dependencies stay as they are: change one attribute of any resource and run `{apply}` again."
+            "If that `{apply}` reports no changes, the recorded dependencies stay as they are: change one attribute of any resource and run `{apply}` again."
         )?;
         if let Some(resource_id) = &self.removed_resource {
             let address = state_block_address(resource_id);
@@ -398,6 +401,24 @@ mod tests {
     }
 
     #[test]
+    fn single_current_object_with_a_self_edge_is_rejected() {
+        let effects = [delete("a", false)];
+        for policy in [
+            AdmissionPolicy::Apply,
+            AdmissionPolicy::Destroy {
+                aliases: &[],
+                kept_targets: &Default::default(),
+            },
+        ] {
+            let cycles = check(&effects, &edges(&[(0, 0)]), policy).unwrap_err();
+            assert_eq!(cycles.cycles.as_slice().len(), 1);
+            let members = cycles.cycles.as_slice()[0].members.as_slice();
+            assert_eq!(members.len(), 2);
+            assert_eq!(members[0], members[1]);
+        }
+    }
+
+    #[test]
     fn two_current_objects_are_rejected_with_a_closed_path() {
         let effects = [delete("a", false), delete("b", false)];
         let cycles =
@@ -452,7 +473,7 @@ mod tests {
         );
         assert!(!text.contains("[truncated]"), "{text}");
         assert!(
-            !text.contains("It does not release a value that an old object holds"),
+            !text.contains("An old object keeps the values it has"),
             "{text}"
         );
     }
@@ -493,8 +514,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(concat!(
-            "so first check that no other tool manages that value. ",
-            "It does not release a value that an old object holds; for that, use the last of these ways.\n",
+            "including through `depends_on`, and run `carina apply`.\n",
+            "An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it.\n",
+            "If that `carina apply` reports no changes",
         )), "{text}");
         assert_eq!(
             text.lines().rfind(|line| line.starts_with("  - ")),

@@ -120,7 +120,9 @@ impl Scenario {
         let target = format!("test.resource.{identity}");
         let text = self.run(args, Some((key, &target)), 1);
         assert!(text.contains(&format!("{key} requested")), "{text}");
-        let cycle = text.contains("cycle") || text.contains("Circular");
+        let cycle = text.contains("dependency cycle")
+            || text.contains("Circular dependency")
+            || text.contains("each of them must wait until another is deleted");
         assert!(!cycle, "{text}");
         text
     }

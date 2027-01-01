@@ -2175,12 +2175,9 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             None => (admitted, &no_teardowns),
         };
         let effects = admitted.effects();
-        if effects
+        if !effects
             .iter()
-            .filter(|effect| matches!(effect, Effect::Delete { .. }))
-            .take(2)
-            .count()
-            < 2
+            .any(|effect| matches!(effect, Effect::Delete { .. }))
         {
             return Ok(());
         }

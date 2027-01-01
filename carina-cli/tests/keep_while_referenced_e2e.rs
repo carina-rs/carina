@@ -1920,14 +1920,17 @@ fn no_change_apply_preserves_delete_cycle_until_an_attribute_changes() {
 #[test]
 fn delete_cycle_stops_removal_of_last_reader_of_old_generation() {
     let s = Scenario::replaced_mutual("07b");
-    let a = s.row("a");
+    let (a, d) = (s.row("a"), s.row("d"));
     let old = a["deposed"][0]["identifier"].as_str().unwrap();
     s.write(
         "main.crn",
         resource("a", "a2", "replacement_key = 'k2' comment = 'x'"),
     );
     s.write("readers.crn", "");
-    for text in s.stopped_delete_cycle(COMMANDS, &[]) {
+    for text in s.stopped_delete_cycle(
+        COMMANDS,
+        &["An old object keeps the values it has, so change a listed resource that is not an old object, in the way above that fits it."],
+    ) {
         assert_two_member_delete_cycle(&text, "the old object of `mock.test.resource.a`");
     }
     s.write(
@@ -1952,6 +1955,13 @@ fn delete_cycle_stops_removal_of_last_reader_of_old_generation() {
     );
     assert_eq!(s.rows().len(), 2);
     assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 2);
+    s.no_changes();
+    s.write("readers.crn", "");
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.d"]);
+    s.gone("d", &d);
+    assert_eq!(s.rows().len(), 1);
+    assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 1);
     s.no_changes();
 }
 
