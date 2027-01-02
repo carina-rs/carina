@@ -12,8 +12,8 @@ use crate::{
     provider::{LiftedSavedAttrs, NestedWriteOnlyRecord},
     resource::{
         AbsoluteBindingAddress, ConcreteValue, DeferredValue, ResolvedIgnoreChanges,
-        ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, Value,
-        ValueKind, decompose_binding_address,
+        ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue,
+        StateDestroyDependencies, Value, ValueKind, decompose_binding_address,
     },
     schema::{
         EffectiveType, LeafPath, LeafPathSegment, SchemaKind, SchemaRegistry, ShapeWalkBudget,
@@ -39,7 +39,7 @@ pub struct LiveReaders {
 
 struct Reader {
     id: ResolvedResourceId,
-    recorded_dependencies: BTreeSet<ResolvedResourceId>,
+    recorded_dependencies: StateDestroyDependencies,
     configured_dependencies: BTreeSet<ResolvedResourceId>,
     unfinished: bool,
     ignored: ResolvedIgnoreChanges,
@@ -50,7 +50,9 @@ struct Reader {
 impl Reader {
     fn may_use(&self, target: &ResolvedResourceId) -> bool {
         // An unfinished create was sent with the values described by its recorded edges.
-        self.recorded_dependencies.contains(target)
+        self.recorded_dependencies
+            .iter()
+            .any(|dependency| address(dependency) == *target)
             || (!self.unfinished && self.configured_dependencies.contains(target))
     }
 }
@@ -275,13 +277,15 @@ pub(crate) enum UsedObjectCheck {
 
 #[derive(Default)]
 pub(crate) struct UsedObjects {
-    objects: Vec<(DeletedInstanceKey, KeptObject)>,
+    objects: Vec<(DeletedInstanceKey, KeptObject, StateDestroyDependencies)>,
     advice_excluded: BTreeSet<ResolvedResourceId>,
 }
 
 impl UsedObjects {
     #[cfg(test)]
-    pub(crate) fn from_test_objects(objects: Vec<(DeletedInstanceKey, KeptObject)>) -> Self {
+    pub(crate) fn from_test_objects(
+        objects: Vec<(DeletedInstanceKey, KeptObject, StateDestroyDependencies)>,
+    ) -> Self {
         Self {
             objects,
             ..Self::default()
@@ -293,7 +297,16 @@ impl UsedObjects {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&DeletedInstanceKey, &KeptObject)> {
-        self.objects.iter().map(|(key, notice)| (key, notice))
+        self.objects.iter().map(|(key, notice, _)| (key, notice))
+    }
+
+    /// Notices carry projected IDs; recorded edges keep their instances and kinds.
+    pub(crate) fn iter_with_dependencies(
+        &self,
+    ) -> impl Iterator<Item = (&DeletedInstanceKey, &KeptObject, &StateDestroyDependencies)> {
+        self.objects
+            .iter()
+            .map(|(key, notice, dependencies)| (key, notice, dependencies))
     }
 
     pub(crate) fn retains<S, P: crate::resource::PlanValueKind>(
@@ -301,11 +314,14 @@ impl UsedObjects {
         effect: &Effect<S, P>,
     ) -> bool {
         !matches!(effect, Effect::Delete { .. } if effect.deleted_resource_attribute_keys().iter()
-            .any(|key| self.objects.iter().any(|(used, _)| used == key)))
+            .any(|key| self.objects.iter().any(|(used, _, _)| used == key)))
     }
 
     pub(crate) fn notices(self) -> Vec<KeptObject> {
-        self.objects.into_iter().map(|(_, notice)| notice).collect()
+        self.objects
+            .into_iter()
+            .map(|(_, notice, _)| notice)
+            .collect()
     }
 }
 
@@ -509,7 +525,7 @@ impl LiveReaders {
             let saved_id = row.resolved_id().as_inner();
             let mut reader = Reader {
                 id: resource.resolved_id(),
-                recorded_dependencies: row.dependency_bindings().iter().map(project).collect(),
+                recorded_dependencies: projected_dependencies(row.dependency_bindings(), plan),
                 configured_dependencies: resource
                     .value_dependencies()
                     .iter()
@@ -685,7 +701,7 @@ impl LiveReaders {
             target: ResolvedResourceId,
             strings: IdentifyingStrings,
             leaves: RowLeaves,
-            dependencies: BTreeSet<ResolvedResourceId>,
+            dependencies: StateDestroyDependencies,
             forgotten: bool,
             deferred_for: bool,
         }
@@ -777,16 +793,14 @@ impl LiveReaders {
             let dependencies = current.map_or_else(
                 || {
                     let dependencies = recorded.map_or(&old.dependencies, |old| &old.dependencies);
-                    dependencies
-                        .iter()
-                        .filter(|edge| {
-                            recorded.is_some()
-                                || !old.explicit_dependencies.contains(edge)
-                                || dependencies.kind(edge)
-                                    == Some(crate::resource::StateDependencyKind::Value)
-                        })
-                        .map(|edge| projected_address(edge, plan))
-                        .collect()
+                    let mut recorded_dependencies = dependencies.clone().into_state();
+                    recorded_dependencies.retain(|edge| {
+                        recorded.is_some()
+                            || !old.explicit_dependencies.contains(edge)
+                            || dependencies.kind(edge)
+                                == Some(crate::resource::StateDependencyKind::Value)
+                    });
+                    projected_dependencies(&recorded_dependencies, plan)
                 },
                 |reader| reader.recorded_dependencies.clone(),
             );
@@ -854,7 +868,12 @@ impl LiveReaders {
                     let Some(reasons) = uses.get(&user.key) else {
                         continue;
                     };
-                    if user.key == object.key || !user.dependencies.contains(&object.target) {
+                    if user.key == object.key
+                        || !user
+                            .dependencies
+                            .iter()
+                            .any(|dependency| address(dependency) == object.target)
+                    {
                         continue;
                     }
                     let paths = user.leaves.retained_paths(
@@ -906,9 +925,13 @@ impl LiveReaders {
                     && (reader.unfinished || !reader.ignored.is_empty())
             });
             if live
-                || objects
-                    .iter()
-                    .any(|user| uses.contains_key(&user.key) && user.dependencies.contains(&target))
+                || objects.iter().any(|user| {
+                    uses.contains_key(&user.key)
+                        && user
+                            .dependencies
+                            .iter()
+                            .any(|dependency| address(dependency) == target)
+                })
             {
                 errors.push(PlanError::new(
                     id.as_inner().clone(),
@@ -952,7 +975,7 @@ impl LiveReaders {
             } else if !object.forgotten && matches!(check, UsedObjectCheck::SavedReplay) {
                 Some(PlanErrorKind::SavedObjectStillUsed(notice))
             } else {
-                kept.objects.push((object.key, notice));
+                kept.objects.push((object.key, notice, object.dependencies));
                 None
             };
             if let Some(kind) = kind {
@@ -1080,10 +1103,17 @@ fn projected_address<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedReso
     address(&projected_id(id, plan))
 }
 
-pub(crate) fn projected_id<S, V: crate::resource::PlanValueKind>(
-    id: &ResolvedResourceId,
-    plan: &Plan<S, V>,
-) -> ResolvedResourceId {
+fn projected_dependencies<S>(
+    dependencies: &StateDestroyDependencies,
+    plan: &Plan<S>,
+) -> StateDestroyDependencies {
+    dependencies
+        .clone()
+        .try_map_addresses::<crate::resource::NotAManagedRow>(|id| Ok(projected_id(&id, plan)))
+        .expect("moves preserve managed-row addresses")
+}
+
+fn projected_id<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedResourceId {
     // Moves are simultaneous claims, including takeovers of deferred children.
     let moved = plan
         .effects()
@@ -1450,7 +1480,7 @@ mod tests {
     use crate::{
         effect::{DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes},
         input_rules::{FinalizedPlan, InputTypeContext},
-        planning_state::PlanningStateRow,
+        planning_state::{PlanningDeposedRow, PlanningStateRow},
         provider::{AppliedIdentifier, NestedWriteOnlyRecord, RawSavedAttrs},
         resource::{
             ParsedIgnorePath, ParsedIgnorePathSegment, PersistedDestroyDependencies, Resource,
@@ -2858,6 +2888,122 @@ mod tests {
             .unwrap();
         assert_eq!(used.iter().count(), 1);
         assert_eq!(used.iter().next().unwrap().1.resource_id, r_id);
+    }
+
+    #[test]
+    fn kept_cycle_projects_swapped_moves_once_and_connects_the_old_source() {
+        let schemas = schemas();
+        let mut a = resource("a", &[]);
+        let mut b = resource("b", &[]);
+        for resource in [&mut a, &mut b] {
+            resource.id.provider_instance = Some("primary".into());
+        }
+        let a_id = ResolvedResourceId::new(a.id.clone());
+        let b_id = ResolvedResourceId::new(b.id.clone());
+        let e = resource("e", &["comment"]);
+        let key = crate::resource::DeposedKey::new_unique();
+        let mut old = old_object(
+            "a",
+            "old-a",
+            EffectGeneration::Deposed(key.clone()),
+            "a",
+            Some(("b", "old-b")),
+        );
+        old.id = a_id.clone();
+        old.dependencies = StateDestroyDependencies::from_graph_projection(
+            [b_id.clone()],
+            StateDependencyKind::Value,
+        )
+        .into();
+        let rows = [
+            PlanningStateRow::from_persisted(
+                a_id.clone(),
+                None,
+                PlanningCurrentKind::None,
+                a.binding.clone(),
+                Default::default(),
+                Default::default(),
+                vec![PlanningDeposedRow::from_persisted(
+                    key,
+                    "old-a".into(),
+                    Some("primary".into()),
+                    old.dependencies.clone().into_state(),
+                    old.previous_attributes.clone(),
+                )],
+            ),
+            row(
+                &b,
+                &a_id,
+                PlanningCurrentKind::Applied,
+                StateDependencyKind::Value,
+            ),
+            row(
+                &e,
+                &a_id,
+                PlanningCurrentKind::Applied,
+                StateDependencyKind::Value,
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let desired = [a, b, e]
+            .into_iter()
+            .map(|resource| ResolvedResource::resolve_raw_fixture(resource, &schemas).unwrap())
+            .collect::<Vec<_>>();
+        let mut plan = Plan::new();
+        for (from, to) in [(&a_id, &b_id), (&b_id, &a_id)] {
+            plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+                from.clone(),
+                to.clone(),
+                None,
+            )));
+        }
+        plan.add_delete(old);
+        // Old a still says a; the current delete of moved b already says a.
+        let mut current = old_object(
+            "a",
+            "old-b",
+            EffectGeneration::Current,
+            "b",
+            Some(("a", "old-a")),
+        );
+        current.id = a_id.clone();
+        plan.add_delete(current);
+        let evidence = readers(&rows, &HashMap::new(), &desired, &schemas, &plan);
+        let used = evidence
+            .decide(&plan, &schemas, UsedObjectCheck::Build)
+            .unwrap();
+        assert_eq!(used.iter().count(), 2);
+        for (id, dependency) in [(&a_id, &b_id), (&b_id, &a_id)] {
+            let (_, _, dependencies) = used
+                .iter_with_dependencies()
+                .find(|(_, object, _)| &object.resource_id == id)
+                .unwrap();
+            assert_eq!(
+                dependencies,
+                &StateDestroyDependencies::from_graph_projection(
+                    [dependency.clone()],
+                    StateDependencyKind::Value,
+                )
+            );
+        }
+        let crate::plan::PlanAdmissionError::KeptDeleteCycles(cycles) = plan
+            .admit_with_kept(&schemas, &used, crate::delete_cycle::AdmissionPolicy::Apply)
+            .unwrap_err()
+        else {
+            panic!("expected kept cycle")
+        };
+        let text = cycles.to_string();
+        assert!(
+            text.contains(concat!(
+                "the current object of `mock.Test.a` -> the old object of `mock.Test.b` -> ",
+                "the current object of `mock.Test.a`.\n",
+                "The old object of `mock.Test.b` would be kept, because `mock.Test.e`",
+            )),
+            "{text}"
+        );
+        assert_eq!(text.matches("would be kept").count(), 1, "{text}");
+        assert_eq!(cycles.into_plan_errors().len(), 1);
     }
 
     #[test]

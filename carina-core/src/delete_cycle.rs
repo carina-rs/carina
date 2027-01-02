@@ -599,6 +599,9 @@ mod tests {
         let mut plan = Plan::new();
         let mut objects = Vec::new();
         for (index, (effect, readers)) in effects.iter().zip(readers).enumerate() {
+            let Effect::Delete { dependencies, .. } = effect else {
+                panic!("expected delete")
+            };
             plan.add(effect.clone());
             objects.push((
                 effect.deleted_resource_attribute_keys().pop().unwrap(),
@@ -611,6 +614,7 @@ mod tests {
                         KeptObjectDisposition::Kept
                     },
                 },
+                dependencies.clone().into_state(),
             ));
         }
         plan.admit_with_kept(
@@ -645,86 +649,52 @@ mod tests {
     }
 
     #[test]
-    fn kept_cycle_projects_swapped_moves_once_and_connects_the_old_source() {
-        let id = |name: &str| {
+    fn kept_cycle_edges_connect_only_the_recorded_provider_instance() {
+        let id = |name, instance: &str| {
             ResolvedResourceId::with_provider_identity(
                 "mock",
                 "test.resource",
                 ResourceIdentity::new(name),
-                Some("primary".into()),
+                Some(instance.into()),
             )
         };
-        let mut plan = Plan::new();
-        for (from, to) in [("a", "b"), ("b", "a")] {
-            plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
-                id(from),
-                id(to),
-                None,
-            )));
-        }
-        let mut objects = Vec::new();
-        // Old a still says a; the current delete of moved b already says a.
-        for (old, destination, dependency) in [(true, "b", "b"), (false, "a", "a")] {
-            let mut effect = delete("a", old);
-            if let Effect::Delete {
-                id: target,
-                dependencies,
-                explicit_dependencies,
-                ..
-            } = &mut effect
-            {
-                *target = id("a");
-                if old {
+        for recorded_instance in ["primary", "secondary"] {
+            let effects = [
+                ("a", true, "secondary", None),
+                ("a", false, "primary", Some(("d", "primary"))),
+                ("d", false, "primary", Some(("a", recorded_instance))),
+            ]
+            .map(|(name, old, instance, dependency)| {
+                let mut effect = delete(name, old);
+                if let Effect::Delete {
+                    id: target,
+                    dependencies,
+                    ..
+                } = &mut effect
+                {
+                    *target = id(name, instance);
                     *dependencies = StateDestroyDependencies::from_graph_projection(
-                        [id(dependency)],
+                        dependency.map(|(name, instance)| id(name, instance)),
                         crate::resource::StateDependencyKind::Value,
                     )
                     .into();
-                } else {
-                    *explicit_dependencies = [id(dependency)].into_iter().collect();
                 }
+                effect
+            });
+            let result = admit_kept(
+                &effects,
+                effects.iter().map(|_| vec![reader("e")]).collect(),
+                &[],
+            );
+            if recorded_instance == "primary" {
+                assert!(matches!(
+                    result,
+                    Err(PlanAdmissionError::KeptDeleteCycles(_))
+                ));
+            } else {
+                result.unwrap();
             }
-            let mut via_b = through("b", reader("e"));
-            via_b.resource_id = id("b");
-            objects.push((
-                effect.deleted_resource_attribute_keys().pop().unwrap(),
-                KeptObject {
-                    resource_id: id(destination),
-                    readers: vec![if old { reader("e") } else { via_b }],
-                    disposition: KeptObjectDisposition::Kept,
-                },
-            ));
-            plan.add(effect);
         }
-        let PlanAdmissionError::KeptDeleteCycles(cycles) = plan
-            .admit_with_kept(
-                &SchemaRegistry::new(),
-                &UsedObjects::from_test_objects(objects),
-                AdmissionPolicy::Apply,
-            )
-            .unwrap_err()
-        else {
-            panic!("expected kept cycle")
-        };
-        let [cycle] = cycles.cycles.as_slice() else {
-            panic!("expected exactly one kept cycle")
-        };
-        assert_eq!(
-            cycle
-                .members
-                .as_slice()
-                .iter()
-                .map(|member| ResolvedResourceId::new(member.resource_id.clone()))
-                .collect::<Vec<_>>(),
-            [id("a"), id("b"), id("a")],
-        );
-        let text = cycles.to_string();
-        assert!(text.contains(concat!(
-            "the current object of `mock.test.resource.a` -> the old object of `mock.test.resource.b` -> ",
-            "the current object of `mock.test.resource.a`.\n",
-            "The old object of `mock.test.resource.b` would be kept, because `mock.test.resource.e`",
-        )), "{text}");
-        assert_eq!(text.matches("would be kept").count(), 1, "{text}");
     }
 
     #[test]

@@ -3087,20 +3087,68 @@ fn kept_delete_cycle_removed_member_is_not_counted() {
 
 #[test]
 fn kept_delete_cycle_depends_on_without_value_use_is_allowed() {
-    let s = Scenario::kept_mutual("91");
-    let retired = s.object_ids(&["a", "d"]);
-    let pair = |key, suffix| {
-        cycle_resource("a", &format!("a{suffix}"), &format!("'{key}'"), "", "")
-            .replace(" }\n", " directives { depends_on = [d] } }\n")
-            + &updatable_d(&format!("d{suffix}"), key, true)
-    };
-    s.apply_cycle(&pair("k1", ""));
-    s.edges_are("a", &[]);
-    assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
-    s.apply_cycle(&pair("k2", "2"));
-    s.holder("e", "'x'", false);
-    s.apply_cycle(&pair("k2", "2"));
-    s.finished_cycle(&retired, &[("a", "a2"), ("d", "d2"), ("e", "e")]);
+    for drop_depends_on in [false, true] {
+        let s = Scenario::applied(
+            &format!("91/drop_depends_on={drop_depends_on}"),
+            &(cycle_resource("a", "a", "'k1'", "", "")
+                + &cycle_resource("d", "d", "'k1'", "a.identifier", "comment")),
+        )
+        .with_holder("e", "a")
+        .with_holder("f", "d");
+        let pair = |key, suffix, depends_on| {
+            let a = cycle_resource("a", &format!("a{suffix}"), &format!("'{key}'"), "", "");
+            (if depends_on {
+                a.replace(" }\n", " directives { depends_on = [d] } }\n")
+            } else {
+                a
+            }) + &updatable_d(&format!("d{suffix}"), key, true)
+        };
+        s.apply_cycle(&pair("k1", "", true));
+        for (identity, edges) in [
+            ("a", &[][..]),
+            ("d", &["a"][..]),
+            ("e", &["a"][..]),
+            ("f", &["d"][..]),
+        ] {
+            s.edges_are(identity, edges);
+        }
+        assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
+        let retired = s.object_ids(&["a", "d"]);
+        let next = pair("k2", "2", !drop_depends_on);
+        s.apply_cycle(&next);
+        for identity in ["a", "d"] {
+            assert_eq!(s.row(identity)["deposed"].as_array().unwrap().len(), 1);
+        }
+        s.holder("e", "'x'", false);
+        s.holder("f", "'x'", false);
+        s.apply_cycle(&next);
+        s.finished_cycle(
+            &retired,
+            &[("a", "a2"), ("d", "d2"), ("e", "e"), ("f", "f")],
+        );
+    }
+}
+
+#[test]
+fn kept_delete_cycle_recorded_value_use_also_in_depends_on_still_stops() {
+    for drop_depends_on in [false, true] {
+        let s = Scenario::kept_mutual(&format!("91/value/drop_depends_on={drop_depends_on}"));
+        let pair = |key, suffix| {
+            kept_pair(key, suffix, true).replace(
+                "comment = d.identifier",
+                "comment = d.identifier directives { depends_on = [d] }",
+            )
+        };
+        s.apply_cycle(&pair("k1", ""));
+        s.edges_are("a", &["d"]);
+        assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
+        s.cycle_config(&if drop_depends_on {
+            kept_pair("k2", "2", true)
+        } else {
+            pair("k2", "2")
+        });
+        s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+    }
 }
 
 #[test]

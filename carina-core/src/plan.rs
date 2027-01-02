@@ -2167,9 +2167,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         })
     }
 
-    /// Judge cycles among kept deletes before retention removes their graph nodes.
-    /// Project only these graph copies through moves to match kept-object addresses;
-    /// #5019 tracks the ordering of the other deletes.
+    /// Judge the recorded deletes a later plan will build for kept objects.
     fn check_kept_delete_cycles(
         &self,
         kept: &crate::live_readers::UsedObjects,
@@ -2177,46 +2175,38 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     where
         S: Clone,
     {
-        let project = |id: &ResolvedResourceId| crate::live_readers::projected_id(id, self);
         let (effects, objects): (Vec<_>, Vec<_>) = self
             .effects
             .iter()
-            .filter(|effect| matches!(effect, Effect::Delete { .. }))
             .filter_map(|effect| {
+                let Effect::Delete {
+                    identifier,
+                    generation,
+                    binding,
+                    ..
+                } = effect
+                else {
+                    return None;
+                };
                 let keys = effect.deleted_resource_attribute_keys();
-                kept.iter()
-                    .find(|(key, object)| {
+                let (_, object, dependencies) =
+                    kept.iter_with_dependencies().find(|(key, object, _)| {
                         object.disposition == crate::live_readers::KeptObjectDisposition::Kept
                             && keys.contains(key)
-                    })
-                    .map(|(_, object)| {
-                        let mut effect = effect.clone();
-                        if let Effect::Delete {
-                            id,
-                            generation,
-                            dependencies,
-                            explicit_dependencies,
-                            blocked_by_updates,
-                            ..
-                        } = &mut effect
-                        {
-                            // Current deletes already carry the destination address.
-                            if !generation.is_current() {
-                                *id = project(id);
-                            }
-                            *dependencies = std::mem::take(dependencies)
-                                .into_state()
-                                .try_map_addresses::<crate::resource::NotAManagedRow>(|id| {
-                                    Ok(project(&id))
-                                })
-                                .expect("moves preserve managed-row addresses")
-                                .into();
-                            *explicit_dependencies =
-                                explicit_dependencies.iter().map(project).collect();
-                            *blocked_by_updates = blocked_by_updates.iter().map(project).collect();
-                        }
-                        (effect, object)
-                    })
+                    })?;
+                Some((
+                    Effect::<S, V>::Delete {
+                        id: object.resource_id.clone(),
+                        identifier: identifier.clone(),
+                        generation: generation.clone(),
+                        binding: binding.clone(),
+                        directives: Default::default(),
+                        dependencies: dependencies.clone().into(),
+                        explicit_dependencies: Default::default(),
+                        blocked_by_updates: Default::default(),
+                    },
+                    object,
+                ))
             })
             .unzip();
         let kept_deletes = crate::replacement::AdmittedReplacementEffects::from_compiled_parts(
