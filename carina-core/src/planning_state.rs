@@ -480,7 +480,7 @@ pub struct MoveSourceCollision {
 impl MoveSourceCollision {
     fn advice(&self) -> &'static str {
         if self.can_apply_without_new_definition {
-            ". First apply the moved block without the new definition; then remove the moved block, add the new definition and apply again."
+            ". First apply the moved block without a definition of that resource; then remove the moved block, add the definition and apply again."
         } else {
             ""
         }
@@ -604,7 +604,14 @@ pub fn validate_saved_plan_objects(
                 UnresolvedSavedEffect::Import { id: target, .. } => {
                     crate::replacement::same_state_row(target, id)
                 }
-                _ => false,
+                UnresolvedSavedEffect::Read { .. }
+                | UnresolvedSavedEffect::Delete { .. }
+                | UnresolvedSavedEffect::Remove { .. }
+                | UnresolvedSavedEffect::Move(_)
+                | UnresolvedSavedEffect::ReleaseListKeys { .. }
+                | UnresolvedSavedEffect::Wait { .. }
+                | UnresolvedSavedEffect::DeferredCreate(_)
+                | UnresolvedSavedEffect::DeferredReplace(_) => false,
             })
         },
         |id| {
@@ -615,7 +622,16 @@ pub fn validate_saved_plan_objects(
                 UnresolvedSavedEffect::DeferredReplace(payload) => {
                     payload.template().contains_managed_member(id)
                 }
-                _ => false,
+                UnresolvedSavedEffect::Read { .. }
+                | UnresolvedSavedEffect::Create(_)
+                | UnresolvedSavedEffect::ResumeCreate { .. }
+                | UnresolvedSavedEffect::Update { .. }
+                | UnresolvedSavedEffect::Delete { .. }
+                | UnresolvedSavedEffect::Import { .. }
+                | UnresolvedSavedEffect::Remove { .. }
+                | UnresolvedSavedEffect::Move(_)
+                | UnresolvedSavedEffect::ReleaseListKeys { .. }
+                | UnresolvedSavedEffect::Wait { .. } => false,
             })
         },
     )?;

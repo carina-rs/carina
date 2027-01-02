@@ -17435,7 +17435,7 @@ fn moved_source_collision_ignores_object_instances() {
         };
         assert_eq!(
             message,
-            "moved/rename pair from mock.test.resource a collides with a desired resource: applying this plan would both upsert and clean up the same resource id. First apply the moved block without the new definition; then remove the moved block, add the new definition and apply again."
+            "moved/rename pair from mock.test.resource a collides with a desired resource: applying this plan would both upsert and clean up the same resource id. First apply the moved block without a definition of that resource; then remove the moved block, add the definition and apply again."
         );
     }
 }
