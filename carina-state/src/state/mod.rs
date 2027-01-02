@@ -590,13 +590,37 @@ pub enum RowBasis<'a> {
     Refreshed,
 }
 
-/// Producer generations from the state before a row write. Every desired row
-/// writer must supply these, including writers that cannot retire old edges.
-#[derive(Clone, Copy)]
-pub struct DependencyTargetRows<'a> {
-    state: &'a StateFile,
-    schemas: &'a SchemaRegistry,
+mod dependency_targets {
+    use super::{ResolvedResourceId, ResourceState, SchemaRegistry, StateBlockAddress, StateFile};
+
+    /// Producer generations from the state before a row write. Every desired row
+    /// writer must supply these, including writers that cannot retire old edges.
+    #[derive(Clone, Copy)]
+    pub struct DependencyTargetRows<'a> {
+        state: &'a StateFile,
+        pub(super) schemas: &'a SchemaRegistry,
+    }
+
+    impl<'a> DependencyTargetRows<'a> {
+        pub(super) fn new(state: &'a StateFile, schemas: &'a SchemaRegistry) -> Self {
+            Self { state, schemas }
+        }
+
+        /// The provider instance belongs to each object, not to the row.
+        pub(super) fn find_recorded_dependency(
+            &self,
+            dependency: &ResolvedResourceId,
+        ) -> Option<&ResourceState> {
+            let address = StateBlockAddress::new(
+                dependency.provider.clone(),
+                dependency.resource_type.clone(),
+                dependency.identity().clone(),
+            );
+            self.state.find_resource_by_state_block_address(&address)
+        }
+    }
 }
+pub use dependency_targets::DependencyTargetRows;
 
 #[derive(Clone, Copy)]
 struct RowRead<'a> {
@@ -683,7 +707,7 @@ fn resolve_row_metadata<S>(
             }
             // Look up the recorded address, before projecting moves. A target's
             // replacement may have changed both its identifier and its values.
-            let Some(target) = targets.state.find_resource_for_id(id.as_inner()) else {
+            let Some(target) = targets.find_recorded_dependency(id) else {
                 return false;
             };
             if incomplete {
@@ -701,6 +725,8 @@ fn resolve_row_metadata<S>(
                 .persisted_attributes()
                 .map(PersistedAttributes::to_values)
                 .unwrap_or_default();
+            // Released versions may have recorded the current instance for an older object's value.
+            // Retain across instances; order by the recorded instance.
             let generations = std::iter::once((
                 target.identifier().map_or("", AppliedIdentifier::as_str),
                 current_values,
@@ -1387,10 +1413,7 @@ impl StateFile {
         &'a self,
         schemas: &'a SchemaRegistry,
     ) -> DependencyTargetRows<'a> {
-        DependencyTargetRows {
-            state: self,
-            schemas,
-        }
+        DependencyTargetRows::new(self, schemas)
     }
 
     /// Project all recorded dependencies through completed moves, including

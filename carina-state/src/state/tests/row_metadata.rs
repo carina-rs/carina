@@ -75,6 +75,20 @@ fn target_state(identifier: &str) -> StateFile {
     state
 }
 
+fn target_on_east_with_kept_default_object() -> StateFile {
+    let mut state = target_state("new-a-id");
+    let target = &mut state.resources[0];
+    target.directives.provider_instance = Some("east".into());
+    target.deposed.push(DeposedInstance::from_persisted_json(
+        DeposedKey::new_unique(),
+        "a-id".into(),
+        None,
+        HashMap::new(),
+        StateDestroyDependencies::default(),
+    ));
+    state
+}
+
 fn written(attribute: &str, value: &str) -> ResourceState {
     ResourceState::try_applied("test.resource", "d", "mock", "d-id")
         .unwrap()
@@ -342,6 +356,77 @@ fn every_deposed_target_generation_can_keep_the_recorded_edge() {
         true,
     );
     assert!(edges.contains(&id("a")));
+}
+
+#[test]
+fn a_kept_default_object_retains_its_recorded_instance_when_the_current_object_is_on_east() {
+    let (resource, schemas) = fixture("comment");
+    let targets = target_on_east_with_kept_default_object();
+    let metadata = CarriedMetadata::unchanged_for_test();
+    let east = ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        "a",
+        Some("east".into()),
+    );
+    for basis in [
+        MetadataBasis::ResumedCreate(&metadata),
+        MetadataBasis::Updated(&metadata),
+        MetadataBasis::Carried(&metadata),
+    ] {
+        let edges = resolve(
+            basis,
+            &resource,
+            &written("comment", "a-id"),
+            targets.dependency_target_rows(&schemas),
+            true,
+        );
+        assert!(edges.contains(&id("a")));
+        assert!(!edges.contains(&east));
+    }
+}
+
+#[test]
+fn a_recorded_default_edge_is_dropped_when_no_generation_on_the_row_matches() {
+    let (resource, schemas) = fixture("comment");
+    let targets = target_on_east_with_kept_default_object();
+    let metadata = CarriedMetadata::unchanged_for_test();
+    for basis in [
+        MetadataBasis::ResumedCreate(&metadata),
+        MetadataBasis::Updated(&metadata),
+        MetadataBasis::Carried(&metadata),
+    ] {
+        let edges = resolve(
+            basis,
+            &resource,
+            &written("comment", "unrelated"),
+            targets.dependency_target_rows(&schemas),
+            true,
+        );
+        assert!(!edges.contains(&id("a")));
+    }
+}
+
+#[test]
+fn a_recorded_default_edge_is_dropped_when_the_target_row_is_gone() {
+    let (resource, schemas) = fixture("comment");
+    let mut targets = target_on_east_with_kept_default_object();
+    targets.resources.clear();
+    let metadata = CarriedMetadata::unchanged_for_test();
+    for basis in [
+        MetadataBasis::ResumedCreate(&metadata),
+        MetadataBasis::Updated(&metadata),
+        MetadataBasis::Carried(&metadata),
+    ] {
+        let edges = resolve(
+            basis,
+            &resource,
+            &written("comment", "a-id"),
+            targets.dependency_target_rows(&schemas),
+            true,
+        );
+        assert!(!edges.contains(&id("a")));
+    }
 }
 
 #[test]
