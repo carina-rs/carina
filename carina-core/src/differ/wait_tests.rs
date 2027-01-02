@@ -358,6 +358,7 @@ let lookup = read mock.iam.Roles { name_regex = ready.identifier }
         &mut plan,
         &HashMap::new(),
         std::slice::from_ref(&wait),
+        &std::iter::empty().collect(),
     );
     let plan = PendingWaitPlan {
         plan,
@@ -622,6 +623,7 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
             &mut plan,
             &prior_directives,
             std::slice::from_ref(&wait),
+            &std::iter::empty().collect(),
         );
         assert_eq!(
             plan.prior_consumer_update_blocks
@@ -719,7 +721,12 @@ fn prior_consumers_block_deposed_deletes_even_with_the_same_desired_address() {
             } else {
                 HashMap::new()
             };
-            block_deletes_on_prior_consumer_updates(&mut plan, &directives, &[]);
+            block_deletes_on_prior_consumer_updates(
+                &mut plan,
+                &directives,
+                &[],
+                &std::iter::empty().collect(),
+            );
             let expected = expected.filter(|_| !generation.is_current());
             let Effect::Delete {
                 blocked_by_updates, ..
@@ -826,4 +833,162 @@ fn wait_depends_on_delete_first_without_prior_reader_blocker_reruns() {
         "a replacement and reader update alone do not constitute the cycle: {plan:?}"
     );
     assert!(plan.effects().iter().any(|effect| matches!(effect, Effect::Delete { blocked_by_updates, .. } if blocked_by_updates.is_empty())), "{plan:?}");
+}
+
+#[test]
+fn prior_consumer_delete_blockers_are_invariant_under_moves() {
+    use crate::effect::MoveEdge;
+    use crate::resource::{DeposedKey, StateDependencyKind as Kind, StateDestroyDependencies};
+
+    for instance in [None, Some("west")] {
+        let id = |name| {
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                name,
+                instance.map(str::to_owned),
+            )
+        };
+        let (source, target, consumer) = (id("a"), id("m"), id("d"));
+        let edge = MoveEdge::for_test(
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "a",
+                Some("east".into()),
+            ),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "m",
+                Some("east".into()),
+            ),
+            None,
+        );
+        let projection = MoveProjection::from(std::slice::from_ref(&edge));
+        let no_moves: MoveProjection = std::iter::empty().collect();
+        for generation in [
+            EffectGeneration::Current,
+            EffectGeneration::Deposed(DeposedKey::new_unique()),
+        ] {
+            for desired_keeps_target in [false, true] {
+                for explicit in [false, true] {
+                    for kind in [
+                        None,
+                        Some(Kind::Value),
+                        Some(Kind::OrderOnlyThroughWait),
+                        Some(Kind::NotRecorded),
+                    ] {
+                        let desired = ResolvedResource::from_resolved_parts(
+                            Resource::from_id(consumer.as_inner().clone())
+                                .with_dependency_phase(()),
+                            if desired_keeps_target {
+                                [target.clone()].into_iter().collect()
+                            } else {
+                                Default::default()
+                            },
+                            Default::default(),
+                        )
+                        .with_persisted_destroy_dependencies(
+                            if desired_keeps_target {
+                                StateDestroyDependencies::from_graph_projection(
+                                    [target.clone()],
+                                    Kind::Value,
+                                )
+                            } else {
+                                Default::default()
+                            },
+                            Default::default(),
+                        );
+                        let mut results = Vec::new();
+                        for renamed in [false, true] {
+                            let recorded_target = if renamed { &source } else { &target };
+                            let delete_id = if renamed && !generation.is_current() {
+                                &source
+                            } else {
+                                &target
+                            };
+                            let mut prior = State::existing(consumer.as_inner().clone(), [])
+                                .with_identifier("d-id");
+                            if let Some(kind) = kind {
+                                prior.dependency_bindings =
+                                    StateDestroyDependencies::from_graph_projection(
+                                        [recorded_target.clone()],
+                                        kind,
+                                    )
+                                    .into();
+                            }
+                            let directives = if explicit {
+                                HashMap::from([(
+                                    consumer.as_inner().clone(),
+                                    PersistedDirectives::from_resolved(
+                                        &Directives::default(),
+                                        StateDestroyDependencies::from_graph_projection(
+                                            [recorded_target.clone()],
+                                            Kind::Value,
+                                        )
+                                        .to_persisted(),
+                                    ),
+                                )])
+                            } else {
+                                HashMap::new()
+                            };
+                            let mut plan = Plan::new();
+                            plan.add(Effect::Delete {
+                                id: delete_id.clone(),
+                                identifier: crate::effect::fixture_applied_identifier("a-old"),
+                                generation: generation.clone(),
+                                directives: Default::default(),
+                                binding: None,
+                                dependencies: Default::default(),
+                                explicit_dependencies: Default::default(),
+                                blocked_by_updates: Default::default(),
+                            });
+                            plan.add(Effect::Update {
+                                from: Box::new(prior),
+                                identifier: crate::effect::fixture_applied_identifier("d-id"),
+                                to: desired.clone(),
+                                changed_attributes: vec!["comment".into()],
+                            });
+                            block_deletes_on_prior_consumer_updates(
+                                &mut plan,
+                                &directives,
+                                &[],
+                                if renamed { &projection } else { &no_moves },
+                            );
+                            let Effect::Delete {
+                                id,
+                                blocked_by_updates,
+                                ..
+                            } = &plan.effects()[0]
+                            else {
+                                unreachable!()
+                            };
+                            assert_eq!(id, delete_id);
+                            let cause = plan
+                                .prior_consumer_update_blocks
+                                .get(&(delete_id.clone(), consumer.clone()))
+                                .cloned();
+                            assert_eq!(blocked_by_updates.contains(&consumer), cause.is_some());
+                            results.push((blocked_by_updates.clone(), cause));
+                        }
+                        let expected = if (generation.is_current() && desired_keeps_target)
+                            || (kind.is_none() && !explicit)
+                        {
+                            None
+                        } else if kind == Some(Kind::Value) {
+                            Some(PriorConsumerUpdateBlock::PriorValue)
+                        } else {
+                            Some(PriorConsumerUpdateBlock::DependencyRemoved)
+                        };
+                        assert_eq!(results[0].1, expected);
+                        assert_eq!(
+                            results[0], results[1],
+                            "instance={instance:?}, generation={generation:?}, keeps={desired_keeps_target}, explicit={explicit}, kind={kind:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

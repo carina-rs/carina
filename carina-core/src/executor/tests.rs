@@ -2061,11 +2061,14 @@ fn carried_metadata_keep_recorded_addresses_when_move_mapping_is_invalid() {
     for policy in [CarriedPolicy::NotSent, CarriedPolicy::SentUpdate] {
         let dependencies = CarriedMetadata {
             policy,
-            moves: HashMap::from([(
-                old.as_inner().clone(),
-                ResolvedResourceId::with_provider_identity("", "__wait", "invalid", None)
-                    .into_inner(),
-            )]),
+            projection: [crate::effect::MoveEdge::for_test(
+                old.clone(),
+                ResolvedResourceId::with_provider_identity("", "__wait", "invalid", None),
+                None,
+            )
+            .authority()]
+            .into_iter()
+            .collect(),
         };
         let mut expected = recorded.clone();
         if matches!(policy, CarriedPolicy::SentUpdate) {

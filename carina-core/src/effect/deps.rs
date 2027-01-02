@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::effect::{Effect, EffectInstanceKey, ScheduleEdge};
+#[cfg(test)]
+use crate::effect::EffectInstanceKey;
+use crate::effect::{Effect, EffectGeneration, MoveProjection, ScheduleEdge};
 use crate::non_empty::NonEmptyVec;
 #[cfg(test)]
 use crate::resource::ResourceId;
@@ -817,11 +819,15 @@ impl IdentityTargets {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ScheduleAddress(ResolvedResourceId);
+
 struct DependencyAnalyzer {
-    instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets>,
-    delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>>,
-    known_graph_ids: HashSet<ResolvedResourceId>,
-    satisfied_wait_ids: HashSet<ResolvedResourceId>,
+    projection: MoveProjection,
+    instance_to_idx: HashMap<(ScheduleAddress, EffectGeneration), IdentityTargets>,
+    delete_blockers_by_id: HashMap<ScheduleAddress, Vec<usize>>,
+    known_graph_ids: HashSet<ScheduleAddress>,
+    satisfied_wait_ids: HashSet<ScheduleAddress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,30 +838,27 @@ enum DependencyTargetOutcome {
 }
 
 impl DependencyAnalyzer {
-    fn new(
-        instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets>,
-        delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>>,
-        known_graph_ids: HashSet<ResolvedResourceId>,
-        satisfied_waits: &[crate::plan::SatisfiedWait],
-    ) -> Self {
+    fn new(projection: MoveProjection) -> Self {
         Self {
-            instance_to_idx,
-            delete_blockers_by_id,
-            known_graph_ids,
-            satisfied_wait_ids: satisfied_waits
-                .iter()
-                .map(|wait| wait.scheduler_id().clone())
-                .collect(),
+            projection,
+            instance_to_idx: HashMap::new(),
+            delete_blockers_by_id: HashMap::new(),
+            known_graph_ids: HashSet::new(),
+            satisfied_wait_ids: HashSet::new(),
         }
     }
 
-    fn lookup_by_id(&self, id: &ResolvedResourceId) -> Option<usize> {
+    fn address(&self, id: &ResolvedResourceId) -> ScheduleAddress {
+        ScheduleAddress(self.projection.project(id))
+    }
+
+    fn lookup_by_id(&self, id: &ScheduleAddress) -> Option<usize> {
         self.instance_to_idx
-            .get(&EffectInstanceKey::current(id.clone()))
+            .get(&(id.clone(), EffectGeneration::Current))
             .and_then(IdentityTargets::lookup)
     }
 
-    fn target_outcome(&self, id: &ResolvedResourceId) -> DependencyTargetOutcome {
+    fn target_outcome(&self, id: &ScheduleAddress) -> DependencyTargetOutcome {
         if let Some(index) = self.lookup_by_id(id) {
             DependencyTargetOutcome::Scheduled(index)
         } else if self.known_graph_ids.contains(id) || self.satisfied_wait_ids.contains(id) {
@@ -865,7 +868,7 @@ impl DependencyAnalyzer {
         }
     }
 
-    fn lookup_deletes_by_id(&self, id: &ResolvedResourceId) -> Vec<usize> {
+    fn lookup_deletes_by_id(&self, id: &ScheduleAddress) -> Vec<usize> {
         self.delete_blockers_by_id
             .get(id)
             .cloned()
@@ -913,10 +916,11 @@ impl DependencyAnalyzer {
     ) {
         let DependencyEdges { edges, requirement } = edges;
         for edge in edges {
+            let target = self.address(edge.target());
             match edge {
                 ScheduleEdge::DependsOn(id) => {
                     let delete_parents = if self_idx >= effects.len() {
-                        self.lookup_deletes_by_id(&id)
+                        self.lookup_deletes_by_id(&target)
                     } else {
                         Vec::new()
                     };
@@ -925,7 +929,7 @@ impl DependencyAnalyzer {
                             analysis.add_edge(self_idx, parent, ReadsSet::unknown());
                         }
                     } else {
-                        match self.target_outcome(&id) {
+                        match self.target_outcome(&target) {
                             DependencyTargetOutcome::Scheduled(parent) => {
                                 let reads = effects
                                     .get(self_idx)
@@ -942,7 +946,7 @@ impl DependencyAnalyzer {
                         }
                     }
                 }
-                ScheduleEdge::RequiredDependsOn(id) => match self.target_outcome(&id) {
+                ScheduleEdge::RequiredDependsOn(id) => match self.target_outcome(&target) {
                     DependencyTargetOutcome::Scheduled(parent) => {
                         analysis.add_edge(self_idx, parent, ReadsSet::unknown());
                     }
@@ -955,14 +959,17 @@ impl DependencyAnalyzer {
                     let is_delete_fanout_source = self_idx >= effects.len()
                         || matches!(effects[self_idx].as_ref(), Effect::Delete { .. });
                     if is_delete_fanout_source {
-                        let blocked = self.lookup_deletes_by_id(&id);
+                        let blocked = self.lookup_deletes_by_id(&target);
                         for blocked_idx in &blocked {
                             if *blocked_idx != self_idx {
                                 analysis.add_edge(*blocked_idx, self_idx, ReadsSet::unknown());
                             }
                         }
                         if blocked.is_empty()
-                            && matches!(self.target_outcome(&id), DependencyTargetOutcome::Missing)
+                            && matches!(
+                                self.target_outcome(&target),
+                                DependencyTargetOutcome::Missing
+                            )
                         {
                             if self_idx < effects.len()
                                 && matches!(effects[self_idx].as_ref(), Effect::Delete { .. })
@@ -977,7 +984,7 @@ impl DependencyAnalyzer {
                             }
                         }
                     } else {
-                        match self.target_outcome(&id) {
+                        match self.target_outcome(&target) {
                             DependencyTargetOutcome::Scheduled(blocked_idx) => {
                                 analysis.add_edge(blocked_idx, self_idx, ReadsSet::unknown());
                             }
@@ -989,7 +996,7 @@ impl DependencyAnalyzer {
                     }
                 }
                 ScheduleEdge::BlockedByIfDelete(id) => {
-                    let blocked = self.lookup_deletes_by_id(&id);
+                    let blocked = self.lookup_deletes_by_id(&target);
                     for blocked_idx in &blocked {
                         if *blocked_idx != self_idx
                             && *blocked_idx < effects.len()
@@ -999,7 +1006,10 @@ impl DependencyAnalyzer {
                         }
                     }
                     if blocked.is_empty()
-                        && matches!(self.target_outcome(&id), DependencyTargetOutcome::Missing)
+                        && matches!(
+                            self.target_outcome(&target),
+                            DependencyTargetOutcome::Missing
+                        )
                     {
                         self.record_unresolved_delete_ordering(
                             analysis,
@@ -1102,26 +1112,40 @@ fn build_effect_dependency_analysis_impl<'a, S, P: PlanValueKind, E>(
 where
     E: AsRef<Effect<S, P>>,
 {
-    let mut known_graph_ids = unresolved_resource_ids
+    let projection = effects
+        .iter()
+        .flat_map(|effect| effect.as_ref().move_authorities())
+        .collect();
+    let mut analyzer = DependencyAnalyzer::new(projection);
+    analyzer.known_graph_ids = unresolved_resource_ids
         .into_iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-    let mut instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets> = HashMap::new();
+        .map(|id| analyzer.address(id))
+        .collect();
+    analyzer.satisfied_wait_ids = satisfied_waits
+        .iter()
+        .map(|wait| analyzer.address(wait.scheduler_id()))
+        .collect();
     let aliases = match inputs {
         GraphInputs::Apply(_) | GraphInputs::Ordering => &[][..],
         GraphInputs::Destroy {
             aliases,
             kept_targets,
         } => {
-            known_graph_ids.extend(kept_targets.iter().cloned());
+            for id in kept_targets.iter() {
+                let id = analyzer.address(id);
+                analyzer.known_graph_ids.insert(id);
+            }
             aliases
         }
     };
     for (idx, effect) in effects.iter().enumerate() {
         let effect = effect.as_ref();
+        let key = effect.instance_key();
+        let key = (analyzer.address(key.id()), key.generation().clone());
         match effect {
-            Effect::Delete { .. } => instance_to_idx
-                .entry(effect.instance_key())
+            Effect::Delete { .. } => analyzer
+                .instance_to_idx
+                .entry(key)
                 .or_default()
                 .insert_delete(idx),
             // A release changes only the authoring record in locked state. It
@@ -1139,28 +1163,31 @@ where
             | Effect::Move(_)
             | Effect::Wait { .. }
             | Effect::DeferredCreate { .. }
-            | Effect::DeferredReplace(_) => instance_to_idx
-                .entry(effect.instance_key())
+            | Effect::DeferredReplace(_) => analyzer
+                .instance_to_idx
+                .entry(key)
                 .or_default()
                 .insert_preferred(idx),
         }
     }
     let alias_offset = effects.len();
     for (alias_idx, alias) in aliases.iter().enumerate() {
-        instance_to_idx
-            .entry(EffectInstanceKey::current(alias.id.clone()))
+        let key = (analyzer.address(&alias.id), EffectGeneration::Current);
+        analyzer
+            .instance_to_idx
+            .entry(key)
             .or_default()
             .insert_alias_preferred(alias_offset + alias_idx);
     }
 
-    let mut delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>> = HashMap::new();
+    let mut delete_blockers_by_id: HashMap<ScheduleAddress, Vec<usize>> = HashMap::new();
     #[allow(clippy::iter_over_hash_type)]
     // sorted immediately after: blocker vectors are sorted and deduplicated before use
-    for (key, targets) in &instance_to_idx {
+    for (key, targets) in &analyzer.instance_to_idx {
         let blockers = targets.lookup_delete_blockers();
         if !blockers.is_empty() {
             delete_blockers_by_id
-                .entry(key.id().clone())
+                .entry(key.0.clone())
                 .or_default()
                 .extend(blockers);
         }
@@ -1172,12 +1199,7 @@ where
         blockers.dedup();
     }
 
-    let analyzer = DependencyAnalyzer::new(
-        instance_to_idx,
-        delete_blockers_by_id,
-        known_graph_ids,
-        satisfied_waits,
-    );
+    analyzer.delete_blockers_by_id = delete_blockers_by_id;
     let mut analysis = DependencyAnalysis::new(effects.len() + aliases.len(), wait_edges);
     if matches!(inputs, GraphInputs::Apply(_) | GraphInputs::Ordering) {
         #[allow(clippy::iter_over_hash_type)]
@@ -1195,8 +1217,9 @@ where
                 } => target,
                 _ => continue,
             };
+            let target_address = analyzer.address(&target.resolved_id());
             for (delete_idx, old) in effects.iter().enumerate() {
-                if matches!(old.as_ref(), Effect::Delete { id, .. } if target.id == **id)
+                if matches!(old.as_ref(), Effect::Delete { id, .. } if target_address == analyzer.address(id))
                     && !admitted_pairs.contains(&(create_idx, delete_idx))
                 {
                     // An empty capability cannot admit raw replacement endpoints.
@@ -1230,7 +1253,7 @@ where
             edges.edges.retain(|edge| {
                 !matches!(edge, crate::effect::ScheduleEdge::RequiredDependsOn(target)
                     if admitted_pairs.iter().any(|(create, delete)|
-                        *delete == idx && effects[*create].as_ref().resource_id() == target.as_inner()))
+                        *delete == idx && analyzer.address(&effects[*create].as_ref().scheduler_id()) == analyzer.address(target)))
             });
         }
         analyzer.collect_from_schedule_edges(effects, edges, &mut analysis, idx);
@@ -1412,6 +1435,149 @@ mod tests {
         effect
     }
 
+    #[test]
+    fn recorded_delete_edges_follow_moves_to_current_and_deposed_deletes() {
+        for deposed in [false, true] {
+            let target = if deposed {
+                deposed_delete_effect("m", &[])
+            } else {
+                delete_effect("z", &[], &[])
+            };
+            let effects = [
+                delete_effect("d", &["m"], &[]),
+                Effect::Move(crate::effect::MoveEdge::for_test(
+                    test_id("m"),
+                    test_id("z"),
+                    None,
+                )),
+                target,
+            ];
+            let analysis = build_effect_dependency_analysis(
+                &effects,
+                std::iter::empty(),
+                ScheduleInputs::Apply(&ApplyGraphInputs::before_reads()),
+            )
+            .expect("a recorded pre-move edge must resolve");
+            assert!(analysis.unresolved_delete_ordering().is_empty());
+            assert_eq!(analysis.deps_of(2), Some(&BTreeSet::from([0])));
+            assert_eq!(analysis.deps_of(0), Some(&BTreeSet::new()));
+            let plain = [
+                delete_effect("d", &["z"], &[]),
+                if deposed {
+                    deposed_delete_effect("z", &[])
+                } else {
+                    delete_effect("z", &[], &[])
+                },
+            ];
+            let plain = build_effect_dependency_analysis(
+                &plain,
+                std::iter::empty(),
+                ScheduleInputs::Apply(&ApplyGraphInputs::before_reads()),
+            )
+            .unwrap();
+            assert_eq!(plain.deps_of(1), analysis.deps_of(2));
+        }
+    }
+
+    #[test]
+    fn rename_only_move_satisfies_recorded_delete_ordering() {
+        let effects = [
+            delete_effect("d", &["m"], &[]),
+            Effect::Move(crate::effect::MoveEdge::for_test(
+                test_id("m"),
+                test_id("z"),
+                None,
+            )),
+        ];
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&ApplyGraphInputs::before_reads()),
+        )
+        .unwrap();
+        assert!(analysis.unresolved_delete_ordering().is_empty());
+        assert_eq!(total_edges(&analysis.into_deps_of()), 0);
+    }
+
+    #[test]
+    fn moved_dependency_reads_keep_the_original_lookup_id() {
+        let effects = [
+            update_effect("z", &[], &["tags"]),
+            Effect::Move(crate::effect::MoveEdge::for_test(
+                test_id("m"),
+                test_id("z"),
+                None,
+            )),
+            update_effect("d", &[("m", "identifier")], &["name"]),
+        ];
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&ApplyGraphInputs::before_reads()),
+        )
+        .unwrap();
+        assert_eq!(analysis.deps_of(2), Some(&BTreeSet::from([0])));
+        assert_eq!(
+            analysis.reads_for_edge(2, 0),
+            Some(&ReadsSet::from_walker(KnownReads::from_attrs(&[
+                "identifier"
+            ])))
+        );
+    }
+
+    #[test]
+    fn moved_delete_edges_preserve_instances_known_ids_and_raw_diagnostics() {
+        let routed = |name, instance: &str| {
+            let mut id = test_id(name).into_inner();
+            id.provider_instance = Some(instance.to_owned());
+            ResolvedResourceId::new(id)
+        };
+        let raw_dependency = routed("m", "west");
+        let mut reader = delete_effect("d", &[], &[]);
+        if let Effect::Delete { dependencies, .. } = &mut reader {
+            *dependencies = crate::test_support::persisted([raw_dependency.clone()]).into();
+        }
+        let mut effects = vec![
+            reader,
+            Effect::Move(crate::effect::MoveEdge::for_test(
+                routed("m", "east"),
+                routed("z", "east"),
+                None,
+            )),
+        ];
+        let inputs = ApplyGraphInputs::before_reads();
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&inputs),
+        )
+        .unwrap();
+        assert_eq!(analysis.unresolved_delete_ordering().len(), 1);
+        assert_eq!(
+            analysis.unresolved_delete_ordering()[0].dependency(),
+            &raw_dependency
+        );
+        for kept in [raw_dependency.clone(), routed("z", "west")] {
+            let analysis =
+                build_effect_dependency_analysis(&effects, [&kept], ScheduleInputs::Apply(&inputs))
+                    .unwrap();
+            assert!(analysis.unresolved_delete_ordering().is_empty());
+        }
+        let mut old = deposed_delete_effect("m", &[]);
+        if let Effect::Delete { id, .. } = &mut old {
+            *id = raw_dependency;
+        }
+        effects.push(old);
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&inputs),
+        )
+        .unwrap();
+        assert!(analysis.unresolved_delete_ordering().is_empty());
+        assert_eq!(analysis.deps_of(2), Some(&BTreeSet::from([0])));
+    }
+
     fn analyzer_from_targets(
         targets: HashMap<ResolvedResourceId, IdentityTargets>,
     ) -> DependencyAnalyzer {
@@ -1470,8 +1636,8 @@ mod tests {
             (managed.clone(), managed_targets),
             (wait.clone(), wait_targets),
         ]));
-        assert_eq!(analyzer.lookup_by_id(&managed), Some(0));
-        assert_eq!(analyzer.lookup_by_id(&wait), Some(1));
+        assert_eq!(analyzer.lookup_by_id(&analyzer.address(&managed)), Some(0));
+        assert_eq!(analyzer.lookup_by_id(&analyzer.address(&wait)), Some(1));
     }
 
     #[test]
@@ -2182,6 +2348,22 @@ mod tests {
         )
         .expect_err("raw replacement endpoints must not choose their own order");
         assert_eq!(error.unresolved().len(), 2);
+        let mut renamed = effects.to_vec();
+        if let Effect::Delete { id, .. } = &mut renamed[0] {
+            *id = test_id("old");
+        }
+        renamed.push(Effect::Move(crate::effect::MoveEdge::for_test(
+            test_id("old"),
+            test_id("thing"),
+            None,
+        )));
+        let error = build_effect_dependency_analysis(
+            &renamed,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&ApplyGraphInputs::before_reads()),
+        )
+        .expect_err("a move must not bypass replacement admission");
+        assert_eq!(error.unresolved().len(), 2);
         let admitted = crate::replacement::AdmittedReplacementEffects::resolve(
             &effects,
             &crate::schema::SchemaRegistry::new(),
@@ -2297,14 +2479,24 @@ mod tests {
     fn analyzer_from_instance_to_idx(
         instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets>,
     ) -> DependencyAnalyzer {
-        let mut delete_blockers_by_id: HashMap<ResolvedResourceId, Vec<usize>> = HashMap::new();
+        let mut analyzer = DependencyAnalyzer::new(std::iter::empty().collect());
+        analyzer.instance_to_idx = instance_to_idx
+            .into_iter()
+            .map(|(key, targets)| {
+                (
+                    (analyzer.address(key.id()), key.generation().clone()),
+                    targets,
+                )
+            })
+            .collect();
+        let mut delete_blockers_by_id: HashMap<ScheduleAddress, Vec<usize>> = HashMap::new();
         #[allow(clippy::iter_over_hash_type)]
         // sorted immediately after: test blocker vectors are sorted and deduplicated before use
-        for (key, targets) in &instance_to_idx {
+        for (key, targets) in &analyzer.instance_to_idx {
             let blockers = targets.lookup_delete_blockers();
             if !blockers.is_empty() {
                 delete_blockers_by_id
-                    .entry(key.id().clone())
+                    .entry(key.0.clone())
                     .or_default()
                     .extend(blockers);
             }
@@ -2315,7 +2507,8 @@ mod tests {
             blockers.sort_unstable();
             blockers.dedup();
         }
-        DependencyAnalyzer::new(instance_to_idx, delete_blockers_by_id, HashSet::new(), &[])
+        analyzer.delete_blockers_by_id = delete_blockers_by_id;
+        analyzer
     }
 
     #[test]
@@ -2337,8 +2530,8 @@ mod tests {
             ),
         ]));
 
-        assert_eq!(analyzer.lookup_by_id(&first), Some(0));
-        assert_eq!(analyzer.lookup_by_id(&second), Some(1));
+        assert_eq!(analyzer.lookup_by_id(&analyzer.address(&first)), Some(0));
+        assert_eq!(analyzer.lookup_by_id(&analyzer.address(&second)), Some(1));
     }
 
     #[test]

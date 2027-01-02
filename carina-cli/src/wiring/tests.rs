@@ -6345,6 +6345,7 @@ fn deposed_delete_waits_for_update_that_dropped_prior_reference() {
         &mut plan,
         &state_file.build_directives(),
         &[],
+        &std::iter::empty().collect(),
     );
 
     let delete = plan
@@ -17384,4 +17385,217 @@ async fn native_refresh_can_return_an_embedded_id_different_from_lookup_key() {
         &ResourceId::with_identity("test.Resource", "unexpected")
     );
     assert_ne!(current.id(), &id);
+}
+
+#[test]
+fn moved_source_collision_ignores_object_instances() {
+    for (source_instance, desired_instance) in [
+        (None, None),
+        (Some("east"), Some("east")),
+        (Some("east"), None),
+        (None, Some("east")),
+    ] {
+        let from = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "a",
+            source_instance.map(str::to_owned),
+        );
+        let to = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "m",
+            source_instance.map(str::to_owned),
+        );
+        let desired = [Resource::with_provider(
+            "mock",
+            "test.resource",
+            "a",
+            desired_instance.map(str::to_owned),
+        )];
+        let deferred =
+            carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::new("test.resource", "a", "mock")
+                    .with_provider_instance_for_test(source_instance.map(str::to_owned)),
+            )
+            .unwrap();
+        let moves = resolved_move_pairs_for_test([(from, to)]);
+        let error = validate_plan_time_state_block_collisions(
+            &resolved_desired_addresses(&desired, &deferred),
+            &moves,
+            &crate::test_support::empty_state_block_targets(),
+            &Some(state),
+        )
+        .expect_err("a move source and a new definition share one state row");
+        let AppError::Validation(message) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            message,
+            "moved/rename pair from mock.test.resource a collides with a desired resource: applying this plan would both upsert and clean up the same resource id. First apply the moved block without the new definition; then remove the moved block, add the new definition and apply again."
+        );
+    }
+}
+
+#[test]
+fn moved_source_deferred_collision_requires_the_same_provider_instance() {
+    for (source_instance, desired_instance) in [
+        (None, None),
+        (Some("east"), Some("east")),
+        (Some("east"), None),
+        (None, Some("east")),
+        (Some("east"), Some("west")),
+    ] {
+        let deferred =
+            carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
+                carina_core::parser::DeferredForExpression::new(
+                    None,
+                    1,
+                    "for (_, item) in producer.strings".to_owned(),
+                    carina_core::parser::DeferredForTarget::bound(absolute_binding("rs")).unwrap(),
+                    root_resource_ref("producer", "strings"),
+                    carina_core::parser::ForBinding::Indexed("_".into(), "item".into()),
+                    Resource::with_provider(
+                        "mock",
+                        "test.resource",
+                        "pending",
+                        desired_instance.map(str::to_owned),
+                    ),
+                ),
+            ]);
+        let from = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "rs[0]",
+            source_instance.map(str::to_owned),
+        );
+        let to = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "m",
+            source_instance.map(str::to_owned),
+        );
+        let moves = resolved_move_pairs_for_test([(from, to)]);
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::new("test.resource", "rs[0]", "mock")
+                    .with_provider_instance_for_test(source_instance.map(str::to_owned)),
+            )
+            .unwrap();
+        let result = validate_plan_time_state_block_collisions(
+            &resolved_desired_addresses(&[], &deferred),
+            &moves,
+            &crate::test_support::empty_state_block_targets(),
+            &Some(state),
+        );
+        if source_instance == desired_instance {
+            let AppError::Validation(message) = result.unwrap_err() else {
+                panic!("expected a deferred move-source collision");
+            };
+            assert_eq!(
+                message,
+                "moved/rename pair from mock.test.resource rs[0] collides with a desired resource: applying this plan would both upsert and clean up the same resource id"
+            );
+        } else {
+            result.expect("a deferred template under another instance does not claim the source");
+        }
+    }
+}
+
+#[test]
+fn moved_source_collision_omits_migration_advice_for_swaps_and_shifts() {
+    for (pairs, desired, collision) in [
+        ([("a", "b"), ("b", "a")], ["a", "b"], "a"),
+        ([("a", "b"), ("b", "c")], ["b", "c"], "b"),
+    ] {
+        let id = |address| {
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", address, None)
+        };
+        let moves =
+            resolved_move_pairs_for_test(pairs.into_iter().map(|(from, to)| (id(from), id(to))));
+        let desired = desired.map(|address| Resource::from_id(id(address).into_inner()));
+        let deferred =
+            carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
+        let AppError::Validation(message) = validate_plan_time_state_block_collisions(
+            &resolved_desired_addresses(&desired, &deferred),
+            &moves,
+            &crate::test_support::empty_state_block_targets(),
+            &None,
+        )
+        .unwrap_err() else {
+            panic!("expected a move-source collision");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "moved/rename pair from mock.test.resource {collision} collides with a desired resource: applying this plan would both upsert and clean up the same resource id"
+            )
+        );
+    }
+}
+
+#[test]
+fn moved_source_reuse_allows_absent_sources_and_two_step_migration() {
+    for (source_instance, desired_instance) in [(Some("east"), None), (None, Some("east"))] {
+        for (state_address, keep_moved, declare_source) in [
+            (Some("a"), true, false),
+            (Some("m"), true, false),
+            (Some("m"), true, true),
+            (None, true, true),
+            (Some("m"), false, true),
+        ] {
+            let blocks: Vec<carina_core::parser::ExpandedStateBlock> = if keep_moved {
+                vec![StateBlock::Moved {
+                    addresses: MovedAddresses::for_test("mock", "test.resource", "a", "m"),
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut state = StateFile::new();
+            if let Some(address) = state_address {
+                state
+                    .upsert_resource(
+                        ResourceState::try_applied("test.resource", address, "mock", "object")
+                            .unwrap()
+                            .with_provider_instance_for_test(source_instance.map(str::to_owned)),
+                    )
+                    .unwrap();
+            }
+            let state = Some(loaded_state_for_test(&state));
+            let mut desired = vec![Resource::with_provider(
+                "mock",
+                "test.resource",
+                "m",
+                source_instance.map(str::to_owned),
+            )];
+            if declare_source {
+                desired.push(Resource::with_provider(
+                    "mock",
+                    "test.resource",
+                    "a",
+                    desired_instance.map(str::to_owned),
+                ));
+            }
+            let moves = ResolvedMovePairs::from_addressed_moves(
+                resolve_explicit_moved_blocks(&blocks, &state, |_| None, &mut |_| {}).unwrap(),
+            );
+            assert_eq!(
+                moves.len(),
+                usize::from(state_address == Some("a") && keep_moved)
+            );
+            let deferred =
+                carina_core::parser::ResolvedDeferredForExpressions::from_expressions_for_test([]);
+            validate_plan_time_state_block_collisions(
+                &resolved_desired_addresses(&desired, &deferred),
+                &moves,
+                &crate::test_support::empty_state_block_targets(),
+                &state,
+            )
+            .expect("an inactive move or a separate migration step must remain valid");
+        }
+    }
 }

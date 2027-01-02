@@ -1393,24 +1393,31 @@ impl StateFile {
         }
     }
 
-    /// Map every row and historical generation through completed moves.
+    /// Project all recorded dependencies through completed moves, including
+    /// dependencies of rows that were not rewritten by the apply.
     /// Admitted moves have disjoint endpoints, so projection is idempotent.
-    pub fn map_unwritten_value_dependencies(
+    pub fn map_unwritten_recorded_dependencies(
         &mut self,
-        moves: &BTreeMap<ResolvedResourceId, ResolvedResourceId>,
+        projection: &carina_core::effect::MoveProjection,
     ) {
         let project = |edges: &StateDestroyDependencies| {
             edges
                 .clone()
                 .try_map_addresses(|id| {
-                    Ok::<_, carina_core::resource::NotAManagedRow>(
-                        moves.get(&id).cloned().unwrap_or(id),
-                    )
+                    Ok::<_, carina_core::resource::NotAManagedRow>(projection.project(&id))
                 })
                 .unwrap_or_else(|_| edges.clone())
         };
         for row in &mut self.resources {
             row.dependency_bindings = project(&row.dependency_bindings);
+            row.directives.depends_on = row
+                .directives
+                .depends_on
+                .clone()
+                .try_map_addresses(|id| {
+                    Ok::<_, carina_core::resource::NotAManagedRow>(projection.project(&id))
+                })
+                .unwrap_or_else(|_| row.directives.depends_on.clone());
             for generation in &mut row.deposed {
                 generation.dependency_bindings = project(&generation.dependency_bindings);
             }
