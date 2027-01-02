@@ -944,6 +944,11 @@ impl<S> FinalizedPlan<S> {
                             self.plan.add_error(error);
                         }
                     }
+                    crate::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+                        for error in cycles.into_plan_errors() {
+                            self.plan.add_error(error);
+                        }
+                    }
                 }
                 return Err(InputAdmissionFailure {
                     plan: Box::new(self.plan),

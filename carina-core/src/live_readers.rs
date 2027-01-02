@@ -280,6 +280,14 @@ pub(crate) struct UsedObjects {
 }
 
 impl UsedObjects {
+    #[cfg(test)]
+    pub(crate) fn from_test_objects(objects: Vec<(DeletedInstanceKey, KeptObject)>) -> Self {
+        Self {
+            objects,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
@@ -1072,7 +1080,10 @@ fn projected_address<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedReso
     address(&projected_id(id, plan))
 }
 
-fn projected_id<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedResourceId {
+pub(crate) fn projected_id<S, V: crate::resource::PlanValueKind>(
+    id: &ResolvedResourceId,
+    plan: &Plan<S, V>,
+) -> ResolvedResourceId {
     // Moves are simultaneous claims, including takeovers of deferred children.
     let moved = plan
         .effects()

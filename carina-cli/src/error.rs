@@ -2190,6 +2190,9 @@ impl From<carina_core::plan::PlanAdmissionError> for AppError {
             carina_core::plan::PlanAdmissionError::DeleteCycles(cycles) => {
                 Self::Config(cycles.to_string())
             }
+            carina_core::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+                Self::Config(cycles.to_string())
+            }
         }
     }
 }

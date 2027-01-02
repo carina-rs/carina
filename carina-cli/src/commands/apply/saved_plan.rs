@@ -1351,7 +1351,14 @@ impl DesiredPlanFile {
                         apply_target.source_dir(),
                     )
                 }
-                error => error.into(),
+                carina_core::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+                    crate::commands::shared::plan_errors::render_plan_errors(
+                        color_mode,
+                        &cycles.into_plan_errors(),
+                        apply_target.source_dir(),
+                    )
+                }
+                error @ carina_core::plan::PlanAdmissionError::Replacement(_) => error.into(),
             })?;
         Ok(ExecutablePlanFile {
             plan: RehydratedPlanFile {
