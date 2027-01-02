@@ -2154,9 +2154,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         let admitted = self.admit_replacement_effects_with_kept(schemas, kept)?;
         let writeback = admitted.writeback().to_vec();
         if !kept.is_empty() {
-            if matches!(&policy, crate::delete_cycle::AdmissionPolicy::Apply) {
-                self.check_kept_delete_cycles(kept)?;
-            }
+            self.check_kept_delete_cycles(kept)?;
             self.retain(|effect| kept.retains(effect));
         }
         Self::check_delete_cycles(&admitted, policy)?;

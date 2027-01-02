@@ -2406,6 +2406,19 @@ impl Scenario {
         self.run(APPLY, 0);
     }
 
+    fn stopped_pair_delete_cycle(&self, main: &str) {
+        self.cycle_config(main);
+        let state = fs::read(self.temp.path().join(STATE)).unwrap();
+        for args in COMMANDS {
+            for text in self.stopped_delete_cycle(&[args], &[]) {
+                assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+                assert!(!text.contains(KEPT_CYCLE_ERROR), "{text}");
+            }
+            assert_eq!(fs::read(self.temp.path().join(STATE)).unwrap(), state);
+            assert!(!self.temp.path().join("f.plan").exists());
+        }
+    }
+
     // members[0] is the cycle member kept by the named external reader.
     fn stopped_kept_cycle(
         &self,
@@ -2434,10 +2447,10 @@ impl Scenario {
             "\nThe {} would be kept, because {reason}.\n\
              To continue, put the previous definitions back, do one of these in a separate `{apply}`, and then make this change again:\n  \
              - if one of them uses another through an attribute in `ignore_changes`: take that attribute out of `ignore_changes`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value.\n  \
-             - change one of them so that it no longer uses the other, including through `depends_on`.\n  \
+             - change one of them so that it no longer uses the other.\n  \
              - make each resource named above as still using one of them stop using it: take the attribute out of its `ignore_changes`, or let its unfinished create finish.\n\
              Doing both in one `{apply}` does not help, because the old objects keep the values they have.\n\
-             If this error comes back after one of these, do another as well.",
+             If this error, or another one about objects that wait for each other, comes up after one of these, do another as well.",
             labels[0].strip_prefix("the ").unwrap(),
         );
         let state = fs::read(self.temp.path().join(STATE)).unwrap();
@@ -2618,21 +2631,28 @@ impl Scenario {
 #[test]
 fn kept_delete_cycle_pair_stops_and_separate_ways_out_finish() {
     // 50, 54, c50/i: each recovery starts from the state left by a rejected change.
-    for unignore in [true, false] {
-        let s = Scenario::kept_mutual(&format!("50/unignore={unignore}"));
+    for way in ["unignore", "remove_use", "release_reader"] {
+        let s = Scenario::kept_mutual(&format!("50/{way}"));
         let retired = s.object_ids(&["a", "d"]);
         let next = kept_pair("k2", "2", true);
         s.cycle_config(&next);
         s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
-        let fix = if unignore {
-            kept_pair("k1", "", false)
-        } else {
+        if way == "release_reader" {
+            s.holder("e", "'x'", false);
+            s.apply_cycle(&kept_pair("k1", "", true));
+            s.stopped_pair_delete_cycle(&next);
+        }
+        let fix = if way == "remove_use" {
             kept_pair("k1", "", true).replace("comment = d.identifier", "comment = 'y'")
+        } else {
+            kept_pair("k1", "", false)
         };
         s.apply_cycle(&fix);
         s.apply_cycle(&next);
-        s.holder("e", "'x'", false);
-        s.apply_cycle(&next);
+        if way != "release_reader" {
+            s.holder("e", "'x'", false);
+            s.apply_cycle(&next);
+        }
         s.finished_cycle(&retired, &[("a", "a2"), ("d", "d2"), ("e", "e")]);
     }
 }
@@ -2760,16 +2780,7 @@ fn kept_delete_cycle_both_create_only_need_both_ways_after_reader_release() {
     s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
     s.holder("e", "'x'", false);
     s.apply_cycle(&(cycle_resource("a", "a1", "d.identifier", "", "") + &d));
-    s.cycle_config(&next);
-    let state = fs::read(s.temp.path().join(STATE)).unwrap();
-    for args in COMMANDS {
-        for text in s.stopped_delete_cycle(&[args], &[]) {
-            assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
-            assert!(!text.contains(KEPT_CYCLE_ERROR), "{text}");
-        }
-        assert_eq!(fs::read(s.temp.path().join(STATE)).unwrap(), state);
-        assert!(!s.temp.path().join("f.plan").exists());
-    }
+    s.stopped_pair_delete_cycle(&next);
     s.apply_cycle(&(cycle_resource("a", "a2", "'y'", "", "") + &d));
     retired.extend(s.object_ids(&["a"]));
     s.apply_cycle(

@@ -237,10 +237,10 @@ impl KeptDeleteCycle {
             f,
             "\nTo continue, put the previous definitions back, do one of these in a separate `{apply}`, and then make this change again:\n  \
              - if one of them uses another through an attribute in `ignore_changes`: take that attribute out of `ignore_changes`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value.\n  \
-             - change one of them so that it no longer uses the other, including through `depends_on`.\n  \
+             - change one of them so that it no longer uses the other.\n  \
              - make each resource named above as still using one of them stop using it: take the attribute out of its `ignore_changes`, or let its unfinished create finish.\n\
              Doing both in one `{apply}` does not help, because the old objects keep the values they have.\n\
-             If this error comes back after one of these, do another as well."
+             If this error, or another one about objects that wait for each other, comes up after one of these, do another as well."
         )
     }
 }
@@ -736,7 +736,14 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.ends_with("If this error comes back after one of these, do another as well."),
+            text.contains("\n  - change one of them so that it no longer uses the other.\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(concat!(
+                "If this error, or another one about objects that wait for each other, ",
+                "comes up after one of these, do another as well.",
+            )),
             "{text}"
         );
     }

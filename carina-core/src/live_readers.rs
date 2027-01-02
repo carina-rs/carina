@@ -1109,8 +1109,7 @@ fn projected_dependencies<S>(
 ) -> StateDestroyDependencies {
     dependencies
         .clone()
-        .try_map_addresses::<crate::resource::NotAManagedRow>(|id| Ok(projected_id(&id, plan)))
-        .expect("moves preserve managed-row addresses")
+        .map_addresses(|id| projected_id(&id, plan))
 }
 
 fn projected_id<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedResourceId {
