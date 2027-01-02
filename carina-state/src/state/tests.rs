@@ -13804,3 +13804,70 @@ fn name_record_admission_recognizes_prefix_before_unknown_destination() {
         .original_value = None;
     assert!(NameOverrideAdmitted::admit(vec![resource], &legacy).is_err());
 }
+
+#[test]
+fn completed_move_projects_all_recorded_dependencies_on_their_own_routes() {
+    use carina_core::effect::{MoveEdge, MoveProjection};
+    use carina_core::resource::StateDependencyKind as Kind;
+
+    let id = |name, instance: Option<&str>| {
+        ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            name,
+            instance.map(str::to_owned),
+        )
+    };
+    let edge = MoveEdge::for_test(id("a", Some("east")), id("m", Some("east")), None);
+    let projection = MoveProjection::from(std::slice::from_ref(&edge));
+    for instance in [None, Some("west"), Some("east")] {
+        let mut row: ResourceState = serde_json::from_value(serde_json::json!({
+            "provider": "mock", "resource_type": "test.resource", "identity": "d",
+            "current": {"kind": "applied", "identifier": "current-id", "attributes": {}, "nested_write_only": {}},
+            "dependency_bindings": [{"provider": "mock", "resource_type": "test.resource", "identity": "a", "provider_instance": instance, "kind": "Value"}],
+            "directives": {"depends_on": [{"provider": "mock", "resource_type": "test.resource", "identity": "a", "provider_instance": instance}]},
+        })).unwrap();
+        row.deposed.push(DeposedInstance::from_persisted_json(
+            DeposedKey::new_unique(),
+            "old-id".into(),
+            None,
+            HashMap::new(),
+            row.dependency_bindings.clone(),
+        ));
+        let mut state = StateFile::new();
+        state.upsert_resource(row.clone()).unwrap();
+        state.map_unwritten_recorded_dependencies(&std::iter::empty().collect());
+        assert_eq!(
+            state.resources()[0].dependency_bindings,
+            row.dependency_bindings
+        );
+        assert_eq!(
+            state.resources()[0].deposed[0].dependency_bindings,
+            row.dependency_bindings
+        );
+        assert_eq!(
+            state.resources()[0].directives.depends_on,
+            row.directives.depends_on
+        );
+        state.map_unwritten_recorded_dependencies(&projection);
+        for dependencies in [
+            &state.resources()[0].dependency_bindings,
+            &state.resources()[0].deposed[0].dependency_bindings,
+        ] {
+            assert_eq!(
+                dependencies.iter().cloned().collect::<Vec<_>>(),
+                vec![id("m", instance)]
+            );
+            assert_eq!(dependencies.kind(&id("m", instance)), Some(Kind::Value));
+        }
+        assert_eq!(
+            state.resources()[0]
+                .directives
+                .depends_on
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![id("m", instance)]
+        );
+    }
+}

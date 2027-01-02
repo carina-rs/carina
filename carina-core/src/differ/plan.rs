@@ -9,7 +9,8 @@ use crate::identifier::OtherInstanceMatches;
 
 use crate::effect::{
     ChangedCreateOnly, DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload,
-    Effect, EffectGeneration, NonEmptyDeletes, OutcomeUnknownImportReplacement,
+    Effect, EffectGeneration, MoveProjection, NonEmptyDeletes, OutcomeUnknownImportReplacement,
+    ScheduleAddress, ScheduleDestroyDependencies,
 };
 #[cfg(test)]
 use crate::parser::DeferredForExpression;
@@ -1157,8 +1158,15 @@ pub(crate) fn create_plan_with_provider(
         wait_bindings,
         directives_map,
     );
-    plan.finish(registry, provider, |_| {})
-        .map(|(plan, _)| plan)
+    plan.finish(registry, provider, |plan| {
+        block_deletes_on_prior_consumer_updates(
+            plan,
+            directives_map,
+            wait_bindings,
+            &std::iter::empty().collect(),
+        );
+    })
+    .map(|(plan, _)| plan)
 }
 
 /// Cascade replacements and retain their deferred targets in the returned
@@ -1708,13 +1716,15 @@ pub fn block_deletes_on_prior_consumer_updates(
     plan: &mut Plan,
     prior_directives: &HashMap<ResourceId, PersistedDirectives>,
     wait_bindings: &[ResolvedWaitBinding],
+    projection: &MoveProjection,
 ) {
     struct PriorConsumer {
         id: ResolvedResourceId,
-        value_dependencies: crate::resource::StateDestroyDependencies,
-        explicit_dependencies: crate::resource::PersistedDestroyDependencies,
-        desired_dependencies: ResolvedDependencies,
-        desired_closure: crate::resource::StateDestroyDependencies,
+        address: ScheduleAddress,
+        value_dependencies: ScheduleDestroyDependencies,
+        explicit_dependencies: HashSet<ScheduleAddress>,
+        desired_dependencies: HashSet<ScheduleAddress>,
+        desired_closure: ScheduleDestroyDependencies,
     }
 
     let consumers: Vec<_> = plan
@@ -1723,16 +1733,27 @@ pub fn block_deletes_on_prior_consumer_updates(
         .filter_map(|effect| match effect {
             Effect::Update { from, to, .. } => Some(PriorConsumer {
                 id: to.resolved_id(),
-                value_dependencies: from.dependency_bindings.clone().into_state(),
+                address: projection.address(&to.resolved_id()),
+                value_dependencies: projection
+                    .destroy_dependencies(from.dependency_bindings.clone().into_state()),
                 explicit_dependencies: prior_directives
                     .get(&from.id)
-                    .map(|directives| directives.depends_on.clone())
+                    .map(|directives| {
+                        directives
+                            .depends_on
+                            .iter()
+                            .map(|id| projection.address(id))
+                            .collect()
+                    })
                     .unwrap_or_default(),
-                desired_dependencies: to.all_dependencies().cloned().collect(),
+                desired_dependencies: to
+                    .all_dependencies()
+                    .map(|id| projection.address(id))
+                    .collect(),
                 desired_closure: {
                     let mut closure = to.state_value_destroy_dependencies().clone();
                     closure.extend_projected(to.state_explicit_destroy_dependencies());
-                    closure
+                    projection.destroy_dependencies(closure)
                 },
             }),
             Effect::Read { .. }
@@ -1749,6 +1770,17 @@ pub fn block_deletes_on_prior_consumer_updates(
         })
         .collect();
 
+    let wait_dependencies: Vec<_> = wait_bindings
+        .iter()
+        .map(|wait| {
+            (
+                projection.address(wait.id.as_resolved()),
+                projection.destroy_dependencies(wait.destroy_dependencies.clone()),
+                wait.binding.clone(),
+            )
+        })
+        .collect();
+
     let mut blocks = BTreeMap::new();
     for effect in plan.effects_mut() {
         let Effect::Delete {
@@ -1761,13 +1793,14 @@ pub fn block_deletes_on_prior_consumer_updates(
         else {
             continue;
         };
+        let delete_address = projection.address(id);
         for consumer in &consumers {
-            if consumer.id == *id {
+            if consumer.address == delete_address {
                 continue;
             }
             let cause = match (
-                consumer.value_dependencies.kind(id),
-                consumer.explicit_dependencies.contains(id),
+                consumer.value_dependencies.kind(&delete_address),
+                consumer.explicit_dependencies.contains(&delete_address),
             ) {
                 (kind, explicit) if !generation.is_current() && (kind.is_some() || explicit) => {
                     // Desired edges name the current generation.
@@ -1781,23 +1814,21 @@ pub fn block_deletes_on_prior_consumer_updates(
                 }
                 (Some(crate::resource::StateDependencyKind::OrderOnlyThroughWait), _)
                 | (None, true)
-                    if !consumer.desired_closure.contains(id) =>
+                    if !consumer.desired_closure.contains(&delete_address) =>
                 {
                     Some(PriorConsumerUpdateBlock::DependencyRemoved)
                 }
                 (Some(crate::resource::StateDependencyKind::Value), _)
-                    if !consumer.desired_dependencies.contains(id) =>
+                    if !consumer.desired_dependencies.contains(&delete_address) =>
                 {
-                    let waits = wait_bindings
+                    let waits = wait_dependencies
                         .iter()
-                        .filter(|wait| {
-                            consumer.desired_closure.contains(id)
-                                && consumer
-                                    .desired_dependencies
-                                    .contains(wait.id.as_resolved())
-                                && wait.destroy_dependencies.contains(id)
+                        .filter(|(address, dependencies, _)| {
+                            consumer.desired_closure.contains(&delete_address)
+                                && consumer.desired_dependencies.contains(address)
+                                && dependencies.contains(&delete_address)
                         })
-                        .map(|wait| wait.binding.clone())
+                        .map(|(_, _, binding)| binding.clone())
                         .collect::<BTreeSet<_>>();
                     Some(if waits.is_empty() {
                         PriorConsumerUpdateBlock::PriorValue
@@ -1806,9 +1837,9 @@ pub fn block_deletes_on_prior_consumer_updates(
                     })
                 }
                 (Some(crate::resource::StateDependencyKind::NotRecorded), _)
-                    if !consumer.desired_dependencies.contains(id) =>
+                    if !consumer.desired_dependencies.contains(&delete_address) =>
                 {
-                    Some(if consumer.desired_closure.contains(id) {
+                    Some(if consumer.desired_closure.contains(&delete_address) {
                         PriorConsumerUpdateBlock::PriorNotRecorded
                     } else {
                         PriorConsumerUpdateBlock::DependencyRemoved
@@ -1888,7 +1919,6 @@ impl PlanBuild {
             plan.add_replacement(pending);
         }
         readers.apply_to_effects(&mut plan);
-        block_deletes_on_prior_consumer_updates(&mut plan, prior_directives, wait_bindings);
         PendingWaitPlan {
             plan,
             wait_bindings: wait_bindings.to_vec(),

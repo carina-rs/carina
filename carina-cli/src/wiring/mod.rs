@@ -9651,15 +9651,12 @@ pub fn validate_plan_time_state_block_collisions(
     resolved_targets: &ResolvedStateBlockTargets,
     state_file: &Option<StateFile>,
 ) -> Result<(), AppError> {
-    for edge in moved_pairs {
-        let from = edge.from();
-        if desired.can_produce(from) {
-            return Err(AppError::Validation(format!(
-                "moved/rename pair from {} collides with a desired resource: applying this plan would both upsert and clean up the same resource id",
-                from.human()
-            )));
-        }
-    }
+    carina_core::planning_state::validate_move_source_collisions(
+        moved_pairs.iter().map(MoveEdge::authority),
+        |id| desired.contains_concrete_row(id),
+        |id| desired.deferred_can_produce(id),
+    )
+    .map_err(|error| AppError::Validation(error.to_string()))?;
 
     for from in resolved_targets.removed_from.ids() {
         if desired.can_produce(from) {

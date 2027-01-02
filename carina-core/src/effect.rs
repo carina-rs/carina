@@ -9,7 +9,8 @@
 /// the phased scheduler, and the destroy CLI driver all see the same edges.
 pub mod deps;
 mod move_edge;
-pub use move_edge::{MoveAuthority, MoveEdge};
+pub use move_edge::{MoveAuthority, MoveEdge, MoveProjection};
+pub(crate) use move_edge::{ScheduleAddress, ScheduleDestroyDependencies};
 pub(crate) mod value_stage;
 
 #[cfg(test)]

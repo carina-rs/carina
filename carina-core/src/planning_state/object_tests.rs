@@ -62,6 +62,10 @@ fn current_delete(id: ResolvedResourceId) -> DeferredReplaceDelete {
 }
 
 fn deferred_template() -> crate::effect::DeferredCreatePayload {
+    deferred_template_with_instance(None)
+}
+
+fn deferred_template_with_instance(instance: Option<&str>) -> crate::effect::DeferredCreatePayload {
     use crate::parser::{DeferredForExpression, DeferredForTarget, ForBinding};
     use crate::resource::{LoopSlot, ModuleSource, Value, absolute_binding_address_for_test};
     type LoopResource = crate::resource::Resource<ModuleSource, LoopSlot>;
@@ -72,7 +76,12 @@ fn deferred_template() -> crate::effect::DeferredCreatePayload {
         DeferredForTarget::bound(absolute_binding_address_for_test("items")).unwrap(),
         Value::root_resource_ref("upstream", "items", vec![]),
         ForBinding::Simple("item".to_string()),
-        LoopResource::with_provider("mock", "test.resource", "items", None),
+        LoopResource::with_provider(
+            "mock",
+            "test.resource",
+            "items",
+            instance.map(str::to_owned),
+        ),
     )))
 }
 
@@ -1166,4 +1175,142 @@ fn every_executed_import_is_compared_even_after_unrelated_imports() {
     );
     let errors = import_objects::saved_import_delete_errors(&saved);
     assert_eq!(errors.as_slice(), plan.errors());
+}
+
+#[test]
+fn saved_move_source_collision_uses_the_live_plan_judgement_and_message() {
+    use crate::effect::MoveEdge;
+    use crate::resource::ResolvedResource;
+
+    for (source_instance, desired_instance) in [
+        (None, None),
+        (Some("east"), Some("east")),
+        (Some("east"), None),
+        (None, Some("east")),
+    ] {
+        let edge = MoveEdge::for_test(id("a", source_instance), id("m", source_instance), None);
+        let mut plan = Plan::new();
+        plan.add(Effect::Move(edge.clone()));
+        plan.add(Effect::Create(ResolvedResource::from_id(id(
+            "a",
+            desired_instance,
+        ))));
+        let wire = saved(plan);
+        let expected = validate_move_source_collisions([edge.authority()], |_| true, |_| false)
+            .unwrap_err()
+            .to_string();
+        assert!(expected.contains("First apply the moved block"));
+        let original = rows([row(
+            id("a", source_instance),
+            PlanningCurrentKind::Applied,
+            Some("object"),
+        )]);
+        let error = validate_saved_plan_objects(&wire, &original).unwrap_err();
+        assert!(matches!(
+            error,
+            SavedPlanObjectChange::MoveSourceCollision(_)
+        ));
+        assert_eq!(error.to_string(), expected);
+        validate_saved_plan_objects(&wire, &PlanningStateRows::default()).unwrap();
+    }
+}
+
+#[test]
+fn saved_move_source_collision_omits_migration_advice_for_swaps_and_shifts() {
+    use crate::effect::MoveEdge;
+    use crate::resource::ResolvedResource;
+
+    for (pairs, desired, collision) in [
+        ([("a", "b"), ("b", "a")], ["a", "b"], "a"),
+        ([("a", "b"), ("b", "c")], ["b", "c"], "b"),
+    ] {
+        let mut plan = Plan::new();
+        for (from, to) in pairs {
+            plan.add(Effect::Move(MoveEdge::for_test(
+                id(from, None),
+                id(to, None),
+                None,
+            )));
+        }
+        for address in desired {
+            plan.add(Effect::Create(ResolvedResource::from_id(id(address, None))));
+        }
+        let original = rows(
+            pairs.map(|(from, _)| row(id(from, None), PlanningCurrentKind::Applied, Some(from))),
+        );
+        let error = validate_saved_plan_objects(&saved(plan), &original).unwrap_err();
+        assert!(matches!(
+            error,
+            SavedPlanObjectChange::MoveSourceCollision(_)
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "moved/rename pair from mock.test.resource {collision} collides with a desired resource: applying this plan would both upsert and clean up the same resource id"
+            )
+        );
+    }
+}
+
+#[test]
+fn saved_move_source_deferred_collision_requires_the_same_provider_instance() {
+    use crate::effect::MoveEdge;
+
+    for (source_instance, desired_instance) in [
+        (None, None),
+        (Some("east"), Some("east")),
+        (Some("east"), None),
+        (None, Some("east")),
+        (Some("east"), Some("west")),
+    ] {
+        for replace in [false, true] {
+            let edge = MoveEdge::for_test(
+                id("items[0]", source_instance),
+                id("m", source_instance),
+                None,
+            );
+            let mut plan = Plan::new();
+            plan.add(Effect::Move(edge));
+            let template = deferred_template_with_instance(desired_instance);
+            if replace {
+                plan.add(Effect::DeferredReplace(Box::new(
+                    DeferredReplacePayload::new(
+                        NonEmptyDeletes::try_new(vec![current_delete(id("other", None))]).unwrap(),
+                        template.template,
+                        template.dependency_template,
+                    ),
+                )));
+            } else {
+                plan.add(Effect::DeferredCreate(template));
+            }
+            let wire = saved(plan);
+            let original = rows([
+                row(
+                    id("items[0]", source_instance),
+                    PlanningCurrentKind::Applied,
+                    Some("source-object"),
+                ),
+                row(
+                    id("other", None),
+                    PlanningCurrentKind::Applied,
+                    Some("object"),
+                ),
+            ]);
+            let result = validate_saved_plan_objects(&wire, &original);
+            if source_instance == desired_instance {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    error,
+                    SavedPlanObjectChange::MoveSourceCollision(_)
+                ));
+                assert_eq!(
+                    error.to_string(),
+                    "moved/rename pair from mock.test.resource items[0] collides with a desired resource: applying this plan would both upsert and clean up the same resource id"
+                );
+            } else {
+                result
+                    .expect("a deferred template under another instance does not claim the source");
+            }
+        }
+    }
 }

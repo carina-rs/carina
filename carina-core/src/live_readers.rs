@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     effect::{
-        DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration,
+        DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration, MoveProjection,
         deps::UnresolvedResource,
     },
     plan::{CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind},
@@ -481,7 +481,8 @@ impl LiveReaders {
         schemas: &SchemaRegistry,
         plan: &Plan<S>,
     ) -> Self {
-        let project = |id: &ResolvedResourceId| projected_address(id, plan);
+        let projection: MoveProjection = plan.move_authorities().collect();
+        let project = |id: &ResolvedResourceId| address(&projection.project(id));
         let observed = observations
             .into_iter()
             .map(|(id, state)| (id.clone(), state))
@@ -525,7 +526,10 @@ impl LiveReaders {
             let saved_id = row.resolved_id().as_inner();
             let mut reader = Reader {
                 id: resource.resolved_id(),
-                recorded_dependencies: projected_dependencies(row.dependency_bindings(), plan),
+                recorded_dependencies: row
+                    .dependency_bindings()
+                    .clone()
+                    .map_addresses(|id| projection.project(&id)),
                 configured_dependencies: resource
                     .value_dependencies()
                     .iter()
@@ -648,6 +652,7 @@ impl LiveReaders {
         schemas: &SchemaRegistry,
         check: UsedObjectCheck,
     ) -> Result<UsedObjects, Vec<PlanError>> {
+        let projection: MoveProjection = plan.move_authorities().collect();
         let mut deleted = BTreeSet::new();
         let mut kept = UsedObjects::default();
         for effect in plan.effects() {
@@ -775,7 +780,7 @@ impl LiveReaders {
             let id = if old.generation.is_current() {
                 old.id.clone()
             } else {
-                projected_id(&old.id, plan)
+                projection.project(&old.id)
             };
             let target = address(&id);
             let current = if old.generation.is_current() {
@@ -800,7 +805,7 @@ impl LiveReaders {
                             || dependencies.kind(edge)
                                 == Some(crate::resource::StateDependencyKind::Value)
                     });
-                    projected_dependencies(&recorded_dependencies, plan)
+                    recorded_dependencies.map_addresses(|id| projection.project(&id))
                 },
                 |reader| reader.recorded_dependencies.clone(),
             );
@@ -915,7 +920,7 @@ impl LiveReaders {
             let id = if key.generation().is_current() {
                 id
             } else {
-                projected_id(&id, plan)
+                projection.project(&id)
             };
             let target = address(&id);
             let live = self.readers.iter().any(|reader| {
@@ -1097,34 +1102,6 @@ impl LiveReaders {
             .err()
             .unwrap_or_default()
     }
-}
-
-fn projected_address<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedResourceId {
-    address(&projected_id(id, plan))
-}
-
-fn projected_dependencies<S>(
-    dependencies: &StateDestroyDependencies,
-    plan: &Plan<S>,
-) -> StateDestroyDependencies {
-    dependencies
-        .clone()
-        .map_addresses(|id| projected_id(&id, plan))
-}
-
-fn projected_id<S>(id: &ResolvedResourceId, plan: &Plan<S>) -> ResolvedResourceId {
-    // Moves are simultaneous claims, including takeovers of deferred children.
-    let moved = plan
-        .effects()
-        .iter()
-        .flat_map(Effect::move_authorities)
-        .find(|edge| {
-            crate::row_protection::same_address(&ResolvedResourceId::new(edge.from().clone()), id)
-        });
-    moved.map_or_else(
-        || id.clone(),
-        |edge| ResolvedResourceId::new(edge.to().clone()),
-    )
 }
 
 fn address(id: &ResolvedResourceId) -> ResolvedResourceId {

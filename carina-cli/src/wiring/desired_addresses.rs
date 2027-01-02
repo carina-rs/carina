@@ -28,11 +28,22 @@ impl<'a> ResolvedDesiredAddresses<'a> {
     }
 
     pub(super) fn can_produce(&self, id: &ResolvedResourceId) -> bool {
-        self.ids.contains(id)
-            || self
-                .deferred_for
-                .iter()
-                .any(|template| template.contains_managed_member(id))
+        self.ids.contains(id) || self.deferred_can_produce(id)
+    }
+
+    #[allow(clippy::iter_over_hash_type)] // Membership does not depend on iteration order.
+    pub(super) fn contains_concrete_row(&self, id: &ResolvedResourceId) -> bool {
+        self.ids.iter().any(|desired| {
+            desired.provider() == id.provider()
+                && desired.resource_type() == id.resource_type()
+                && desired.identity() == id.identity()
+        })
+    }
+
+    pub(super) fn deferred_can_produce(&self, id: &ResolvedResourceId) -> bool {
+        self.deferred_for
+            .iter()
+            .any(|template| template.contains_managed_member(id))
     }
 
     pub(super) fn into_concrete_ids(self) -> HashSet<ResolvedResourceId> {

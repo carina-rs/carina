@@ -4,7 +4,7 @@
 //! `StateFile`: cleaning admitted compatibility records, building the post-apply state,
 //! resolving exports, and (for destroy) removing destroyed resources.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::output_style::Colorize;
@@ -3044,7 +3044,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         }
     }
 
-    let mut completed_moves = BTreeMap::new();
+    let mut completed_moves = Vec::new();
     for authority in plan.move_authorities() {
         let failed_source = writeback.failed_rows.contains(authority.from());
         let failed_destination = writeback.failed_rows.contains(authority.to());
@@ -3055,10 +3055,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         } else if writeback.moved_from_rows.contains(authority.from()) {
             match state.complete_resource_move(authority) {
                 Ok(_) => {
-                    completed_moves.insert(
-                        ResolvedResourceId::new(authority.from().clone()),
-                        ResolvedResourceId::new(authority.to().clone()),
-                    );
+                    completed_moves.push(authority);
                     continue;
                 }
                 Err(error) => Some(error),
@@ -3105,7 +3102,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &writeback.upserts,
         plan,
     );
-    state.map_unwritten_value_dependencies(&completed_moves);
+    state.map_unwritten_recorded_dependencies(&completed_moves.into_iter().collect());
     // Only a target removed during this write proves its old edges obsolete.
     // Pre-existing dangling edges may belong to preserved or restored rows;
     // absence alone cannot retire their dependency evidence after a failure.

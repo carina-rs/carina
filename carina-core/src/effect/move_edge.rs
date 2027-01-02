@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::resource::{
     Current, LoopElementOrigin, ResolvedResourceId, ResourceId, ResourceIdentity,
+    StateDependencyKind, StateDestroyDependencies,
 };
 
 /// A move emitted by address reconciliation or decoded from a saved plan.
@@ -201,6 +203,101 @@ impl<'a> MoveAuthority<'a> {
     }
 }
 
+/// A scheduling address after the plan's moves, preserving the provider instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ScheduleAddress(ResolvedResourceId);
+
+/// State destroy dependencies projected into scheduling addresses.
+pub(crate) struct ScheduleDestroyDependencies(StateDestroyDependencies);
+
+impl ScheduleDestroyDependencies {
+    pub(crate) fn kind(&self, id: &ScheduleAddress) -> Option<StateDependencyKind> {
+        self.0.kind(&id.0)
+    }
+
+    pub(crate) fn contains(&self, id: &ScheduleAddress) -> bool {
+        self.0.contains(&id.0)
+    }
+}
+
+/// Projects pre-move row addresses while preserving each object's provider instance.
+/// Construct only from checked move authorities or resolved move edges.
+///
+/// ```compile_fail,E0277
+/// use carina_core::{effect::MoveProjection, resource::ResolvedResourceId};
+/// fn forge(from: ResolvedResourceId, to: ResolvedResourceId) -> MoveProjection {
+///     [(from, to)].into_iter().collect()
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct MoveProjection {
+    moves: HashMap<(String, String, ResourceIdentity), ResolvedResourceId>,
+}
+
+impl MoveProjection {
+    pub(crate) fn address(&self, id: &ResolvedResourceId) -> ScheduleAddress {
+        ScheduleAddress(self.project(id))
+    }
+
+    pub(crate) fn destroy_dependencies(
+        &self,
+        dependencies: StateDestroyDependencies,
+    ) -> ScheduleDestroyDependencies {
+        ScheduleDestroyDependencies(dependencies.map_addresses(|id| self.project(&id)))
+    }
+
+    pub fn project(&self, id: &ResolvedResourceId) -> ResolvedResourceId {
+        let key = (
+            id.provider().to_owned(),
+            id.resource_type().to_owned(),
+            id.identity().clone(),
+        );
+        self.moves.get(&key).map_or_else(
+            || id.clone(),
+            |to| {
+                ResolvedResourceId::with_provider_identity(
+                    to.provider(),
+                    to.resource_type(),
+                    to.identity().clone(),
+                    id.provider_instance().map(str::to_owned),
+                )
+            },
+        )
+    }
+}
+
+impl<'a> FromIterator<MoveAuthority<'a>> for MoveProjection {
+    fn from_iter<T: IntoIterator<Item = MoveAuthority<'a>>>(iter: T) -> Self {
+        Self {
+            moves: iter
+                .into_iter()
+                .map(|authority| {
+                    (
+                        (
+                            authority.from.provider().to_owned(),
+                            authority.from.resource_type().to_owned(),
+                            authority.from.identity().clone(),
+                        ),
+                        authority.to.clone(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&[MoveEdge]> for MoveProjection {
+    fn from(edges: &[MoveEdge]) -> Self {
+        edges.iter().map(MoveEdge::authority).collect()
+    }
+}
+
+impl From<&super::ResolvedMovePairs> for MoveProjection {
+    fn from(pairs: &super::ResolvedMovePairs) -> Self {
+        Self::from(pairs.as_slice())
+    }
+}
+
 impl Current {
     pub(crate) fn restore_move_source(
         &mut self,
@@ -222,6 +319,51 @@ impl Current {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_preserves_each_objects_instance() {
+        let from = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "old",
+            Some("east".into()),
+        );
+        let to = ResolvedResourceId::with_provider_identity(
+            "other",
+            "other.resource",
+            "new",
+            Some("east".into()),
+        );
+        let edge = MoveEdge::for_test(from.clone(), to.clone(), None);
+        let projection = MoveProjection::from(std::slice::from_ref(&edge));
+        assert_eq!(projection.project(&from), to);
+        for instance in [None, Some("west")] {
+            let old = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "old",
+                instance.map(str::to_owned),
+            );
+            assert_eq!(
+                projection.project(&old),
+                ResolvedResourceId::with_provider_identity(
+                    "other",
+                    "other.resource",
+                    "new",
+                    instance.map(str::to_owned),
+                ),
+            );
+        }
+        for unrelated in [
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "unrelated", None),
+            ResolvedResourceId::with_provider_identity("mock", "other.resource", "old", None),
+            ResolvedResourceId::with_provider_identity("other", "test.resource", "old", None),
+        ] {
+            assert_eq!(projection.project(&unrelated), unrelated);
+        }
+        let empty: MoveProjection = std::iter::empty().collect();
+        assert_eq!(empty.project(&from), from);
+    }
 
     #[test]
     fn cross_instance_admission_returns_typed_ids_and_message() {

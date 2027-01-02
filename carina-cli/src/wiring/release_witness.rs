@@ -553,6 +553,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                 plan.block_deletes_on_prior_consumer_updates(
                     &directives_map,
                     &resolved_wait_bindings,
+                    &carina_core::effect::MoveProjection::from(&addressed.moved_pairs),
                 );
                 resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());
 

@@ -1586,7 +1586,7 @@ pub struct ExecutionResult<S = ModuleSource> {
 #[derive(Debug, Clone)]
 pub struct CarriedMetadata {
     policy: CarriedPolicy,
-    moves: HashMap<ResourceId, ResourceId>,
+    projection: crate::effect::MoveProjection,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1607,7 +1607,7 @@ impl CarriedMetadata {
     pub fn unchanged_for_test() -> Self {
         Self {
             policy: CarriedPolicy::Unchanged,
-            moves: HashMap::new(),
+            projection: std::iter::empty().collect(),
         }
     }
 
@@ -1620,7 +1620,7 @@ impl CarriedMetadata {
             } else {
                 CarriedPolicy::NotSent
             },
-            moves: HashMap::new(),
+            projection: std::iter::empty().collect(),
         }
     }
 
@@ -1642,12 +1642,7 @@ impl CarriedMetadata {
         &self,
         id: ResolvedResourceId,
     ) -> Result<ResolvedResourceId, crate::resource::NotAManagedRow> {
-        Ok(self
-            .moves
-            .get(id.as_inner())
-            .cloned()
-            .map(ResolvedResourceId::new)
-            .unwrap_or(id))
+        Ok(self.projection.project(&id))
     }
 
     pub fn value_dependencies(
@@ -1731,10 +1726,7 @@ impl<S> ExecutionResult<S> {
         };
         CarriedMetadata {
             policy,
-            moves: plan
-                .move_authorities()
-                .map(|movement| (movement.from().clone(), movement.to().clone()))
-                .collect(),
+            projection: plan.move_authorities().collect(),
         }
     }
 

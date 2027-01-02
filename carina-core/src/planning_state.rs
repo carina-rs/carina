@@ -1,6 +1,6 @@
 //! State projections used by core planning. These are state rows, never executable effects.
 use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
-use crate::effect::{Effect, EffectGeneration, MoveEdge};
+use crate::effect::{Effect, EffectGeneration, MoveEdge, MoveProjection};
 use crate::plan::{AdmittedPlan, Plan, PlanError};
 use crate::provider::AppliedIdentifier;
 #[cfg(test)]
@@ -401,17 +401,12 @@ pub fn classify_deposed_generations(
         .iter()
         .filter_map(PlanningStateRow::current_object)
         .collect();
+    let projection = MoveProjection::from(moved_pairs);
     let mut work = DeposedPlanWork::default();
     for row in rows.iter() {
         let row_id = row.id.clone();
         let blocked_by_current_resume = if row.current_kind == PlanningCurrentKind::CreateInFlight {
-            std::iter::once(
-                moved_pairs
-                    .iter()
-                    .find_map(|edge| (edge.from() == &row_id).then(|| edge.to().clone()))
-                    .unwrap_or_else(|| row_id.clone()),
-            )
-            .collect()
+            std::iter::once(projection.project(&row_id)).collect()
         } else {
             ResolvedDependencies::default()
         };
@@ -472,7 +467,57 @@ fn add_deposed_rows(plan: &mut Plan, rows: &PlanningStateRows, moved: &[MoveEdge
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error(
+    "moved/rename pair from {} collides with a desired resource: applying this plan would both upsert and clean up the same resource id{}",
+    .from.human(),
+    self.advice()
+)]
+pub struct MoveSourceCollision {
+    from: Box<ResolvedResourceId>,
+    can_apply_without_new_definition: bool,
+}
+
+impl MoveSourceCollision {
+    fn advice(&self) -> &'static str {
+        if self.can_apply_without_new_definition {
+            ". First apply the moved block without a definition of that resource; then remove the moved block, add the definition and apply again."
+        } else {
+            ""
+        }
+    }
+}
+
+/// Reject effective move sources also claimed by desired rows or deferred children.
+pub fn validate_move_source_collisions<'a>(
+    moves: impl IntoIterator<Item = crate::effect::MoveAuthority<'a>>,
+    mut contains_concrete_row: impl FnMut(&ResolvedResourceId) -> bool,
+    mut deferred_can_produce: impl FnMut(&ResolvedResourceId) -> bool,
+) -> Result<(), MoveSourceCollision> {
+    let moves: Vec<_> = moves.into_iter().collect();
+    for movement in &moves {
+        let from = ResolvedResourceId::new(movement.from().clone());
+        let concrete = contains_concrete_row(&from);
+        if concrete || deferred_can_produce(&from) {
+            let can_apply_without_new_definition = concrete
+                && !moves.iter().any(|other| {
+                    crate::replacement::same_state_row(
+                        &from,
+                        &ResolvedResourceId::new(other.to().clone()),
+                    )
+                });
+            return Err(MoveSourceCollision {
+                from: Box::new(from),
+                can_apply_without_new_definition,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum SavedPlanObjectChange {
+    #[error(transparent)]
+    MoveSourceCollision(#[from] MoveSourceCollision),
     #[error("The saved plan imports into {target} the object of {owner}, which it also deletes")]
     ImportObjectDeleted {
         target: Box<ResourceId>,
@@ -535,6 +580,61 @@ pub fn validate_saved_plan_objects(
     plan: &crate::plan::UnresolvedSavedPlan,
     rows: &PlanningStateRows,
 ) -> Result<(), SavedPlanObjectChange> {
+    use crate::effect::UnresolvedSavedEffect;
+
+    validate_move_source_collisions(
+        plan.effects()
+            .iter()
+            .flat_map(|effect| effect.move_authorities())
+            .filter(|movement| {
+                let from = ResolvedResourceId::new(movement.from().clone());
+                rows.iter()
+                    .any(|row| crate::replacement::same_state_row(&row.id, &from))
+            }),
+        |id| {
+            plan.effects().iter().any(|effect| match effect {
+                UnresolvedSavedEffect::Create(resource)
+                | UnresolvedSavedEffect::ResumeCreate { resource, .. }
+                | UnresolvedSavedEffect::Update { to: resource, .. } => {
+                    crate::replacement::same_state_row(
+                        &ResolvedResourceId::new(resource.id().clone()),
+                        id,
+                    )
+                }
+                UnresolvedSavedEffect::Import { id: target, .. } => {
+                    crate::replacement::same_state_row(target, id)
+                }
+                UnresolvedSavedEffect::Read { .. }
+                | UnresolvedSavedEffect::Delete { .. }
+                | UnresolvedSavedEffect::Remove { .. }
+                | UnresolvedSavedEffect::Move(_)
+                | UnresolvedSavedEffect::ReleaseListKeys { .. }
+                | UnresolvedSavedEffect::Wait { .. }
+                | UnresolvedSavedEffect::DeferredCreate(_)
+                | UnresolvedSavedEffect::DeferredReplace(_) => false,
+            })
+        },
+        |id| {
+            plan.effects().iter().any(|effect| match effect {
+                UnresolvedSavedEffect::DeferredCreate(payload) => {
+                    payload.template().contains_managed_member(id)
+                }
+                UnresolvedSavedEffect::DeferredReplace(payload) => {
+                    payload.template().contains_managed_member(id)
+                }
+                UnresolvedSavedEffect::Read { .. }
+                | UnresolvedSavedEffect::Create(_)
+                | UnresolvedSavedEffect::ResumeCreate { .. }
+                | UnresolvedSavedEffect::Update { .. }
+                | UnresolvedSavedEffect::Delete { .. }
+                | UnresolvedSavedEffect::Import { .. }
+                | UnresolvedSavedEffect::Remove { .. }
+                | UnresolvedSavedEffect::Move(_)
+                | UnresolvedSavedEffect::ReleaseListKeys { .. }
+                | UnresolvedSavedEffect::Wait { .. } => false,
+            })
+        },
+    )?;
     if let Some(error) = import_objects::saved_import_delete_errors(plan)
         .into_iter()
         .next()
@@ -695,8 +795,9 @@ impl PlanFinalization<'_> {
         &mut self,
         prior: &HashMap<ResourceId, PersistedDirectives>,
         waits: &[crate::wait::ResolvedWaitBinding],
+        projection: &MoveProjection,
     ) {
-        crate::differ::block_deletes_on_prior_consumer_updates(self.plan, prior, waits);
+        crate::differ::block_deletes_on_prior_consumer_updates(self.plan, prior, waits, projection);
     }
 }
 

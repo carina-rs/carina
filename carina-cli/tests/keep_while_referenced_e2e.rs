@@ -3245,20 +3245,24 @@ fn kept_delete_cycle_moves_only_a_replaced_is_allowed() {
 }
 
 #[test]
-fn kept_delete_cycle_moves_unkept_deletes_keep_their_order() {
+fn kept_delete_cycle_moves_unkept_deletes_stop_and_separate_unignore_finishes() {
     let s = Scenario::mutual("86/unkept/#5019", "replacement_key = 'k1'");
     let retired = s.object_ids(&["a", "d"]);
-    s.apply_cycle(&(kept_pair("k2", "2", true).replacen("let a =", "let b =", 1) + MOVE_A_TO_B));
-    // Pin today's order until #5019 is fixed, so kept-delete projection does not alter it.
-    assert_eq!(
-        s.mutations(),
-        [
-            "create test.resource.d",
-            "delete test.resource.b",
-            "create test.resource.b",
-            "delete test.resource.d",
-        ]
-    );
+    let next = kept_pair("k2", "2", true);
+    s.stopped_pair_delete_cycle(&next);
+    let moved = next.replacen("let a =", "let b =", 1) + MOVE_A_TO_B;
+    s.cycle_config(&moved);
+    let state = fs::read(s.temp.path().join(STATE)).unwrap();
+    for args in COMMANDS {
+        for text in s.stopped_delete_cycle(&[args], &[]) {
+            assert_two_member_delete_cycle(&text, "`mock.test.resource.b`");
+            assert!(!text.contains(KEPT_CYCLE_ERROR), "{text}");
+        }
+        assert_eq!(fs::read(s.temp.path().join(STATE)).unwrap(), state);
+        assert!(!s.temp.path().join("f.plan").exists());
+    }
+    s.apply_cycle(&kept_pair("k1", "", false));
+    s.apply_cycle(&moved);
     s.finished_cycle(&retired, &[("b", "a2"), ("d", "d2")]);
 }
 
