@@ -924,9 +924,15 @@ fn a_protected_other_instance_at_a_move_address_explains_the_declaration() {
     );
     fixture.write("main.crn", "let new = mock.test.resource { name = 'a' }\nlet old = mock.test.resource { name = 'b' directives { provider = east prevent_destroy = true } }\nmoved { from = mock.test.resource 'old' to = mock.test.resource 'new' }\n");
     let (code, plan) = fixture.run(PLAN);
-    assert_eq!(code, Some(0), "{plan}");
+    assert_eq!(code, Some(1), "{plan}");
     assert!(
-        plan.contains("1 to move") && plan.contains("0 to destroy"),
+        plan.contains(
+            "moved/rename pair from mock.test.resource old collides with a desired resource"
+        ),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("First apply the moved block without a definition of that resource"),
         "{plan}"
     );
     for destroy in DESTROY_COMMANDS {
