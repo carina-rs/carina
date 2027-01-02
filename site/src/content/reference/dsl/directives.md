@@ -470,6 +470,12 @@ use stays, even when another tool has already changed the value: change one
 attribute of any resource and apply again. `plan` also stops when you replace
 both resources at once and no other resource still uses one of them.
 
+If the error of a stopped `destroy` suggests a `removed` block, you can also add
+that block and run `destroy` again. Carina then stops managing the resource in
+the block without deleting it. Note its identifier from the state first, because
+you have to delete the real resource yourself. If `destroy` then reports another
+cycle, do the same for that one.
+
 Carina compares the value that the provider returns with the values that
 identify the removed resource: its identifier, the values the provider decides,
 such as an ARN, and the attribute that the resource type declares as its unique
