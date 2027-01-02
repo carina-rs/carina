@@ -1042,6 +1042,7 @@ impl ValidatedDesiredPlan {
                 historical_addresses,
                 apply_target,
                 config.context().schemas(),
+                config.context().runtime().color_mode(),
             )
             .await?;
         Ok(ValidatedExecutablePlan { plan, config })
@@ -1309,6 +1310,7 @@ impl DesiredPlanFile {
 
     /// Complete historical secret verification and mint the sole executable
     /// saved-plan capability while retaining the schema-check proof.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn verify_historical(
         self,
         provider: &dyn HostProvider,
@@ -1317,6 +1319,7 @@ impl DesiredPlanFile {
         historical_addresses: &HistoricalResourceAddresses,
         apply_target: ApplyTarget<'_>,
         schemas: &carina_core::schema::SchemaRegistry,
+        color_mode: crate::output_style::ColorMode,
     ) -> Result<ExecutablePlanFile, AppError> {
         let mut plan = match self {
             Self::Verified(plan) => plan,
@@ -1338,7 +1341,25 @@ impl DesiredPlanFile {
             plan_file,
             planned_secret_hashes,
         } = plan;
-        let plan_file = plan_file.try_map_plan(|draft| draft.admit(schemas))?;
+        let plan_file = plan_file
+            .try_map_plan(|draft| draft.admit(schemas))
+            .map_err(|error| match error {
+                carina_core::plan::PlanAdmissionError::DeleteCycles(cycles) => {
+                    crate::commands::shared::plan_errors::render_plan_errors(
+                        color_mode,
+                        &cycles.into_plan_errors(),
+                        apply_target.source_dir(),
+                    )
+                }
+                carina_core::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+                    crate::commands::shared::plan_errors::render_plan_errors(
+                        color_mode,
+                        &cycles.into_plan_errors(),
+                        apply_target.source_dir(),
+                    )
+                }
+                error @ carina_core::plan::PlanAdmissionError::Replacement(_) => error.into(),
+            })?;
         Ok(ExecutablePlanFile {
             plan: RehydratedPlanFile {
                 plan_file,
@@ -2533,6 +2554,7 @@ mod tests {
                 &origins,
                 apply_target(),
                 &schemas,
+                crate::output_style::ColorMode::Plain,
             ))
             .await
             .expect("secret restoration and final admission succeed");

@@ -554,7 +554,10 @@ fn deposed_only_deferred_preflight(explicit: bool) {
             .resolve_with_schemas(&schemas)
             .unwrap()
             .admit(&schemas)
-            .map_err(|error| error.cause),
+            .map_err(|error| match error {
+                crate::plan::PlanAdmissionError::Replacement(error) => error.cause,
+                error => panic!("expected replacement admission failure, got {error:?}"),
+            }),
         Err(CreateBeforeDestroyError::ReplacementCannotCoexist(_))
     ));
 }

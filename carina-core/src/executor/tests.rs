@@ -15278,6 +15278,9 @@ async fn deposed_deferred_admission(coexisting: bool, absorbed: bool, bound: boo
                 !coexisting,
                 "a Coexisting child must pass admission: {error:?}"
             );
+            let crate::plan::PlanAdmissionError::Replacement(error) = error else {
+                panic!("expected replacement admission failure, got {error:?}");
+            };
             assert!(matches!(
                 error.cause,
                 crate::plan::CreateBeforeDestroyError::ReplacementCannotCoexist(_)
@@ -15752,6 +15755,9 @@ async fn deferred_reversed_history(coexisting_child: bool) {
                 !coexisting_child,
                 "a Coexisting cycle must be admitted: {error:?}"
             );
+            let crate::plan::PlanAdmissionError::Replacement(error) = error else {
+                panic!("expected replacement admission failure, got {error:?}");
+            };
             assert!(matches!(
                 error.cause,
                 crate::plan::CreateBeforeDestroyError::ReplacementCannotCoexist(_)

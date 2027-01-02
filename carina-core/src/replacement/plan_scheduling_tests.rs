@@ -111,6 +111,9 @@ fn deferred_alias_requirement_is_rejected_before_materialization() {
                 plan.clone().admit(&schemas(false)).map(|_| ())
             };
             let error = admission.expect_err("the projected target alias requires an impossible create-first Child before execution");
+            let crate::plan::PlanAdmissionError::Replacement(error) = error else {
+                panic!("expected replacement admission failure, got {error:?}");
+            };
             assert!(matches!(
                 error.cause,
                 CreateBeforeDestroyError::ReplacementCannotCoexist(_)
@@ -229,6 +232,9 @@ fn unbound_gate_read_barrier_rejects_conflicting_parent_before_execution() {
     let error = plan
         .admit(&schemas(false))
         .expect_err("a Conflicting parent cannot break the gate/Read replacement cycle");
+    let crate::plan::PlanAdmissionError::Replacement(error) = error else {
+        panic!("expected replacement admission failure, got {error:?}");
+    };
     assert!(matches!(
         error.cause,
         CreateBeforeDestroyError::ReplacementCannotCoexist(_)

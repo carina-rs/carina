@@ -218,6 +218,39 @@ impl Scenario {
         s
     }
 
+    fn old_cycle(label: &str) -> Self {
+        let s = Self::applied(
+            label,
+            &(producer("r", "r2", "k2", "") + &producer("v", "v2", "k2", "")),
+        );
+        let mut state = s.json(STATE);
+        let mut mock = s.json(MOCK);
+        // Only the old generations form the cycle.
+        for (identity, other) in [("r", "v"), ("v", "r")] {
+            let old_id = format!("old-{identity}-object");
+            let mut attributes = s.row(identity)["current"]["attributes"].clone();
+            attributes["name"] = json!(identity);
+            attributes["identifier"] = json!(format!("{identity}-id"));
+            attributes["comment"] = json!(format!("{other}-id"));
+            attributes["replacement_key"] = json!("k1");
+            mock["states"][&old_id] = attributes.clone();
+            row_mut(&mut state, identity)["deposed"] = json!([{
+                "key": format!("old-{identity}"),
+                "identifier": old_id,
+                "attributes": attributes,
+                "dependency_bindings": [{
+                    "provider": "mock",
+                    "resource_type": "test.resource",
+                    "identity": other,
+                    "kind": "Value"
+                }]
+            }]);
+        }
+        s.write(STATE, serde_json::to_vec_pretty(&state).unwrap());
+        s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+        s
+    }
+
     fn base(label: &str) -> Self {
         Self::applied(label, &configuration("r", "k1", true))
     }
@@ -586,10 +619,10 @@ fn gone_ignored_reader_does_not_keep_replaced_producer() {
         s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
         s.write("main.crn", configuration("r2", "k2", true));
         let text = s.unchanged(SAVE, 0);
-        assert!(!text.contains("kept"), "{text}");
+        assert!(!text.contains("object is kept"), "{text}");
         s.saved_deletes_are(&[identifier(&r)]);
         let text = s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
-        assert!(!text.contains("kept"), "{text}");
+        assert!(!text.contains("object is kept"), "{text}");
         s.mutations_are(&[
             "create test.resource.r",
             "create test.resource.e",
@@ -622,7 +655,7 @@ fn saved_plan_recreates_gone_reader_and_deletes_its_producer_objects() {
         ),
     );
     let text = s.unchanged(SAVE, 0);
-    assert!(!text.contains("kept"), "{text}");
+    assert!(!text.contains("object is kept"), "{text}");
     s.saved_deletes_are(&[identifier(&old), identifier(&r)]);
     s.run(SAVED_APPLY, 0);
     s.mutations_are(&[
@@ -669,7 +702,7 @@ fn moved_gone_ignored_reader_does_not_use_its_producer() {
                     + "moved { from = mock.test.resource 'e' to = mock.test.resource 'ee' }\n",
             );
             let text = s.unchanged(if saved { SAVE } else { PLAN }, 0);
-            assert!(!text.contains("kept"), "{text}");
+            assert!(!text.contains("object is kept"), "{text}");
             if saved {
                 s.saved_deletes_are(&[identifier(&r)]);
             }
@@ -1705,36 +1738,8 @@ fn only_referenced_generation_survives_second_replacement() {
 #[test]
 fn unrooted_old_generation_cycle_has_both_deletes_in_plan() {
     // Rows 32, 97, old generations without a live reader.
-    let s = Scenario::applied(
-        "97/unrooted cycle",
-        &(producer("r", "r2", "k2", "") + &producer("v", "v2", "k2", "")),
-    );
+    let s = Scenario::old_cycle("97/unrooted cycle");
     let (r, v) = (s.row("r"), s.row("v"));
-    let mut state = s.json(STATE);
-    let mut mock = s.json(MOCK);
-    // Only the old generations form the cycle.
-    for (identity, other) in [("r", "v"), ("v", "r")] {
-        let old_id = format!("old-{identity}-object");
-        let mut attributes = s.row(identity)["current"]["attributes"].clone();
-        attributes["name"] = json!(identity);
-        attributes["identifier"] = json!(format!("{identity}-id"));
-        attributes["comment"] = json!(format!("{other}-id"));
-        attributes["replacement_key"] = json!("k1");
-        mock["states"][&old_id] = attributes.clone();
-        row_mut(&mut state, identity)["deposed"] = json!([{
-            "key": format!("old-{identity}"),
-            "identifier": old_id,
-            "attributes": attributes,
-            "dependency_bindings": [{
-                "provider": "mock",
-                "resource_type": "test.resource",
-                "identity": other,
-                "kind": "Value"
-            }]
-        }]);
-    }
-    s.write(STATE, serde_json::to_vec_pretty(&state).unwrap());
-    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
     s.edges_are("r", &[]);
     s.edges_are("v", &[]);
     s.objects_are(&[
@@ -1746,6 +1751,98 @@ fn unrooted_old_generation_cycle_has_both_deletes_in_plan() {
     let text = s.unchanged(SAVE, 0);
     s.saved_deletes_are(&["old-r-object", "old-v-object"]);
     mentions(&text, &["0 to add", "2 to destroy"]);
+}
+
+#[test]
+fn unrooted_old_generation_cycle_does_not_block_unrelated_create() {
+    let main = producer("r", "r2", "k2", "") + &producer("v", "v2", "k2", "");
+    let s = Scenario::old_cycle("49/unrooted cycle");
+    let (r, v) = (s.row("r"), s.row("v"));
+    s.write("main.crn", main + &resource("z", "z", ""));
+    let text = s.unchanged(PLAN, 0);
+    mentions(&text, &["1 to add", "2 to destroy"]);
+    let text = s.run(APPLY, 1);
+    mentions(&text, &["dependency cycle among"]);
+    s.mutations_are(&["create test.resource.z"]);
+    assert_eq!(s.row("r"), r);
+    assert_eq!(s.row("v"), v);
+    s.objects_are(&[
+        identifier(&r),
+        identifier(&v),
+        identifier(&s.row("z")),
+        "old-r-object",
+        "old-v-object",
+    ]);
+    let text = s.unchanged(DESTROY, 1);
+    mentions(
+        &text,
+        &["Circular dependency detected", "Nothing was deleted."],
+    );
+}
+
+#[test]
+fn old_only_cycle_with_both_definitions_removed_is_admitted() {
+    // Row 34: apply deliberately leaves old-only cycles to the runtime backstop.
+    let s = Scenario::old_cycle("34");
+    let (r, v) = (s.row("r"), s.row("v"));
+    s.write("main.crn", "");
+    let text = s.unchanged(PLAN, 0);
+    mentions(&text, &["0 to add", "4 to destroy"]);
+    s.unchanged(SAVE, 0);
+    s.saved_deletes_are(&[
+        identifier(&r),
+        identifier(&v),
+        "old-r-object",
+        "old-v-object",
+    ]);
+}
+
+#[test]
+fn old_only_destroy_cycle_guidance_recovers_after_manual_deletion() {
+    let s = Scenario::old_cycle("60");
+    let (r, v) = (s.row("r"), s.row("v"));
+    let text = s.unchanged(DESTROY, 1);
+    mentions(
+        &text,
+        &[
+            "Circular dependency detected",
+            "Nothing was deleted.",
+            "These are old objects that replacements left behind, and no change of the configuration can release them.",
+            "delete one of them outside Carina, run `carina state refresh`, run `carina apply` with the definitions of these resources in place, then run `carina destroy`",
+            "The state records their identifiers.",
+            "the old object of `mock.test.resource.r`",
+            "the old object of `mock.test.resource.v`",
+        ],
+    );
+    for inappropriate in [
+        "To continue, do one of:",
+        "restore the previous configuration",
+        "take that attribute out of `ignore_changes`",
+        "old-r-object",
+        "old-v-object",
+    ] {
+        assert!(!text.contains(inappropriate), "{text}");
+    }
+    let mut mock = s.json(MOCK);
+    mock["states"]
+        .as_object_mut()
+        .unwrap()
+        .remove("old-r-object")
+        .unwrap();
+    s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
+    s.run(&["state", "refresh", "."], 0);
+    s.mutations_are(&[]);
+    assert!(s.deposed("r").is_empty());
+    s.objects_are(&[identifier(&r), identifier(&v), "old-v-object"]);
+    s.run(APPLY, 0);
+    s.mutations_are(&["delete test.resource.v"]);
+    assert!(s.deposed("r").is_empty());
+    assert!(s.deposed("v").is_empty());
+    s.objects_are(&[identifier(&r), identifier(&v)]);
+    s.run(DESTROY, 0);
+    s.mutations_are(&["delete test.resource.r", "delete test.resource.v"]);
+    assert!(s.rows().is_empty());
+    s.objects_are(&[]);
 }
 
 #[test]

@@ -59,6 +59,16 @@ pub struct PlanError {
     pub kind: PlanErrorKind,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum PlanAdmissionError {
+    #[error(transparent)]
+    Replacement(#[from] crate::replacement::ReplacementAdmissionError),
+    #[error(transparent)]
+    DeleteCycles(#[from] crate::delete_cycle::DeleteCycles),
+    #[error(transparent)]
+    KeptDeleteCycles(#[from] crate::delete_cycle::KeptDeleteCycles),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttributeRemovalRestriction {
     CreateOnly,
@@ -355,6 +365,10 @@ pub enum PlanErrorKind {
     /// Run-local reader evidence must never enter a saved plan or state file.
     #[serde(skip)]
     RemovedResourceStillUsed(crate::live_readers::RemovedResourceUse),
+    #[serde(skip)]
+    DeleteCycle(crate::delete_cycle::DeleteCycle),
+    #[serde(skip)]
+    KeptDeleteCycle(crate::delete_cycle::KeptDeleteCycle),
     #[serde(skip)]
     KeptObjectNameConflict(crate::live_readers::KeptObject, CreateBeforeDestroyError),
     #[serde(skip)]
@@ -954,12 +968,14 @@ impl PlanErrorKind {
         project_dir: &Path,
     ) -> std::fmt::Result {
         // Live-reader diagnostics retain every reader and path. Input-rule,
-        // removal, unique-name and dependent-list diagnostics own their budget.
+        // removal, delete-cycle, unique-name and dependent-list diagnostics own their budget.
         // Preserve their complete truncation marker rather than budgeting twice.
         if matches!(
             self,
             Self::InputRule { .. }
                 | Self::RemovedResourceStillUsed(_)
+                | Self::DeleteCycle(_)
+                | Self::KeptDeleteCycle(_)
                 | Self::KeptObjectNameConflict(..)
                 | Self::SavedObjectStillUsed(_)
                 | Self::AttributeRemoval(_)
@@ -1003,6 +1019,8 @@ impl PlanErrorKind {
             Self::RemovedResourceStillUsed(usage) => {
                 fmt_removed_resource_use(f, usage, project_dir)
             }
+            Self::DeleteCycle(cycle) => cycle.fmt_apply(f, project_dir),
+            Self::KeptDeleteCycle(cycle) => cycle.fmt_apply(f, project_dir),
             Self::KeptObjectNameConflict(object, cause) => f.write_str(&object.conflict(cause)),
             Self::SavedObjectStillUsed(object) => write!(
                 f,
@@ -1231,7 +1249,9 @@ impl PlanError {
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
             PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::PriorValueNowThroughWait(error) => write!(f, "{error}"),
-            kind @ PlanErrorKind::RemovedResourceStillUsed(_) => {
+            kind @ (PlanErrorKind::RemovedResourceStillUsed(_)
+            | PlanErrorKind::DeleteCycle(_)
+            | PlanErrorKind::KeptDeleteCycle(_)) => {
                 kind.fmt_with_project_dir(f, &self.resource_id, project_dir)
             }
             kind @ PlanErrorKind::DeclaredPreventDestroy(_) => {
@@ -2110,18 +2130,23 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     pub fn admit(
         self,
         schemas: &crate::schema::SchemaRegistry,
-    ) -> Result<AdmittedPlan<S, V>, crate::replacement::ReplacementAdmissionError>
+    ) -> Result<AdmittedPlan<S, V>, PlanAdmissionError>
     where
         S: Clone,
     {
-        self.admit_with_kept(schemas, &crate::live_readers::UsedObjects::default())
+        self.admit_with_kept(
+            schemas,
+            &crate::live_readers::UsedObjects::default(),
+            crate::delete_cycle::AdmissionPolicy::Apply,
+        )
     }
 
     pub(crate) fn admit_with_kept(
         mut self,
         schemas: &crate::schema::SchemaRegistry,
         kept: &crate::live_readers::UsedObjects,
-    ) -> Result<AdmittedPlan<S, V>, crate::replacement::ReplacementAdmissionError>
+        policy: crate::delete_cycle::AdmissionPolicy<'_>,
+    ) -> Result<AdmittedPlan<S, V>, PlanAdmissionError>
     where
         S: Clone,
     {
@@ -2129,13 +2154,133 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         let admitted = self.admit_replacement_effects_with_kept(schemas, kept)?;
         let writeback = admitted.writeback().to_vec();
         if !kept.is_empty() {
+            self.check_kept_delete_cycles(kept)?;
             self.retain(|effect| kept.retains(effect));
         }
+        Self::check_delete_cycles(&admitted, policy)?;
         self.install_admission(admitted);
         Ok(AdmittedPlan {
             plan: self,
             writeback,
         })
+    }
+
+    /// Judge the recorded deletes a later plan will build for kept objects.
+    fn check_kept_delete_cycles(
+        &self,
+        kept: &crate::live_readers::UsedObjects,
+    ) -> Result<(), crate::delete_cycle::KeptDeleteCycles>
+    where
+        S: Clone,
+    {
+        let (effects, objects): (Vec<_>, Vec<_>) = self
+            .effects
+            .iter()
+            .filter_map(|effect| {
+                let Effect::Delete {
+                    identifier,
+                    generation,
+                    binding,
+                    ..
+                } = effect
+                else {
+                    return None;
+                };
+                let keys = effect.deleted_resource_attribute_keys();
+                let (_, object, dependencies) =
+                    kept.iter_with_dependencies().find(|(key, object, _)| {
+                        object.disposition == crate::live_readers::KeptObjectDisposition::Kept
+                            && keys.contains(key)
+                    })?;
+                Some((
+                    Effect::<S, V>::Delete {
+                        id: object.resource_id.clone(),
+                        identifier: identifier.clone(),
+                        generation: generation.clone(),
+                        binding: binding.clone(),
+                        directives: Default::default(),
+                        dependencies: dependencies.clone().into(),
+                        explicit_dependencies: Default::default(),
+                        blocked_by_updates: Default::default(),
+                    },
+                    object,
+                ))
+            })
+            .unzip();
+        let kept_deletes = crate::replacement::AdmittedReplacementEffects::from_compiled_parts(
+            effects,
+            Default::default(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let members = kept_deletes
+            .effects()
+            .iter()
+            .map(|effect| {
+                crate::delete_cycle::DeleteCycleMember::from_effect(effect)
+                    .expect("only kept deletes were collected")
+            })
+            .collect::<Vec<_>>();
+        let edges =
+            crate::effect::deps::build_effect_graph_ordering_dependencies(&kept_deletes.graph());
+        crate::delete_cycle::judge_kept(&members, &edges, &objects)
+    }
+
+    fn check_delete_cycles(
+        admitted: &crate::replacement::AdmittedReplacementEffects<S, V>,
+        policy: crate::delete_cycle::AdmissionPolicy<'_>,
+    ) -> Result<(), crate::delete_cycle::DeleteCycles>
+    where
+        S: Clone,
+    {
+        let expanded = (matches!(&policy, crate::delete_cycle::AdmissionPolicy::Apply)
+            && admitted
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::DeferredReplace(_))))
+        .then(|| admitted.clone().expand_deferred_replacements());
+        let no_teardowns = HashSet::new();
+        let (admitted, teardowns) = match &expanded {
+            Some((expanded, teardowns, _)) => (expanded, teardowns),
+            None => (admitted, &no_teardowns),
+        };
+        let effects = admitted.effects();
+        if !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Delete { .. }))
+        {
+            return Ok(());
+        }
+        // Only Delete nodes are judged; cycles through the DeferredReplace node itself (#4985)
+        // remain outside this check.
+        let members = effects
+            .iter()
+            .map(crate::delete_cycle::DeleteCycleMember::from_effect)
+            .collect::<Vec<_>>();
+        let edges = match &policy {
+            crate::delete_cycle::AdmissionPolicy::Apply => Some(
+                crate::effect::deps::build_effect_graph_ordering_dependencies(&admitted.graph()),
+            ),
+            crate::delete_cycle::AdmissionPolicy::Destroy {
+                aliases,
+                kept_targets,
+            } => crate::effect::deps::build_effect_dependency_analysis(
+                effects,
+                std::iter::empty(),
+                crate::effect::deps::ScheduleInputs::Destroy {
+                    aliases,
+                    kept_targets,
+                },
+            )
+            .ok()
+            .map(|analysis| crate::executor::delete_dependencies(&analysis, effects.len())),
+        };
+        // A failed destroy analysis is still reported by DeleteScheduler.
+        // Judge only the admitted graph, after live readers have kept objects.
+        if let Some(edges) = edges {
+            crate::delete_cycle::judge(&members, &edges, &policy, teardowns)?;
+        }
+        Ok(())
     }
 
     fn install_admission(&mut self, admitted: crate::replacement::AdmittedReplacementEffects<S, V>)

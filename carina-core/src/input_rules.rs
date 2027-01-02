@@ -928,10 +928,28 @@ impl<S> FinalizedPlan<S> {
         });
         // Classify the exact effects and order from replacement admission,
         // never the draft that preceded that seam.
-        let admitted = match self.plan.clone().admit_with_kept(schemas, &kept) {
+        let admitted = match self.plan.clone().admit_with_kept(
+            schemas,
+            &kept,
+            crate::delete_cycle::AdmissionPolicy::Apply,
+        ) {
             Ok(plan) => plan,
             Err(error) => {
-                self.plan.add_replacement_errors(error);
+                match error {
+                    crate::plan::PlanAdmissionError::Replacement(error) => {
+                        self.plan.add_replacement_errors(error);
+                    }
+                    crate::plan::PlanAdmissionError::DeleteCycles(cycles) => {
+                        for error in cycles.into_plan_errors() {
+                            self.plan.add_error(error);
+                        }
+                    }
+                    crate::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+                        for error in cycles.into_plan_errors() {
+                            self.plan.add_error(error);
+                        }
+                    }
+                }
                 return Err(InputAdmissionFailure {
                     plan: Box::new(self.plan),
                 });

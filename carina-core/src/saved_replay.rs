@@ -96,7 +96,7 @@ impl SavedPlanReplay {
     pub fn admit(
         self,
         schemas: &SchemaRegistry,
-    ) -> Result<AdmittedSavedPlanReplay, crate::replacement::ReplacementAdmissionError> {
+    ) -> Result<AdmittedSavedPlanReplay, crate::plan::PlanAdmissionError> {
         Ok(AdmittedSavedPlanReplay {
             plan: self.plan.admit(schemas)?,
         })

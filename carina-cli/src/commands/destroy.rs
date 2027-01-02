@@ -25,7 +25,6 @@ use carina_core::executor::{
     ExecutionEvent, ExecutionObserver, FailureEventContext, FailureReport, FailureSink,
     MutationMark, ProgressCounter, classify_stalled_effects as classify_destroy_stall,
 };
-use carina_core::hint::ProjectCommand;
 use carina_core::plan::Plan;
 #[cfg(test)]
 use carina_core::plan::PlanError;
@@ -703,7 +702,9 @@ validated_config.provider_plan())
             return Err(render_plan_errors(color_mode, &errors, &base_dir.source_label()));
         }
         Err(carina_core::planning_state::DestroyPlanError::Graph(error)) => return Err(error.into()),
-        Err(carina_core::planning_state::DestroyPlanError::Admission(error)) => return Err(error.into()),
+        Err(carina_core::planning_state::DestroyPlanError::Admission(error)) => {
+            return Err(destroy_admission_error(error, &base_dir.source_label()));
+        }
         Err(error @ carina_core::planning_state::DestroyPlanError::IdentifierMismatch { .. }) => return Err(error.into()),
     };
     let planned = PlannedDeletes::of(&execution_plan);
@@ -730,26 +731,7 @@ validated_config.provider_plan())
         deletion_deps,
         &delete_depths,
         &resource_names,
-    )
-    .map_err(|error| {
-        AppError::Config(format!(
-            "{error}\n\
-             The recorded state and the current configuration together make these resources \
-             depend on each other, so destroy cannot decide which one to delete first. \
-             Nothing was deleted. This can happen after a failed apply. To continue, do one of:\n  \
-             - run `{apply}` until it succeeds, then run `{destroy}`\n  \
-             - restore the previous configuration, run `{apply}`, then run `{destroy}`\n  \
-             - if one of them uses another through an attribute in `ignore_changes`, \
-             take that attribute out of `ignore_changes`, run `{apply}`, then run `{destroy}`; \
-             this sets the configured value or replaces the resource\n\
-             If that `{apply}` reports no changes, the recorded dependencies stay as they are: \
-             change one attribute of any resource, run `{apply}`, then run `{destroy}`. \
-             This does not release a value held through `ignore_changes`: \
-             only taking that attribute out, or removing the use, does.",
-            apply = ProjectCommand::for_display_path("apply", base_dir.display()),
-            destroy = ProjectCommand::for_display_path("destroy", base_dir.display()),
-        ))
-    })?;
+    );
 
     if !execution_plan.plan().has_mutations()
         && removed_rows.is_empty()
@@ -816,7 +798,9 @@ validated_config.provider_plan())
         missing_retirements.clone(),
     )
     .validate(destroy_plan.effects())?;
-    let destroy_plan = destroy_plan.admit(ctx.schemas())?;
+    let destroy_plan = execution_plan
+        .admit_display_plan(destroy_plan, ctx.schemas())
+        .map_err(|error| destroy_admission_error(error, &base_dir.source_label()))?;
     let historical_display =
         collect_historical_display_attributes(&destroy_plan, &managed_current, &state_file)?;
 
@@ -1973,12 +1957,29 @@ fn finish_interrupted_destroy_outcomes(
     counts
 }
 
+fn destroy_admission_error(
+    error: carina_core::plan::PlanAdmissionError,
+    project_dir: &Path,
+) -> AppError {
+    match error {
+        carina_core::plan::PlanAdmissionError::DeleteCycles(cycles) => AppError::Config(
+            cycles
+                .display_destroy_with_project_dir(project_dir)
+                .to_string(),
+        ),
+        carina_core::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+            AppError::Config(cycles.to_string())
+        }
+        error @ carina_core::plan::PlanAdmissionError::Replacement(_) => error.into(),
+    }
+}
+
 fn topological_delete_order(
     delete_count: usize,
     deletion_deps: &HashMap<usize, BTreeSet<usize>>,
     depths: &[usize],
     names: &[String],
-) -> Result<Vec<usize>, String> {
+) -> Vec<usize> {
     let mut emitted = HashSet::new();
     let mut order = Vec::with_capacity(delete_count);
 
@@ -1997,18 +1998,13 @@ fn topological_delete_order(
                     .then_with(|| right.cmp(left))
             });
 
-        let Some(idx) = ready else {
-            return Err(format!(
-                "Circular dependency detected: {}",
-                cycle_path(delete_count, deletion_deps, names)
-            ));
-        };
+        let idx = ready.expect("DestroyPlan admission guarantees an acyclic delete graph");
 
         emitted.insert(idx);
         order.push(idx);
     }
 
-    Ok(order)
+    order
 }
 
 fn compute_delete_depths(
@@ -2055,52 +2051,6 @@ fn compute_delete_depth(
     visiting.remove(&idx);
     memo.insert(idx, depth);
     depth
-}
-
-fn cycle_path(
-    delete_count: usize,
-    deletion_deps: &HashMap<usize, BTreeSet<usize>>,
-    names: &[String],
-) -> String {
-    fn dfs(
-        idx: usize,
-        deletion_deps: &HashMap<usize, BTreeSet<usize>>,
-        visiting: &mut Vec<usize>,
-        visited: &mut HashSet<usize>,
-    ) -> Option<Vec<usize>> {
-        if let Some(pos) = visiting.iter().position(|node| *node == idx) {
-            let mut path = visiting[pos..].to_vec();
-            path.push(idx);
-            return Some(path);
-        }
-        if !visited.insert(idx) {
-            return None;
-        }
-        visiting.push(idx);
-        if let Some(deps) = deletion_deps.get(&idx) {
-            let mut sorted: Vec<_> = deps.iter().copied().collect();
-            sorted.sort_unstable();
-            for dep in sorted {
-                if let Some(path) = dfs(dep, deletion_deps, visiting, visited) {
-                    return Some(path);
-                }
-            }
-        }
-        visiting.pop();
-        None
-    }
-
-    let mut visited = HashSet::new();
-    for idx in 0..delete_count {
-        if let Some(path) = dfs(idx, deletion_deps, &mut Vec::new(), &mut visited) {
-            return path
-                .into_iter()
-                .map(|idx| names.get(idx).cloned().unwrap_or_else(|| idx.to_string()))
-                .collect::<Vec<_>>()
-                .join(" -> ");
-        }
-    }
-    "<unknown>".to_string()
 }
 
 pub(crate) struct FinalizeDestroyInput<'a> {
@@ -2968,17 +2918,6 @@ mod tests {
     }
 
     #[test]
-    fn topological_delete_order_reports_cycles() {
-        let deletion_deps = HashMap::from([(0, BTreeSet::from([1])), (1, BTreeSet::from([0]))]);
-        let depths = compute_delete_depths(2, &deletion_deps);
-        let names = vec!["a".to_string(), "b".to_string()];
-
-        let err = topological_delete_order(2, &deletion_deps, &depths, &names).unwrap_err();
-
-        assert_eq!(err, "Circular dependency detected: a -> b -> a");
-    }
-
-    #[test]
     fn topological_delete_order_uses_depth_tie_break_for_igw_nat_case() {
         let names = vec![
             "vpc".to_string(),
@@ -3000,8 +2939,7 @@ mod tests {
         ]);
         let depths = compute_delete_depths(names.len(), &deletion_deps);
 
-        let order = topological_delete_order(names.len(), &deletion_deps, &depths, &names)
-            .expect("fixture is acyclic");
+        let order = topological_delete_order(names.len(), &deletion_deps, &depths, &names);
 
         let route_pos = order.iter().position(|idx| names[*idx] == "route").unwrap();
         let nat_pos = order
@@ -4009,8 +3947,7 @@ mod tests {
             .iter()
             .map(|effect| effect.binding_address().unwrap().to_string())
             .collect::<Vec<_>>();
-        let order = topological_delete_order(effects.len(), deletion_deps, &depths, &names)
-            .expect("orphan dependency graph must be acyclic");
+        let order = topological_delete_order(effects.len(), deletion_deps, &depths, &names);
         assert_eq!(
             order
                 .into_iter()
