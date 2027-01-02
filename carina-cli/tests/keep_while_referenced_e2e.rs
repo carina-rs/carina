@@ -2248,3 +2248,1028 @@ fn saved_delete_cycle_stops_before_mutations() {
         assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
     }
 }
+
+// #5018: reject replacements that would newly leave a cycle of kept old objects.
+fn cycle_resource(binding: &str, name: &str, key: &str, comment: &str, ignored: &str) -> String {
+    let mut fields = String::new();
+    if !key.is_empty() {
+        fields += &format!("replacement_key = {key} ");
+    }
+    if !comment.is_empty() {
+        fields += &format!("comment = {comment} ");
+    }
+    if !ignored.is_empty() {
+        fields += &format!("directives {{ ignore_changes = [{ignored}] }}");
+    }
+    resource(binding, name, &fields)
+}
+
+fn kept_pair(key: &str, suffix: &str, ignored: bool) -> String {
+    cycle_resource(
+        "a",
+        &format!("a{suffix}"),
+        &format!("'{key}'"),
+        "d.identifier",
+        "",
+    ) + &cycle_resource(
+        "d",
+        &format!("d{suffix}"),
+        &format!("'{key}'"),
+        "'x'",
+        if ignored { "comment" } else { "" },
+    )
+}
+
+fn kept_ring(key: &str, suffix: &str, ignored: bool) -> String {
+    kept_pair(key, suffix, ignored).replace("comment = d.identifier", "comment = b.identifier")
+        + &cycle_resource(
+            "b",
+            &format!("b{suffix}"),
+            &format!("'{key}'"),
+            "d.identifier",
+            "",
+        )
+}
+
+fn create_only_d(name: &str, key: &str, ignored: bool) -> String {
+    cycle_resource(
+        "d",
+        name,
+        key,
+        "",
+        if ignored { "replacement_key" } else { "" },
+    )
+}
+
+fn updatable_d(name: &str, key: &str, ignored: bool) -> String {
+    cycle_resource(
+        "d",
+        name,
+        &format!("'{key}'"),
+        "'x'",
+        if ignored { "comment" } else { "" },
+    )
+}
+
+fn for_cycle(
+    key: &str,
+    suffix: &str,
+    ignored: bool,
+    a_comment: &str,
+    child_comment: &str,
+) -> String {
+    cycle_resource(
+        "a",
+        &format!("a{suffix}"),
+        &format!("'{key}'"),
+        a_comment,
+        "",
+    ) + &format!(
+        "let cs = for (i, k) in ['p', 'q'] {{\n\
+               mock.test.resource {{ name = \"c{suffix}-${{k}}\" replacement_key = '{key}'\n\
+                 comment = {child_comment}\n{}\
+               }}\n\
+             }}\n",
+        if ignored {
+            "directives { ignore_changes = [comment] }\n"
+        } else {
+            ""
+        },
+    )
+}
+
+const MOVE_A_TO_B: &str = "moved { from = mock.test.resource 'a' to = mock.test.resource 'b' }\n";
+const KEPT_CYCLE_ERROR: &str = "this change would leave old objects that Carina can never delete, because each of them must wait until another is deleted: ";
+const CURRENT_PAIR: &[(&str, &str)] = &[("current", "a"), ("current", "d")];
+const OLD_A_CURRENT_D: &[(&str, &str)] = &[("old", "a"), ("current", "d")];
+
+impl Scenario {
+    fn holder(&self, binding: &str, value: &str, ignored: bool) {
+        self.write(
+            &format!("{binding}.crn"),
+            cycle_resource(
+                binding,
+                binding,
+                "",
+                value,
+                if ignored { "comment" } else { "" },
+            ),
+        );
+    }
+
+    fn with_holder(self, binding: &str, source: &str) -> Self {
+        self.holder(binding, &format!("{source}.identifier"), true);
+        self.run(APPLY, 0);
+        self.holder(binding, "'x'", true);
+        self
+    }
+
+    fn kept_mutual(label: &str) -> Self {
+        Self::mutual(label, "replacement_key = 'k1'").with_holder("e", "a")
+    }
+
+    fn create_only_mutual(label: &str, both: bool) -> Self {
+        let d = |value| {
+            if both {
+                create_only_d("d", value, true)
+            } else {
+                cycle_resource("d", "d", "'k1'", value, "comment")
+            }
+        };
+        let s = Self::applied(
+            label,
+            &(cycle_resource("a", "a", "'k1'", "", "") + &d("a.identifier")),
+        );
+        s.apply_cycle(&(cycle_resource("a", "a1", "d.identifier", "", "") + &d("'x'")));
+        let s = s.with_holder("e", "a");
+        assert_eq!(
+            s.row("a")["deposed"].as_array().unwrap().len(),
+            1,
+            "{}",
+            s.label
+        );
+        s.edges_are("a", &["d"]);
+        s.edges_are("d", &["a"]);
+        s
+    }
+
+    fn cycle_config(&self, main: &str) {
+        self.write("readers.crn", "");
+        self.write("main.crn", main);
+    }
+
+    fn apply_cycle(&self, main: &str) {
+        self.cycle_config(main);
+        self.unchanged(PLAN, 0);
+        self.unchanged(SAVE, 0);
+        fs::remove_file(self.temp.path().join("f.plan")).unwrap();
+        self.run(APPLY, 0);
+    }
+
+    fn stopped_pair_delete_cycle(&self, main: &str) {
+        self.cycle_config(main);
+        let state = fs::read(self.temp.path().join(STATE)).unwrap();
+        for args in COMMANDS {
+            for text in self.stopped_delete_cycle(&[args], &[]) {
+                assert_two_member_delete_cycle(&text, "`mock.test.resource.a`");
+                assert!(!text.contains(KEPT_CYCLE_ERROR), "{text}");
+            }
+            assert_eq!(fs::read(self.temp.path().join(STATE)).unwrap(), state);
+            assert!(!self.temp.path().join("f.plan").exists());
+        }
+    }
+
+    // members[0] is the cycle member kept by the named external reader.
+    fn stopped_kept_cycle(
+        &self,
+        members: &[(&str, &str)],
+        reader: &str,
+        attribute: Option<&str>,
+    ) -> String {
+        let labels: Vec<_> = members
+            .iter()
+            .map(|(generation, identity)| {
+                format!("the {generation} object of `mock.test.resource.{identity}`")
+            })
+            .collect();
+        let reason = if let Some(attribute) = attribute {
+            format!(
+                "`mock.test.resource.{reader}` still uses it through \"{attribute}\" (in ignore_changes)"
+            )
+        } else {
+            format!(
+                "the create of `mock.test.resource.{reader}` is unfinished and may still use it"
+            )
+        };
+        let project = self.temp.path().to_str().unwrap();
+        let apply = carina_core::hint::ProjectCommand::new("apply", self.temp.path()).to_string();
+        let guidance = format!(
+            "\nThe {} would be kept, because {reason}.\n\
+             To continue, put the previous definitions back, do one of these in a separate `{apply}`, and then make this change again:\n  \
+             - if one of them uses another through an attribute in `ignore_changes`: take that attribute out of `ignore_changes`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value.\n  \
+             - change one of them so that it no longer uses the other.\n  \
+             - make each resource named above as still using one of them stop using it: take the attribute out of its `ignore_changes`, or let its unfinished create finish.\n\
+             Doing both in one `{apply}` does not help, because the old objects keep the values they have.\n\
+             If this error, or another one about objects that wait for each other, comes up after one of these, do another as well.",
+            labels[0].strip_prefix("the ").unwrap(),
+        );
+        let state = fs::read(self.temp.path().join(STATE)).unwrap();
+        let mut error = String::new();
+        for args in COMMANDS {
+            // Exercise project-scoped command rendering as well as PLAN/SAVE/APPLY.
+            let mut args = args.to_vec();
+            args[1] = project;
+            assert!(!self.temp.path().join("f.plan").exists(), "{}", self.label);
+            let text = self.unchanged(&args, 1);
+            assert_eq!(
+                fs::read(self.temp.path().join(STATE)).unwrap(),
+                state,
+                "{}: {args:?}",
+                self.label
+            );
+            assert!(
+                !self.temp.path().join("f.plan").exists(),
+                "{}: {args:?}\n{text}",
+                self.label
+            );
+            assert_eq!(
+                text.matches(KEPT_CYCLE_ERROR).count(),
+                1,
+                "{}: {args:?}\n{text}",
+                self.label
+            );
+            assert!(
+                (0..labels.len()).any(|offset| {
+                    let path = (0..=labels.len())
+                        .map(|index| labels[(offset + index) % labels.len()].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    let expected = format!("{KEPT_CYCLE_ERROR}{path}.{guidance}");
+                    text.contains(&expected)
+                }),
+                "{}: {args:?}: wrong cycle or guidance\n{text}",
+                self.label
+            );
+            let kept_lines: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("would be kept"))
+                .collect();
+            assert_eq!(kept_lines.len(), 1, "{text}");
+            assert!(kept_lines[0].contains(&reason), "{text}");
+            if reader == "f" {
+                assert!(!kept_lines[0].contains("`mock.test.resource.e`"), "{text}");
+            }
+            assert!(
+                !text.contains("these resources cannot be deleted,"),
+                "{text}"
+            );
+            let start = text.find(KEPT_CYCLE_ERROR).unwrap();
+            let end = text.find(&guidance).unwrap() + guidance.len();
+            error = text[start..end].replace(project, "<project>");
+        }
+        error
+    }
+
+    fn object_ids(&self, identities: &[&str]) -> Vec<String> {
+        identities
+            .iter()
+            .flat_map(|identity| {
+                let row = self.row(identity);
+                std::iter::once(row["current"]["identifier"].as_str().unwrap().to_owned())
+                    .chain(
+                        row["deposed"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|old| old["identifier"].as_str().unwrap().to_owned()),
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn objects_gone(&self, identifiers: &[String]) {
+        let mock = self.json(MOCK);
+        for identifier in identifiers {
+            assert!(
+                mock["states"].get(identifier).is_none(),
+                "{}: real object {identifier} remains",
+                self.label
+            );
+        }
+    }
+
+    fn no_old_rows(&self) {
+        assert!(
+            self.rows()
+                .iter()
+                .all(|row| row["deposed"].as_array().is_none_or(Vec::is_empty)),
+            "{}: {}",
+            self.label,
+            self.json(STATE)
+        );
+    }
+
+    fn finished_cycle(&self, retired: &[String], expected: &[(&str, &str)]) {
+        self.objects_gone(retired);
+        self.no_old_rows();
+        assert_eq!(self.rows().len(), expected.len(), "{}", self.label);
+        assert_eq!(
+            self.json(MOCK)["states"].as_object().unwrap().len(),
+            expected.len(),
+            "{}",
+            self.label
+        );
+        for (identity, name) in expected {
+            assert_eq!(
+                self.actual(identity)["name"],
+                *name,
+                "{}: {identity}",
+                self.label
+            );
+        }
+        self.no_changes();
+    }
+
+    fn legacy_kept_cycle(label: &str) -> Self {
+        let s = Self::kept_mutual(label);
+        let old_d = s.row("d");
+        // Replacing only a and creating an unrelated d2 is allowed. Convert that
+        // normal run's d2 into d's current object to model a pre-#5018 state.
+        // All real objects and a's old generation come from the normal apply.
+        s.apply_cycle(
+            &(cycle_resource("a", "a2", "'k2'", "next_d.identifier", "")
+                + &updatable_d("d", "k1", true)
+                + &cycle_resource("next_d", "d2", "'k2'", "'x'", "comment")),
+        );
+        let next_d = s.row("next_d");
+        let mut state = s.json(STATE);
+        let rows = state["resources"].as_array_mut().unwrap();
+        rows.retain(|row| row["identity"] != "next_d");
+        let d = rows.iter_mut().find(|row| row["identity"] == "d").unwrap();
+        d["current"] = next_d["current"].clone();
+        d["dependency_bindings"] = next_d["dependency_bindings"].clone();
+        d["deposed"] = json!([{
+            "key": "legacy-d",
+            "identifier": old_d["current"]["identifier"],
+            "attributes": old_d["current"]["attributes"],
+            "dependency_bindings": old_d["dependency_bindings"],
+        }]);
+        let a = rows.iter_mut().find(|row| row["identity"] == "a").unwrap();
+        for edge in a["dependency_bindings"].as_array_mut().unwrap() {
+            assert_eq!(edge["identity"], "next_d");
+            edge["identity"] = json!("d");
+        }
+        s.write(STATE, serde_json::to_vec_pretty(&state).unwrap());
+        s.cycle_config(&kept_pair("k2", "2", true));
+        for identity in ["a", "d"] {
+            assert_eq!(
+                s.row(identity)["deposed"].as_array().unwrap().len(),
+                1,
+                "{}",
+                s.label
+            );
+        }
+        s
+    }
+
+    fn legacy_objects_are(&self, old_a: &Value, old_d: &Value) {
+        for (identity, old) in [("a", old_a), ("d", old_d)] {
+            assert_eq!(self.row(identity)["deposed"], *old, "{}", self.label);
+            for object in old.as_array().unwrap() {
+                assert_eq!(
+                    self.json(MOCK)["states"][object["identifier"].as_str().unwrap()],
+                    object["attributes"],
+                    "{}",
+                    self.label
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn kept_delete_cycle_pair_stops_and_separate_ways_out_finish() {
+    // 50, 54, c50/i: each recovery starts from the state left by a rejected change.
+    for way in ["unignore", "remove_use", "release_reader"] {
+        let s = Scenario::kept_mutual(&format!("50/{way}"));
+        let retired = s.object_ids(&["a", "d"]);
+        let next = kept_pair("k2", "2", true);
+        s.cycle_config(&next);
+        s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+        if way == "release_reader" {
+            s.holder("e", "'x'", false);
+            s.apply_cycle(&kept_pair("k1", "", true));
+            s.stopped_pair_delete_cycle(&next);
+        }
+        let fix = if way == "remove_use" {
+            kept_pair("k1", "", true).replace("comment = d.identifier", "comment = 'y'")
+        } else {
+            kept_pair("k1", "", false)
+        };
+        s.apply_cycle(&fix);
+        s.apply_cycle(&next);
+        if way != "release_reader" {
+            s.holder("e", "'x'", false);
+            s.apply_cycle(&next);
+        }
+        s.finished_cycle(&retired, &[("a", "a2"), ("d", "d2"), ("e", "e")]);
+    }
+}
+
+#[test]
+fn kept_delete_cycle_unignoring_during_replacement_still_stops() {
+    // c50/ii: changing the new d does not change the old d's ignored value.
+    let s = Scenario::kept_mutual("50/unignore at once");
+    s.cycle_config(&kept_pair("k2", "2", false));
+    s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+}
+
+#[test]
+fn kept_delete_cycle_ring_stops_and_separate_ways_out_finish() {
+    for unignore in [true, false] {
+        let s = Scenario::ring(&format!("81/unignore={unignore}"), "replacement_key = 'k1'")
+            .with_holder("e", "a");
+        let retired = s.object_ids(&["a", "b", "d"]);
+        let next = kept_ring("k2", "2", true);
+        s.cycle_config(&next);
+        s.stopped_kept_cycle(
+            &[("current", "a"), ("current", "d"), ("current", "b")],
+            "e",
+            Some("comment"),
+        );
+        let fix = if unignore {
+            kept_ring("k1", "", false)
+        } else {
+            kept_ring("k1", "", true).replace("comment = b.identifier", "comment = 'y'")
+        };
+        s.apply_cycle(&fix);
+        s.apply_cycle(&next);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&next);
+        s.finished_cycle(
+            &retired,
+            &[("a", "a2"), ("b", "b2"), ("d", "d2"), ("e", "e")],
+        );
+    }
+}
+
+#[test]
+fn kept_delete_cycle_replacing_only_part_of_ring_is_allowed() {
+    let s = Scenario::ring("81c", "replacement_key = 'k1'").with_holder("e", "a");
+    let retired = s.object_ids(&["a", "b"]);
+    let next = cycle_resource("a", "a2", "'k2'", "b.identifier", "")
+        + &cycle_resource("b", "b2", "'k2'", "d.identifier", "")
+        + &updatable_d("d", "k1", true);
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.apply_cycle(&next.replace("directives { ignore_changes = [comment] }", ""));
+    s.finished_cycle(
+        &retired,
+        &[("a", "a2"), ("b", "b2"), ("d", "d"), ("e", "e")],
+    );
+}
+
+#[test]
+fn kept_delete_cycle_create_only_ignored_input_stops_and_ways_out_finish() {
+    for unignore in [true, false] {
+        let s = Scenario::applied(
+            &format!("82/unignore={unignore}"),
+            &(cycle_resource("a", "a", "'k1'", "", "") + &create_only_d("d", "a.identifier", true)),
+        );
+        s.apply_cycle(
+            &(cycle_resource("a", "a", "'k1'", "d.identifier", "")
+                + &create_only_d("d", "'x'", true)),
+        );
+        let s = s.with_holder("e", "a");
+        let mut retired = s.object_ids(&["a", "d"]);
+        let a2 = cycle_resource("a", "a2", "'k2'", "d.identifier", "");
+        s.cycle_config(&(a2.clone() + &create_only_d("d2", "'z'", false)));
+        s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+        let final_d = if unignore {
+            s.apply_cycle(
+                &(cycle_resource("a", "a", "'k1'", "d.identifier", "")
+                    + &create_only_d("d2", "'x'", false)),
+            );
+            retired.extend(s.object_ids(&["d"]));
+            "d3"
+        } else {
+            s.apply_cycle(
+                &(cycle_resource("a", "a", "'k1'", "'y'", "") + &create_only_d("d", "'x'", true)),
+            );
+            "d2"
+        };
+        let next = a2 + &create_only_d(final_d, "'z'", false);
+        s.apply_cycle(&next);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&next);
+        s.finished_cycle(&retired, &[("a", "a2"), ("d", final_d), ("e", "e")]);
+    }
+}
+
+#[test]
+fn kept_delete_cycle_both_create_only_need_reader_release_after_way_two() {
+    // 92, 92b, 96: way two replaces a, so e still holds the earlier a's use of d.
+    let s = Scenario::create_only_mutual("92/96", true);
+    let mut retired = s.object_ids(&["a", "d"]);
+    let d = create_only_d("d", "'x'", true);
+    let d2 = create_only_d("d2", "'x'", false);
+    s.cycle_config(&(cycle_resource("a", "a2", "d.identifier", "", "") + &d2));
+    s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+    let cut = cycle_resource("a", "a2", "'y'", "", "");
+    s.apply_cycle(&(cut.clone() + &d));
+    retired.extend(s.object_ids(&["a"]));
+    s.cycle_config(&(cut.clone() + &d2));
+    s.stopped_kept_cycle(OLD_A_CURRENT_D, "e", Some("comment"));
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&(cut + &d));
+    s.apply_cycle(&(cycle_resource("a", "a3", "d.identifier", "", "") + &d2));
+    s.finished_cycle(&retired, &[("a", "a3"), ("d", "d2"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_both_create_only_need_both_ways_after_reader_release() {
+    // 92a2, 96c: after e is released the same change gets the #5013 error.
+    let s = Scenario::create_only_mutual("92/96c", true);
+    let mut retired = s.object_ids(&["a", "d"]);
+    let d = create_only_d("d", "'x'", true);
+    let next =
+        cycle_resource("a", "a2", "d.identifier", "", "") + &create_only_d("d2", "'x'", false);
+    s.cycle_config(&next);
+    s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&(cycle_resource("a", "a1", "d.identifier", "", "") + &d));
+    s.stopped_pair_delete_cycle(&next);
+    s.apply_cycle(&(cycle_resource("a", "a2", "'y'", "", "") + &d));
+    retired.extend(s.object_ids(&["a"]));
+    s.apply_cycle(
+        &(cycle_resource("a", "a3", "d.identifier", "", "") + &create_only_d("d2", "'x'", false)),
+    );
+    s.finished_cycle(&retired, &[("a", "a3"), ("d", "d2"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_create_only_a_way_one_finishes() {
+    let s = Scenario::create_only_mutual("93a", false);
+    let retired = s.object_ids(&["a", "d"]);
+    s.apply_cycle(
+        &(cycle_resource("a", "a1", "d.identifier", "", "") + &updatable_d("d", "k1", false)),
+    );
+    let next = cycle_resource("a", "a2", "d.identifier", "", "") + &updatable_d("d2", "k2", true);
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.finished_cycle(&retired, &[("a", "a2"), ("d", "d2"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_create_only_a_way_two_needs_another_step() {
+    for release_e in [true, false] {
+        let s = Scenario::create_only_mutual(&format!("93/97/release_e={release_e}"), false);
+        let mut retired = s.object_ids(&["a", "d"]);
+        s.cycle_config(
+            &(cycle_resource("a", "a2", "d.identifier", "", "") + &updatable_d("d2", "k2", true)),
+        );
+        s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+        let cut = cycle_resource("a", "a2", "'y'", "", "");
+        s.apply_cycle(&(cut.clone() + &updatable_d("d", "k1", true)));
+        retired.extend(s.object_ids(&["a"]));
+        let next =
+            cycle_resource("a", "a3", "d.identifier", "", "") + &updatable_d("d2", "k2", true);
+        s.cycle_config(&next);
+        s.stopped_kept_cycle(OLD_A_CURRENT_D, "e", Some("comment"));
+        if release_e {
+            s.holder("e", "'x'", false);
+            s.apply_cycle(&(cut + &updatable_d("d", "k1", true)));
+        } else {
+            s.apply_cycle(&(cut + &updatable_d("d", "k1", false)));
+        }
+        s.apply_cycle(&next);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&next);
+        s.finished_cycle(&retired, &[("a", "a3"), ("d", "d2"), ("e", "e")]);
+    }
+}
+
+#[test]
+fn kept_delete_cycle_old_only_pair_allows_unrelated_changes() {
+    for change in ["unchanged", "create", "replace_pair", "replace_a"] {
+        let s = Scenario::legacy_kept_cycle(&format!("90b/90c/{change}"));
+        let (old_a, old_d) = (s.row("a")["deposed"].clone(), s.row("d")["deposed"].clone());
+        let pair = kept_pair("k2", "2", true);
+        match change {
+            "unchanged" => {
+                for args in COMMANDS {
+                    s.unchanged(args, 0);
+                }
+                assert!(s.temp.path().join("f.plan").exists());
+            }
+            "create" => {
+                s.apply_cycle(&(pair + &producer("z")));
+                assert_eq!(s.actual("z")["name"], "z");
+            }
+            "replace_pair" => {
+                s.apply_cycle(
+                    &(pair.clone()
+                        + &cycle_resource("p", "p", "'k1'", "", "")
+                        + &cycle_resource("q", "q", "'k1'", "p.identifier", "")),
+                );
+                let retired = s.object_ids(&["p", "q"]);
+                s.apply_cycle(
+                    &(pair
+                        + &cycle_resource("p", "p2", "'k2'", "", "")
+                        + &cycle_resource("q", "q2", "'k2'", "p.identifier", "")),
+                );
+                s.objects_gone(&retired);
+                for identity in ["p", "q"] {
+                    assert!(
+                        s.row(identity)["deposed"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                    );
+                    assert_eq!(s.actual(identity)["name"], format!("{identity}2"));
+                }
+            }
+            "replace_a" => {
+                let retired = vec![
+                    s.row("a")["current"]["identifier"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ];
+                s.apply_cycle(
+                    &(cycle_resource("a", "a3", "'k3'", "d.identifier", "")
+                        + &updatable_d("d2", "k2", true)),
+                );
+                s.objects_gone(&retired);
+                assert_eq!(s.actual("a")["name"], "a3");
+            }
+            _ => unreachable!(),
+        }
+        s.legacy_objects_are(&old_a, &old_d);
+        let extra = match change {
+            "create" => 1,
+            "replace_pair" => 2,
+            _ => 0,
+        };
+        assert_eq!(s.rows().len(), 3 + extra);
+        assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 5 + extra);
+        let text = s.unchanged(PLAN, 0);
+        assert!(
+            text.contains("Plan: 0 to add, 0 to change, 0 to destroy."),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn kept_delete_cycle_new_member_of_legacy_pair_names_its_own_reader() {
+    for cut_a in [true, false] {
+        let s =
+            Scenario::legacy_kept_cycle(&format!("90/90a/94a/cut_a={cut_a}")).with_holder("f", "a");
+        let (old_a, old_d) = (s.row("a")["deposed"].clone(), s.row("d")["deposed"].clone());
+        let intermediate = vec![
+            s.row("a")["current"]["identifier"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ];
+        let next =
+            cycle_resource("a", "a3", "'k3'", "d.identifier", "") + &updatable_d("d2", "k2", true);
+        s.cycle_config(&next);
+        s.stopped_kept_cycle(&[("current", "a"), ("old", "d")], "f", Some("comment"));
+        if cut_a {
+            s.apply_cycle(
+                &(cycle_resource("a", "a2", "'k2'", "'y'", "") + &updatable_d("d2", "k2", true)),
+            );
+        } else {
+            s.holder("f", "'x'", false);
+            s.apply_cycle(&kept_pair("k2", "2", true));
+        }
+        s.apply_cycle(&next);
+        s.holder("f", "'x'", false);
+        s.apply_cycle(&next);
+        s.objects_gone(&intermediate);
+        // 90a/94a retain the pre-existing pair; no additional old a may remain.
+        s.legacy_objects_are(&old_a, &old_d);
+        assert_eq!(s.json(MOCK)["states"].as_object().unwrap().len(), 6);
+        let text = s.unchanged(PLAN, 0);
+        assert!(
+            text.contains("Plan: 0 to add, 0 to change, 0 to destroy."),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn kept_delete_cycle_moves_stop_and_separate_ways_out_finish() {
+    let mut errors = std::collections::BTreeMap::new();
+    for (move_first, unignore) in [(false, true), (false, false), (true, true), (true, false)] {
+        let s = Scenario::kept_mutual(&format!(
+            "86/98/move_first={move_first}/unignore={unignore}"
+        ));
+        let retired = s.object_ids(&["a", "d"]);
+        let moved = |key, suffix, ignored| {
+            kept_pair(key, suffix, ignored).replacen("let a =", "let b =", 1)
+        };
+        if move_first {
+            s.apply_cycle(&(moved("k1", "", true) + MOVE_A_TO_B));
+            s.edges_are("e", &["b"]);
+        }
+        let next = moved("k2", "2", true) + if move_first { "" } else { MOVE_A_TO_B };
+        s.cycle_config(&next);
+        let error =
+            s.stopped_kept_cycle(&[("current", "b"), ("current", "d")], "e", Some("comment"));
+        if let Some(expected) = errors.insert(unignore, error.clone()) {
+            assert_eq!(error, expected);
+        }
+        let fix = if move_first {
+            moved("k1", "", !unignore)
+        } else {
+            kept_pair("k1", "", !unignore)
+        };
+        let fix = if unignore {
+            fix
+        } else {
+            fix.replace("comment = d.identifier", "comment = 'y'")
+        };
+        s.apply_cycle(&fix);
+        s.apply_cycle(&next);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&moved("k2", "2", true));
+        s.finished_cycle(&retired, &[("b", "a2"), ("d", "d2"), ("e", "e")]);
+    }
+}
+
+#[test]
+fn kept_delete_cycle_moves_old_a_and_newly_replaced_d_stop() {
+    let mut errors = Vec::new();
+    for move_first in [false, true] {
+        let s = Scenario::kept_mutual(&format!("88/move_first={move_first}"));
+        let retired = s.object_ids(&["a", "d"]);
+        let a2 = cycle_resource("a", "a2", "'k2'", "d.identifier", "");
+        s.apply_cycle(&(a2.clone() + &updatable_d("d", "k1", true)));
+        assert_eq!(s.row("a")["deposed"].as_array().unwrap().len(), 1);
+        if move_first {
+            s.apply_cycle(
+                &(a2.replacen("let a =", "let b =", 1)
+                    + &updatable_d("d", "k1", true)
+                    + MOVE_A_TO_B),
+            );
+            s.edges_are("e", &["b"]);
+        }
+        let moved = kept_pair("k2", "2", true).replacen("let a =", "let b =", 1);
+        let next = moved.clone() + if move_first { "" } else { MOVE_A_TO_B };
+        s.cycle_config(&next);
+        errors.push(s.stopped_kept_cycle(&[("old", "b"), ("current", "d")], "e", Some("comment")));
+        // Way one runs separately, under the old name when the move was rejected.
+        let fix = a2 + &updatable_d("d", "k1", false);
+        s.apply_cycle(&if move_first {
+            fix.replacen("let a =", "let b =", 1)
+        } else {
+            fix
+        });
+        s.apply_cycle(&next);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&moved);
+        s.finished_cycle(&retired, &[("b", "a2"), ("d", "d2"), ("e", "e")]);
+    }
+    assert_eq!(errors[0], errors[1]);
+}
+
+#[test]
+fn kept_delete_cycle_moves_only_a_replaced_is_allowed() {
+    for move_first in [false, true] {
+        let s = Scenario::kept_mutual(&format!("86/control/move_first={move_first}"));
+        let retired = s.object_ids(&["a"]);
+        if move_first {
+            s.apply_cycle(
+                &(kept_pair("k1", "", true).replacen("let a =", "let b =", 1) + MOVE_A_TO_B),
+            );
+        }
+        let moved =
+            cycle_resource("b", "a2", "'k2'", "d.identifier", "") + &updatable_d("d", "k1", true);
+        let old_a = s.actual(if move_first { "b" } else { "a" });
+        s.apply_cycle(&(moved.clone() + if move_first { "" } else { MOVE_A_TO_B }));
+        for reader in ["d", "e"] {
+            assert_eq!(s.actual(reader)["comment"], old_a["identifier"]);
+        }
+        assert_eq!(s.row("b")["deposed"].as_array().unwrap().len(), 1);
+        s.holder("e", "'x'", false);
+        s.apply_cycle(&moved.replace("directives { ignore_changes = [comment] }", ""));
+        s.finished_cycle(&retired, &[("b", "a2"), ("d", "d"), ("e", "e")]);
+    }
+}
+
+#[test]
+fn kept_delete_cycle_moves_unkept_deletes_keep_their_order() {
+    let s = Scenario::mutual("86/unkept/#5019", "replacement_key = 'k1'");
+    let retired = s.object_ids(&["a", "d"]);
+    s.apply_cycle(&(kept_pair("k2", "2", true).replacen("let a =", "let b =", 1) + MOVE_A_TO_B));
+    // Pin today's order until #5019 is fixed, so kept-delete projection does not alter it.
+    assert_eq!(
+        s.mutations(),
+        [
+            "create test.resource.d",
+            "delete test.resource.b",
+            "create test.resource.b",
+            "delete test.resource.d",
+        ]
+    );
+    s.finished_cycle(&retired, &[("b", "a2"), ("d", "d2")]);
+}
+
+#[test]
+fn kept_delete_cycle_only_a_replaced_is_allowed() {
+    let s = Scenario::kept_mutual("06d/c50/iii");
+    let retired = s.object_ids(&["a"]);
+    let next =
+        cycle_resource("a", "a2", "'k2'", "d.identifier", "") + &updatable_d("d", "k1", true);
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.apply_cycle(&next.replace("directives { ignore_changes = [comment] }", ""));
+    s.finished_cycle(&retired, &[("a", "a2"), ("d", "d"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_removed_member_is_not_counted() {
+    let s = Scenario::kept_mutual("95");
+    let (a, retired) = (s.actual("a"), s.object_ids(&["d"]));
+    let a_identifier = s.row("a")["current"]["identifier"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d2 = updatable_d("d2", "k2", true);
+    s.apply_cycle(&("removed { from = mock.test.resource 'a' }\n".to_owned() + &d2));
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&d2);
+    s.objects_gone(&retired);
+    s.no_old_rows();
+    assert!(s.rows().iter().all(|row| row["identity"] != "a"));
+    assert_eq!(s.rows().len(), 2);
+    assert_eq!(s.actual("d")["name"], "d2");
+    let mock = s.json(MOCK);
+    assert_eq!(mock["states"].as_object().unwrap().len(), 3);
+    assert_eq!(mock["states"][&a_identifier], a);
+    s.no_changes();
+}
+
+#[test]
+fn kept_delete_cycle_depends_on_without_value_use_is_allowed() {
+    for drop_depends_on in [false, true] {
+        let s = Scenario::applied(
+            &format!("91/drop_depends_on={drop_depends_on}"),
+            &(cycle_resource("a", "a", "'k1'", "", "")
+                + &cycle_resource("d", "d", "'k1'", "a.identifier", "comment")),
+        )
+        .with_holder("e", "a")
+        .with_holder("f", "d");
+        let pair = |key, suffix, depends_on| {
+            let a = cycle_resource("a", &format!("a{suffix}"), &format!("'{key}'"), "", "");
+            (if depends_on {
+                a.replace(" }\n", " directives { depends_on = [d] } }\n")
+            } else {
+                a
+            }) + &updatable_d(&format!("d{suffix}"), key, true)
+        };
+        s.apply_cycle(&pair("k1", "", true));
+        for (identity, edges) in [
+            ("a", &[][..]),
+            ("d", &["a"][..]),
+            ("e", &["a"][..]),
+            ("f", &["d"][..]),
+        ] {
+            s.edges_are(identity, edges);
+        }
+        assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
+        let retired = s.object_ids(&["a", "d"]);
+        let next = pair("k2", "2", !drop_depends_on);
+        s.apply_cycle(&next);
+        for identity in ["a", "d"] {
+            assert_eq!(s.row(identity)["deposed"].as_array().unwrap().len(), 1);
+        }
+        s.holder("e", "'x'", false);
+        s.holder("f", "'x'", false);
+        s.apply_cycle(&next);
+        s.finished_cycle(
+            &retired,
+            &[("a", "a2"), ("d", "d2"), ("e", "e"), ("f", "f")],
+        );
+    }
+}
+
+#[test]
+fn kept_delete_cycle_recorded_value_use_also_in_depends_on_still_stops() {
+    for drop_depends_on in [false, true] {
+        let s = Scenario::kept_mutual(&format!("91/value/drop_depends_on={drop_depends_on}"));
+        let pair = |key, suffix| {
+            kept_pair(key, suffix, true).replace(
+                "comment = d.identifier",
+                "comment = d.identifier directives { depends_on = [d] }",
+            )
+        };
+        s.apply_cycle(&pair("k1", ""));
+        s.edges_are("a", &["d"]);
+        assert_eq!(s.row("a")["directives"]["depends_on"][0]["identity"], "d");
+        s.cycle_config(&if drop_depends_on {
+            kept_pair("k2", "2", true)
+        } else {
+            pair("k2", "2")
+        });
+        s.stopped_kept_cycle(CURRENT_PAIR, "e", Some("comment"));
+    }
+}
+
+#[test]
+fn kept_delete_cycle_for_child_stops_and_unignoring_first_finishes() {
+    let s = Scenario::applied("85", &for_cycle("k1", "", true, "", "a.identifier"));
+    s.apply_cycle(&for_cycle("k1", "", true, "cs[0].identifier", "'x'"));
+    let s = s.with_holder("e", "a");
+    let retired = s.object_ids(&["a", "cs[0]", "cs[1]"]);
+    let next = for_cycle("k2", "2", true, "cs[0].identifier", "'x'");
+    s.cycle_config(&next);
+    s.stopped_kept_cycle(
+        &[("current", "a"), ("current", "cs[0]")],
+        "e",
+        Some("comment"),
+    );
+    s.apply_cycle(&for_cycle("k1", "", false, "cs[0].identifier", "'x'"));
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.finished_cycle(
+        &retired,
+        &[
+            ("a", "a2"),
+            ("cs[0]", "c2-p"),
+            ("cs[1]", "c2-q"),
+            ("e", "e"),
+        ],
+    );
+}
+
+#[test]
+fn kept_delete_cycle_unfinished_reader_stops_before_resume() {
+    let s = Scenario::mutual("84", "replacement_key = 'k1'");
+    s.holder("e", "a.identifier", false);
+    let text = s.run_env(APPLY, &[("CARINA_MOCK_CREATE_MODE", "pending")], 1);
+    assert!(
+        text.contains("unfinished create recorded in state"),
+        "{text}"
+    );
+    assert_eq!(s.row("e")["current"]["kind"], "create_in_flight");
+    s.cycle_config(&kept_pair("k2", "2", true));
+    s.stopped_kept_cycle(CURRENT_PAIR, "e", None);
+}
+
+#[test]
+fn kept_delete_cycle_half_applied_reverse_stops_until_finished() {
+    let s = Scenario::applied(
+        "87",
+        &(cycle_resource("y", "y", "'k1'", "", "")
+            + &cycle_resource("n", "n", "'k1'", "y.identifier", "")),
+    )
+    .with_holder("e", "y");
+    let retired = s.object_ids(&["y", "n"]);
+    let reversed = cycle_resource("y", "y", "'k1'", "n.identifier", "")
+        + &cycle_resource("n", "n", "'k1'", "", "");
+    s.cycle_config(&reversed);
+    let text = s.run_env(
+        APPLY,
+        &[("CARINA_MOCK_UPDATE_FAIL_FOR", "test.resource.n")],
+        1,
+    );
+    assert!(
+        text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested"),
+        "{text}"
+    );
+    s.edges_are("y", &["n"]);
+    s.edges_are("n", &["y"]);
+    let next = cycle_resource("y", "y2", "'k2'", "n.identifier", "")
+        + &cycle_resource("n", "n2", "'k2'", "", "");
+    s.cycle_config(&next);
+    s.stopped_kept_cycle(&[("current", "y"), ("current", "n")], "e", Some("comment"));
+    s.apply_cycle(&reversed);
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.finished_cycle(&retired, &[("y", "y2"), ("n", "n2"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_old_a_and_newly_replaced_d_stop() {
+    let s = Scenario::kept_mutual("88");
+    let retired = s.object_ids(&["a", "d"]);
+    let a2 = cycle_resource("a", "a2", "'k2'", "d.identifier", "");
+    s.apply_cycle(&(a2.clone() + &updatable_d("d", "k1", true)));
+    let next = kept_pair("k2", "2", true);
+    s.cycle_config(&next);
+    s.stopped_kept_cycle(OLD_A_CURRENT_D, "e", Some("comment"));
+    s.apply_cycle(&(a2 + &updatable_d("d", "k1", false)));
+    s.apply_cycle(&next);
+    s.holder("e", "'x'", false);
+    s.apply_cycle(&next);
+    s.finished_cycle(&retired, &[("a", "a2"), ("d", "d2"), ("e", "e")]);
+}
+
+#[test]
+fn kept_delete_cycle_address_only_wait_still_stops() {
+    let s = Scenario::applied(
+        "89",
+        &(cycle_resource("d", "d", "'k1'", "", "")
+            + &cycle_resource("a", "a", "'k1'", "d.identifier", "")),
+    )
+    .with_holder("e", "a");
+    let a2 = cycle_resource("a", "a2", "'k2'", "", "");
+    s.apply_cycle(&(a2.clone() + &cycle_resource("d", "d", "'k1'", "", "")));
+    s.apply_cycle(&(a2.clone() + &cycle_resource("d", "d", "'k1'", "a.identifier", "")));
+    assert_eq!(s.actual("d")["comment"], s.actual("a")["identifier"]);
+    assert_ne!(
+        s.actual("d")["comment"],
+        s.row("a")["deposed"][0]["attributes"]["identifier"]
+    );
+    s.cycle_config(&(a2 + &cycle_resource("d", "d2", "'k2'", "a.identifier", "")));
+    s.stopped_kept_cycle(OLD_A_CURRENT_D, "e", Some("comment"));
+}

@@ -8,6 +8,7 @@ use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
 use crate::effect::{Effect, EffectGeneration};
 use crate::executor::dependency_cycle_components;
 use crate::hint::ProjectCommand;
+use crate::live_readers::{KeptObject, LiveReader, LiveReaderUsage};
 use crate::non_empty::NonEmptyVec;
 use crate::plan::{PlanError, PlanErrorKind, state_block_address};
 use crate::resource::{PlanValueKind, ResourceId};
@@ -30,6 +31,14 @@ pub struct DeleteCycleMember {
 }
 
 impl DeleteCycleMember {
+    fn generation_word(&self) -> &'static str {
+        if self.generation.is_current() {
+            "current"
+        } else {
+            "old"
+        }
+    }
+
     pub(crate) fn from_effect<S, V: PlanValueKind>(effect: &Effect<S, V>) -> Option<Self> {
         let Effect::Delete { id, generation, .. } = effect else {
             return None;
@@ -188,6 +197,163 @@ impl DeleteCycles {
     }
 }
 
+/// A kept delete component that this plan would newly make irreleasable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptDeleteCycle {
+    members: NonEmptyVec<DeleteCycleMember>,
+    kept: Vec<(DeleteCycleMember, Vec<LiveReader>)>,
+}
+
+impl KeptDeleteCycle {
+    pub(crate) fn fmt_apply(&self, f: &mut fmt::Formatter<'_>, project_dir: &Path) -> fmt::Result {
+        let apply = ProjectCommand::new("apply", project_dir);
+        f.write_str("this change would leave old objects that Carina can never delete, because each of them must wait until another is deleted: ")?;
+        for (index, member) in self.members.iter().enumerate() {
+            if index > 0 {
+                f.write_str(" -> ")?;
+            }
+            write!(
+                f,
+                "the {} object of `{}`",
+                member.generation_word(),
+                member.resource_id,
+            )?;
+        }
+        f.write_str(".")?;
+        for (member, readers) in &self.kept {
+            write!(
+                f,
+                "\nThe {} object of `{}` would be kept, because {}.",
+                member.generation_word(),
+                member.resource_id,
+                readers
+                    .iter()
+                    .map(LiveReader::reason)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )?;
+        }
+        write!(
+            f,
+            "\nTo continue, put the previous definitions back, do one of these in a separate `{apply}`, and then make this change again:\n  \
+             - if one of them uses another through an attribute in `ignore_changes`: take that attribute out of `ignore_changes`. This sets the configured value, or replaces the resource, so first check that no other tool manages that value.\n  \
+             - change one of them so that it no longer uses the other.\n  \
+             - make each resource named above as still using one of them stop using it: take the attribute out of its `ignore_changes`, or let its unfinished create finish.\n\
+             Doing both in one `{apply}` does not help, because the old objects keep the values they have.\n\
+             If this error, or another one about objects that wait for each other, comes up after one of these, do another as well."
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptDeleteCycles {
+    cycles: NonEmptyVec<KeptDeleteCycle>,
+}
+
+impl fmt::Display for KeptDeleteCycles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, cycle) in self.cycles.iter().enumerate() {
+            if index > 0 {
+                f.write_str("\n")?;
+            }
+            cycle.fmt_apply(f, Path::new("."))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for KeptDeleteCycles {}
+
+impl KeptDeleteCycles {
+    pub fn into_plan_errors(self) -> Vec<PlanError> {
+        self.cycles
+            .into_vec()
+            .into_iter()
+            .map(|cycle| {
+                PlanError::new(
+                    cycle.members.as_slice()[0].resource_id.clone(),
+                    PlanErrorKind::KeptDeleteCycle(cycle),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn judge_kept(
+    members: &[DeleteCycleMember],
+    edges: &HashMap<usize, BTreeSet<usize>>,
+    objects: &[&KeptObject],
+) -> Result<(), KeptDeleteCycles> {
+    let deletes = (0..members.len()).collect();
+    let direct_readers = |object: &KeptObject| {
+        object
+            .readers
+            .iter()
+            .filter(|reader| !matches!(reader.usage, LiveReaderUsage::KeptObject { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let cycles = dependency_cycle_components(edges, &deletes)
+        .into_iter()
+        .filter_map(|component| {
+            let root = component
+                .iter()
+                .copied()
+                .find(|&index| members[index].generation.is_current())?;
+            let allowed = component.iter().copied().collect();
+            let (_, path) = cycle_paths(
+                &allowed,
+                edges,
+                std::slice::from_ref(&component),
+                Some(root),
+            )
+            .pop()
+            .expect("a cyclic component has a closed path through every member");
+            let mut explained = HashSet::new();
+            let mut kept = Vec::new();
+            for &index in &component {
+                if !members[index].generation.is_current() {
+                    continue;
+                }
+                let direct = direct_readers(objects[index]);
+                let (target, readers) = if !direct.is_empty() {
+                    (index, direct)
+                } else {
+                    let mut target = &objects[index].resource_id;
+                    let mut reader = &objects[index].readers[0];
+                    while let LiveReaderUsage::KeptObject { because, .. } = &reader.usage {
+                        target = &reader.resource_id;
+                        reader = because;
+                    }
+                    match component.iter().copied().find(|&candidate| {
+                        &objects[candidate].resource_id == target
+                            && objects[candidate].readers.contains(reader)
+                    }) {
+                        Some(target) => (target, direct_readers(objects[target])),
+                        None => (index, objects[index].readers.clone()),
+                    }
+                };
+                if explained.insert(target) {
+                    kept.push((members[target].clone(), readers));
+                }
+            }
+            Some(KeptDeleteCycle {
+                members: NonEmptyVec::from_vec(
+                    path.into_iter()
+                        .map(|index| members[index].clone())
+                        .collect(),
+                )
+                .expect("a cycle path is closed and non-empty"),
+                kept,
+            })
+        })
+        .collect();
+    match NonEmptyVec::from_vec(cycles) {
+        Some(cycles) => Err(KeptDeleteCycles { cycles }),
+        None => Ok(()),
+    }
+}
+
 /// Judge only the supplied members and edges, independent of plan ownership.
 pub(crate) fn judge(
     members: &[Option<DeleteCycleMember>],
@@ -210,7 +376,7 @@ pub(crate) fn judge(
         .filter(|&index| !members[index].as_ref().unwrap().generation.is_current())
         .collect();
     let old_components = dependency_cycle_components(edges, &old);
-    let old_paths: HashMap<_, _> = cycle_paths(&old, edges, &old_components)
+    let old_paths: HashMap<_, _> = cycle_paths(&old, edges, &old_components, None)
         .into_iter()
         .map(|(_, path)| (path[0], path))
         .collect();
@@ -222,7 +388,7 @@ pub(crate) fn judge(
         )
         .expect("a cycle path is closed and non-empty")
     };
-    let cycles = cycle_paths(&deletes, edges, &components)
+    let cycles = cycle_paths(&deletes, edges, &components, None)
         .into_iter()
         .filter_map(|(component, path)| {
             let old_path = components[component]
@@ -267,17 +433,22 @@ pub(crate) fn judge(
 
 /// Iterative form of destroy's DFS, preserving root, neighbor and member order.
 /// Keep the first closed path per component, in discovery order.
+/// With `through`, start there and close only through that member.
 fn cycle_paths(
     allowed: &HashSet<usize>,
     edges: &HashMap<usize, BTreeSet<usize>>,
     components: &[Vec<usize>],
+    through: Option<usize>,
 ) -> Vec<(usize, Vec<usize>)> {
     let component_of: HashMap<_, _> = components
         .iter()
         .enumerate()
         .flat_map(|(component, members)| members.iter().map(move |&node| (node, component)))
         .collect();
-    let mut nodes: Vec<_> = allowed.iter().copied().collect();
+    let mut nodes: Vec<_> = match through {
+        Some(root) => vec![root],
+        None => allowed.iter().copied().collect(),
+    };
     nodes.sort_unstable();
     let mut visited = HashSet::new();
     let mut active = HashMap::new();
@@ -291,6 +462,9 @@ fn cycle_paths(
                 active.remove(&node);
                 path.pop();
             } else if let Some(&start) = active.get(&node) {
+                if through.is_some_and(|root| node != root) {
+                    continue;
+                }
                 let component = component_of[&node];
                 if reported.insert(component) {
                     let mut closed = path[start..].to_vec();
@@ -319,6 +493,7 @@ fn cycle_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_readers::{KeptObjectDisposition, LiveReaderPath, UsedObjects};
     use crate::plan::{Plan, PlanAdmissionError};
     use crate::provider::AppliedIdentifier;
     use crate::resource::{
@@ -368,6 +543,293 @@ mod tests {
             .map(DeleteCycleMember::from_effect)
             .collect::<Vec<_>>();
         judge(&members, edges, &policy, &HashSet::new())
+    }
+
+    fn kept_delete(name: &str, old: bool, uses: &[&str]) -> Effect {
+        let mut effect = delete(name, old);
+        if let Effect::Delete { dependencies, .. } = &mut effect {
+            *dependencies =
+                StateDestroyDependencies::from_test_dependencies(uses.iter().map(|name| {
+                    ResolvedResourceId::with_provider_identity(
+                        "mock",
+                        "test.resource",
+                        ResourceIdentity::new(*name),
+                        None,
+                    )
+                }))
+                .into();
+        }
+        effect
+    }
+
+    fn reader(name: &str) -> LiveReader {
+        LiveReader {
+            resource_id: ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new(name),
+                None,
+            ),
+            usage: LiveReaderUsage::Ignored {
+                paths: vec![LiveReaderPath {
+                    path: "comment".into(),
+                    write_only: false,
+                }],
+            },
+        }
+    }
+
+    fn through(name: &str, because: LiveReader) -> LiveReader {
+        let mut reader = reader(name);
+        let LiveReaderUsage::Ignored { paths } = reader.usage else {
+            unreachable!()
+        };
+        reader.usage = LiveReaderUsage::KeptObject {
+            paths,
+            because: Box::new(because),
+        };
+        reader
+    }
+
+    fn admit_kept(
+        effects: &[Effect],
+        readers: Vec<Vec<LiveReader>>,
+        forgotten: &[usize],
+    ) -> Result<(), PlanAdmissionError> {
+        let mut plan = Plan::new();
+        let mut objects = Vec::new();
+        for (index, (effect, readers)) in effects.iter().zip(readers).enumerate() {
+            let Effect::Delete { dependencies, .. } = effect else {
+                panic!("expected delete")
+            };
+            plan.add(effect.clone());
+            objects.push((
+                effect.deleted_resource_attribute_keys().pop().unwrap(),
+                KeptObject {
+                    resource_id: ResolvedResourceId::new(effect.resource_id().clone()),
+                    readers,
+                    disposition: if forgotten.contains(&index) {
+                        KeptObjectDisposition::Forgotten
+                    } else {
+                        KeptObjectDisposition::Kept
+                    },
+                },
+                dependencies.clone().into_state(),
+            ));
+        }
+        plan.admit_with_kept(
+            &SchemaRegistry::new(),
+            &UsedObjects::from_test_objects(objects),
+            AdmissionPolicy::Apply,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn kept_cycle_requires_a_current_member_and_excludes_forgotten_objects() {
+        for old in [true, false] {
+            let effects = [
+                kept_delete("a", old, &["d"]),
+                kept_delete("d", true, &["a"]),
+            ];
+            let readers = vec![vec![reader("e")], vec![through("a", reader("e"))]];
+            let result = admit_kept(&effects, readers.clone(), &[]);
+            if old {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(PlanAdmissionError::KeptDeleteCycles(_))
+                ));
+            }
+            for forgotten in [0, 1] {
+                admit_kept(&effects, readers.clone(), &[forgotten]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn kept_cycle_edges_connect_only_the_recorded_provider_instance() {
+        let id = |name, instance: &str| {
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new(name),
+                Some(instance.into()),
+            )
+        };
+        for recorded_instance in ["primary", "secondary"] {
+            let effects = [
+                ("a", true, "secondary", None),
+                ("a", false, "primary", Some(("d", "primary"))),
+                ("d", false, "primary", Some(("a", recorded_instance))),
+            ]
+            .map(|(name, old, instance, dependency)| {
+                let mut effect = delete(name, old);
+                if let Effect::Delete {
+                    id: target,
+                    dependencies,
+                    ..
+                } = &mut effect
+                {
+                    *target = id(name, instance);
+                    *dependencies = StateDestroyDependencies::from_graph_projection(
+                        dependency.map(|(name, instance)| id(name, instance)),
+                        crate::resource::StateDependencyKind::Value,
+                    )
+                    .into();
+                }
+                effect
+            });
+            let result = admit_kept(
+                &effects,
+                effects.iter().map(|_| vec![reader("e")]).collect(),
+                &[],
+            );
+            if recorded_instance == "primary" {
+                assert!(matches!(
+                    result,
+                    Err(PlanAdmissionError::KeptDeleteCycles(_))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn kept_cycle_path_uses_the_current_member_instead_of_an_old_subcycle() {
+        let effects = [
+            kept_delete("a", true, &["d"]),
+            kept_delete("d", true, &["a"]),
+            kept_delete("a", false, &["d"]),
+        ];
+        let error = admit_kept(
+            &effects,
+            vec![
+                vec![reader("e")],
+                vec![through("a", reader("e"))],
+                vec![reader("f"), through("d", through("a", reader("e")))],
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(!format!("{error:?}").contains("private-provider-identifier"));
+        let PlanAdmissionError::KeptDeleteCycles(cycles) = error else {
+            panic!("expected kept cycle")
+        };
+        let errors = cycles.into_plan_errors();
+        assert_eq!(errors.len(), 1);
+        assert!(serde_json::to_value(&errors[0].kind).is_err());
+        let text = errors[0]
+            .display_with_project_dir(Path::new("infra dir"))
+            .to_string();
+        assert!(text.contains(concat!(
+            "the current object of `mock.test.resource.a` -> the old object of `mock.test.resource.d` -> ",
+            "the current object of `mock.test.resource.a`.\n",
+            "The current object of `mock.test.resource.a` would be kept, because `mock.test.resource.f`",
+        )), "{text}");
+        assert!(!text.contains("`mock.test.resource.e`"), "{text}");
+        assert!(!text.contains("private-provider-identifier"), "{text}");
+        assert!(
+            text.contains("separate `carina apply 'infra dir'`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  - change one of them so that it no longer uses the other.\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(concat!(
+                "If this error, or another one about objects that wait for each other, ",
+                "comes up after one of these, do another as well.",
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn kept_cycle_explains_its_directly_used_old_member_once_with_all_direct_readers() {
+        let effects = [
+            kept_delete("a", true, &["d"]),
+            kept_delete("d", false, &["a", "f"]),
+            kept_delete("f", false, &["d"]),
+        ];
+        let PlanAdmissionError::KeptDeleteCycles(cycles) = admit_kept(
+            &effects,
+            vec![
+                vec![reader("e"), reader("z")],
+                vec![through("a", reader("e"))],
+                vec![through("d", through("a", reader("e")))],
+            ],
+            &[],
+        )
+        .unwrap_err() else {
+            panic!("expected kept cycle")
+        };
+        let text = cycles.to_string();
+        assert_eq!(text.matches("would be kept").count(), 1, "{text}");
+        assert!(
+            text.contains(concat!(
+                "The old object of `mock.test.resource.a` would be kept, because ",
+                "`mock.test.resource.e` still uses it through \"comment\" (in ignore_changes); ",
+                "`mock.test.resource.z` still uses it through \"comment\" (in ignore_changes).",
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn kept_cycle_preserves_the_reason_chain_when_its_root_object_is_outside_the_component() {
+        let effects = [
+            kept_delete("a", true, &[]),
+            kept_delete("d", false, &["f"]),
+            kept_delete("f", true, &["d"]),
+        ];
+        let chained = through("a", reader("e"));
+        let PlanAdmissionError::KeptDeleteCycles(cycles) = admit_kept(
+            &effects,
+            vec![
+                vec![reader("e")],
+                vec![chained.clone()],
+                vec![through("d", chained.clone())],
+            ],
+            &[],
+        )
+        .unwrap_err() else {
+            panic!("expected kept cycle")
+        };
+        let text = cycles.to_string();
+        assert_eq!(text.matches("would be kept").count(), 1, "{text}");
+        assert!(
+            text.contains(&format!(
+                "The current object of `mock.test.resource.d` would be kept, because {}.",
+                chained.reason(),
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn kept_cycles_report_each_new_component_and_skip_an_old_component() {
+        let effects = [
+            kept_delete("a", true, &["d"]),
+            kept_delete("d", true, &["a"]),
+            kept_delete("b", false, &["c"]),
+            kept_delete("c", true, &["b"]),
+            kept_delete("x", false, &["y"]),
+            kept_delete("y", false, &["x"]),
+        ];
+        let readers = effects.iter().map(|_| vec![reader("e")]).collect();
+        let PlanAdmissionError::KeptDeleteCycles(cycles) =
+            admit_kept(&effects, readers, &[]).unwrap_err()
+        else {
+            panic!("expected kept cycles")
+        };
+        let errors = cycles.into_plan_errors();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].resource_id, *effects[2].resource_id());
+        assert_eq!(errors[1].resource_id, *effects[4].resource_id());
     }
 
     #[test]

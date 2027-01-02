@@ -619,10 +619,10 @@ fn gone_ignored_reader_does_not_keep_replaced_producer() {
         s.write(MOCK, serde_json::to_vec_pretty(&mock).unwrap());
         s.write("main.crn", configuration("r2", "k2", true));
         let text = s.unchanged(SAVE, 0);
-        assert!(!text.contains("kept"), "{text}");
+        assert!(!text.contains("object is kept"), "{text}");
         s.saved_deletes_are(&[identifier(&r)]);
         let text = s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
-        assert!(!text.contains("kept"), "{text}");
+        assert!(!text.contains("object is kept"), "{text}");
         s.mutations_are(&[
             "create test.resource.r",
             "create test.resource.e",
@@ -655,7 +655,7 @@ fn saved_plan_recreates_gone_reader_and_deletes_its_producer_objects() {
         ),
     );
     let text = s.unchanged(SAVE, 0);
-    assert!(!text.contains("kept"), "{text}");
+    assert!(!text.contains("object is kept"), "{text}");
     s.saved_deletes_are(&[identifier(&old), identifier(&r)]);
     s.run(SAVED_APPLY, 0);
     s.mutations_are(&[
@@ -702,7 +702,7 @@ fn moved_gone_ignored_reader_does_not_use_its_producer() {
                     + "moved { from = mock.test.resource 'e' to = mock.test.resource 'ee' }\n",
             );
             let text = s.unchanged(if saved { SAVE } else { PLAN }, 0);
-            assert!(!text.contains("kept"), "{text}");
+            assert!(!text.contains("object is kept"), "{text}");
             if saved {
                 s.saved_deletes_are(&[identifier(&r)]);
             }

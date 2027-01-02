@@ -607,6 +607,13 @@ object.
   name apply.
 - You remove the definition while an old object is still used.
 - You remove the definition of another resource that the old object uses.
+- The change would leave old objects that use each other, for example when you
+  replace two resources at once, each uses the other, and a third resource still
+  uses one of them. Carina could never delete these old objects, because each of
+  them must wait until another is deleted. Put the previous definitions back,
+  release one of the uses in a separate `apply`, and then replace the resources.
+  The error lists the ways. Old objects that already wait for each other do not
+  stop a `plan`.
 
 A `removed` block stops managing the resource. An old object that is still used
 is then not deleted either, and you have to delete it yourself later. An old

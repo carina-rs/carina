@@ -1967,7 +1967,10 @@ fn destroy_admission_error(
                 .display_destroy_with_project_dir(project_dir)
                 .to_string(),
         ),
-        error => error.into(),
+        carina_core::plan::PlanAdmissionError::KeptDeleteCycles(cycles) => {
+            AppError::Config(cycles.to_string())
+        }
+        error @ carina_core::plan::PlanAdmissionError::Replacement(_) => error.into(),
     }
 }
 

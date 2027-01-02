@@ -362,13 +362,30 @@ impl StateDestroyDependencies {
             if !PersistedDestroyDependencies::is_managed_row_address(&id) {
                 return Err(NotAManagedRow(id).into());
             }
-            mapped
-                .0
-                .entry(id)
-                .and_modify(|existing| *existing = existing.merge(kind))
-                .or_insert(kind);
+            mapped.insert_projected(id, kind);
         }
         Ok(mapped)
+    }
+
+    /// Map an already admitted set for in-memory projections through moves,
+    /// whose destinations are managed rows, merging kinds on collision.
+    /// This is not a decode route.
+    pub(crate) fn map_addresses(
+        self,
+        mut map: impl FnMut(ResolvedResourceId) -> ResolvedResourceId,
+    ) -> Self {
+        let mut mapped = Self::default();
+        for (id, kind) in self.0 {
+            mapped.insert_projected(map(id), kind);
+        }
+        mapped
+    }
+
+    fn insert_projected(&mut self, id: ResolvedResourceId, kind: StateDependencyKind) {
+        self.0
+            .entry(id)
+            .and_modify(|existing| *existing = existing.merge(kind))
+            .or_insert(kind);
     }
 
     #[cfg(any(test, feature = "test-utils"))]
