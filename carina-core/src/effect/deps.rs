@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[cfg(test)]
 use crate::effect::EffectInstanceKey;
-use crate::effect::{Effect, EffectGeneration, MoveProjection, ScheduleEdge};
+use crate::effect::{Effect, EffectGeneration, MoveProjection, ScheduleAddress, ScheduleEdge};
 use crate::non_empty::NonEmptyVec;
 #[cfg(test)]
 use crate::resource::ResourceId;
@@ -819,9 +819,6 @@ impl IdentityTargets {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ScheduleAddress(ResolvedResourceId);
-
 struct DependencyAnalyzer {
     projection: MoveProjection,
     instance_to_idx: HashMap<(ScheduleAddress, EffectGeneration), IdentityTargets>,
@@ -849,7 +846,7 @@ impl DependencyAnalyzer {
     }
 
     fn address(&self, id: &ResolvedResourceId) -> ScheduleAddress {
-        ScheduleAddress(self.projection.project(id))
+        self.projection.address(id)
     }
 
     fn lookup_by_id(&self, id: &ScheduleAddress) -> Option<usize> {
@@ -1209,6 +1206,14 @@ where
                 analysis.add_edge(dependent, dependency, ReadsSet::unknown());
             }
         }
+        let delete_addresses: Vec<_> = effects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, effect)| match effect.as_ref() {
+                Effect::Delete { id, .. } => Some((index, analyzer.address(id))),
+                _ => None,
+            })
+            .collect();
         for (create_idx, effect) in effects.iter().enumerate() {
             let target = match effect.as_ref() {
                 Effect::Create(target)
@@ -1218,9 +1223,9 @@ where
                 _ => continue,
             };
             let target_address = analyzer.address(&target.resolved_id());
-            for (delete_idx, old) in effects.iter().enumerate() {
-                if matches!(old.as_ref(), Effect::Delete { id, .. } if target_address == analyzer.address(id))
-                    && !admitted_pairs.contains(&(create_idx, delete_idx))
+            for (delete_idx, delete_address) in &delete_addresses {
+                if &target_address == delete_address
+                    && !admitted_pairs.contains(&(create_idx, *delete_idx))
                 {
                     // An empty capability cannot admit raw replacement endpoints.
                     analysis
@@ -1232,7 +1237,7 @@ where
                     analysis
                         .unresolved_required
                         .push(UnresolvedRequiredDependency {
-                            effect_index: delete_idx,
+                            effect_index: *delete_idx,
                             id: target.resolved_id(),
                         });
                 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use crate::resource::{
     Current, LoopElementOrigin, ResolvedResourceId, ResourceId, ResourceIdentity,
+    StateDependencyKind, StateDestroyDependencies,
 };
 
 /// A move emitted by address reconciliation or decoded from a saved plan.
@@ -202,6 +203,23 @@ impl<'a> MoveAuthority<'a> {
     }
 }
 
+/// A scheduling address after the plan's moves, preserving the provider instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ScheduleAddress(ResolvedResourceId);
+
+/// State destroy dependencies projected into scheduling addresses.
+pub(crate) struct ScheduleDestroyDependencies(StateDestroyDependencies);
+
+impl ScheduleDestroyDependencies {
+    pub(crate) fn kind(&self, id: &ScheduleAddress) -> Option<StateDependencyKind> {
+        self.0.kind(&id.0)
+    }
+
+    pub(crate) fn contains(&self, id: &ScheduleAddress) -> bool {
+        self.0.contains(&id.0)
+    }
+}
+
 /// Projects pre-move row addresses while preserving each object's provider instance.
 /// Construct only from checked move authorities or resolved move edges.
 ///
@@ -217,6 +235,17 @@ pub struct MoveProjection {
 }
 
 impl MoveProjection {
+    pub(crate) fn address(&self, id: &ResolvedResourceId) -> ScheduleAddress {
+        ScheduleAddress(self.project(id))
+    }
+
+    pub(crate) fn destroy_dependencies(
+        &self,
+        dependencies: StateDestroyDependencies,
+    ) -> ScheduleDestroyDependencies {
+        ScheduleDestroyDependencies(dependencies.map_addresses(|id| self.project(&id)))
+    }
+
     pub fn project(&self, id: &ResolvedResourceId) -> ResolvedResourceId {
         let key = (
             id.provider().to_owned(),
