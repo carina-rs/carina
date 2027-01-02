@@ -430,6 +430,76 @@ impl Scenario {
         outputs
     }
 
+    fn follow_destroy_removed_guidance(&self, expected: &[&str]) -> (String, String, Value) {
+        let text = self.unchanged(DESTROY, 1);
+        let path = text
+            .split_once("Circular dependency detected: ")
+            .unwrap_or_else(|| panic!("{}: {text}", self.label))
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let expected: Vec<_> = expected
+            .iter()
+            .copied()
+            .filter(|identity| path.split(" -> ").any(|member| member == *identity))
+            .collect();
+        assert_eq!(expected.len(), 1, "{}: {text}", self.label);
+        assert!(text.contains("Nothing was deleted."), "{text}");
+        assert!(
+            text.contains(concat!(
+                "If this error comes back for the same resources, try another of these. ",
+                "If it names other resources, follow the new error as well.",
+            )),
+            "{text}"
+        );
+        let block = text
+            .split_once("Or add `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(block, _)| block)
+            .unwrap_or_else(|| panic!("{}: missing removed suggestion\n{text}", self.label));
+        let address = block
+            .strip_prefix("removed { from = mock.test.resource ")
+            .and_then(|rest| rest.strip_suffix(" }"))
+            .unwrap_or_else(|| panic!("{}: {block}", self.label));
+        let identity: String = serde_json::from_str(address).unwrap();
+        assert_eq!(identity, expected[0], "{}: {text}", self.label);
+        let provider_identifier = self.row(&identity)["current"]["identifier"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let original = self.actual(&identity);
+        let file = format!("removed-{identity}.crn");
+        assert!(!self.temp.path().join(&file).exists(), "{}", self.label);
+        self.write(&file, block);
+        (identity, provider_identifier, original)
+    }
+
+    fn destroy_leaving(&self, forgotten: &[(String, String, Value)], deleted: &[&str]) {
+        self.run(DESTROY, 0);
+        let deletes: Vec<_> = deleted
+            .iter()
+            .map(|identity| format!("delete test.resource.{identity}"))
+            .collect();
+        self.mutations_are(&deletes.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            self.rows().is_empty(),
+            "{}: {}",
+            self.label,
+            self.json(STATE)
+        );
+        let objects = forgotten
+            .iter()
+            .map(|(_, identifier, object)| (identifier.clone(), object.clone()))
+            .collect();
+        assert_eq!(
+            self.json(MOCK)["states"],
+            Value::Object(objects),
+            "{}",
+            self.label
+        );
+    }
+
     fn gone(&self, identity: &str, original: &Value) {
         assert!(
             !self.rows().iter().any(|row| row["identity"] == identity),
@@ -1430,6 +1500,138 @@ fn destroy_mutual_use_reports_and_accepts_removing_the_ignored_attribute() {
     s.before("delete test.resource.d", "delete test.resource.n");
     assert!(s.rows().is_empty());
     assert!(s.json(MOCK)["states"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn destroy_removed_guidance_releases_replaced_ignored_cycles() {
+    for (a, d) in [("a", "d"), ("d", "a")] {
+        for definitions_gone in [false, true] {
+            let initial = resource(a, "a", "replacement_key = 'k1'")
+                + &cycle_resource(d, "d", &format!("{a}.identifier"), "", "replacement_key");
+            let s = Scenario::applied(
+                &format!("5022/{a}/{d}/definitions_gone={definitions_gone}"),
+                &initial,
+            );
+            for (name, key) in [("a", "k1"), ("a_7", "g7")] {
+                s.write(
+                    "main.crn",
+                    cycle_resource(a, name, &format!("'{key}'"), &format!("{d}.identifier"), "")
+                        + &cycle_resource(d, "d", "'x'", "", "replacement_key"),
+                );
+                s.run(APPLY, 0);
+            }
+            if definitions_gone {
+                s.write("main.crn", "");
+            }
+            let forgotten = s.follow_destroy_removed_guidance(&[d]);
+            s.destroy_leaving(&[forgotten], &[a, a]);
+        }
+    }
+}
+
+#[test]
+fn destroy_removed_guidance_releases_create_only_use_held_by_a_live_reference() {
+    for (a, d, deleted) in [("a", "d", ["a", "d"]), ("d", "a", ["d", "d"])] {
+        let s = Scenario::applied(
+            &format!("5022/live/{a}/{d}"),
+            &(resource(a, "a", "")
+                + &cycle_resource(d, "d", "", &format!("{a}.identifier"), "comment")),
+        );
+        s.write(
+            "main.crn",
+            cycle_resource(a, "a_7", &format!("{d}.identifier"), "", "")
+                + &cycle_resource(d, "d", "", "'x'", "comment"),
+        );
+        s.run(APPLY, 0);
+        let forgotten = s.follow_destroy_removed_guidance(&["a"]);
+        s.destroy_leaving(&[forgotten], &deleted);
+    }
+}
+
+#[test]
+fn destroy_removed_guidance_releases_a_ring_with_an_ignored_create_only_use() {
+    let middle = resource("b", "b", "comment = d.identifier");
+    let s = Scenario::applied(
+        "5022/ring",
+        &(resource("a", "a", "replacement_key = 'k1'")
+            + &middle
+            + &create_only_d("d", "a.identifier", true)),
+    );
+    for (name, key) in [("a", "k1"), ("a_7", "g7")] {
+        s.write(
+            "main.crn",
+            cycle_resource("a", name, &format!("'{key}'"), "b.identifier", "")
+                + &middle
+                + &create_only_d("d", "'x'", true),
+        );
+        s.run(APPLY, 0);
+    }
+    let forgotten = s.follow_destroy_removed_guidance(&["b"]);
+    s.destroy_leaving(&[forgotten], &["a", "a", "d"]);
+}
+
+#[test]
+fn destroy_removed_guidance_addresses_for_children_and_module_members() {
+    for shape in ["for", "module"] {
+        let ignoring = |value| match shape {
+            "for" => format!(
+                "let d = for (i, k) in ['x'] {{\n\
+                   mock.test.resource {{ name = \"d-${{i}}-${{k}}\" replacement_key = {value}\n\
+                     directives {{ ignore_changes = [replacement_key] }} }}\n\
+                 }}\n"
+            ),
+            "module" => format!("let m = use {{ source = './m' }}\nlet mm = m {{ c = {value} }}\n"),
+            _ => unreachable!(),
+        };
+        let (expected, reference) = if shape == "for" {
+            ("d[0]", "d[0].identifier")
+        } else {
+            ("mm.d", "mm.identifier")
+        };
+        let s = Scenario::new(
+            &format!("5022/{shape}"),
+            &(resource("a", "a", "replacement_key = 'k1'") + &ignoring("a.identifier")),
+        );
+        if shape == "module" {
+            s.module(true);
+            s.write(
+                "m/attributes.crn",
+                "attributes { identifier: String = d.identifier }\n",
+            );
+        }
+        s.run(APPLY, 0);
+        for (name, key) in [("a", "k1"), ("a_7", "g7")] {
+            s.write(
+                "main.crn",
+                cycle_resource("a", name, &format!("'{key}'"), reference, "") + &ignoring("'x'"),
+            );
+            s.run(APPLY, 0);
+        }
+        let forgotten = s.follow_destroy_removed_guidance(&[expected]);
+        s.destroy_leaving(&[forgotten], &["a", "a"]);
+    }
+}
+
+#[test]
+fn destroy_removed_guidance_follows_each_separate_cycle_before_deleting_anything() {
+    let pair = |a: &str, d: &str, mutual| {
+        let (a_comment, d_comment) = if mutual {
+            (format!("{d}.identifier"), "'x'".to_owned())
+        } else {
+            (String::new(), format!("{a}.identifier"))
+        };
+        cycle_resource(a, a, "", &a_comment, "") + &cycle_resource(d, d, "", &d_comment, "comment")
+    };
+    let s = Scenario::applied(
+        "5022/separate",
+        &(pair("a", "d", false) + &pair("p", "q", false)),
+    );
+    s.write("main.crn", pair("a", "d", true) + &pair("p", "q", true));
+    s.run(APPLY, 0);
+    let first = s.follow_destroy_removed_guidance(&["a", "p"]);
+    let other = if first.0 == "a" { "p" } else { "a" };
+    let second = s.follow_destroy_removed_guidance(&[other]);
+    s.destroy_leaving(&[first, second], &["d", "q"]);
 }
 
 #[test]

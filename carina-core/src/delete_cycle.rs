@@ -13,6 +13,8 @@ use crate::non_empty::NonEmptyVec;
 use crate::plan::{PlanError, PlanErrorKind, state_block_address};
 use crate::resource::{PlanValueKind, ResourceId};
 
+const REMOVED_RESOURCE_GUIDANCE: &str = "to stop managing that resource without deleting it. The real resource remains, and the provider may refuse to delete the others while it uses them or they use it.";
+
 /// The graph and its rejection policy must be selected together.
 pub(crate) enum AdmissionPolicy<'a> {
     Apply,
@@ -93,7 +95,7 @@ impl DeleteCycle {
             let address = state_block_address(resource_id);
             write!(
                 f,
-                "\nOr add `removed {{ from = {address} }}` in place of its definition, and take out every reference to it, to stop managing that resource without deleting it. The real resource remains, and the provider may refuse to delete the others while it uses them or they use it."
+                "\nOr add `removed {{ from = {address} }}` in place of its definition, and take out every reference to it, {REMOVED_RESOURCE_GUIDANCE}"
             )?;
         }
         f.write_str("\nIf this error comes back after one of these, try another.")
@@ -144,7 +146,15 @@ impl DeleteCycle {
              change one attribute of any resource, run `{apply}`, then run `{destroy}`. \
              This does not release a value held through `ignore_changes`: \
              only taking that attribute out, or removing the use, does."
-        )
+        )?;
+        if let Some(resource_id) = &self.removed_resource {
+            let address = state_block_address(resource_id);
+            write!(
+                f,
+                "\nOr add `removed {{ from = {address} }}` (its definition can stay for `destroy`) and run `{destroy}`, {REMOVED_RESOURCE_GUIDANCE} Note its identifier from the state first, and delete it yourself outside Carina."
+            )?;
+        }
+        f.write_str("\nIf this error comes back for the same resources, try another of these. If it names other resources, follow the new error as well.")
     }
 }
 
@@ -397,27 +407,21 @@ pub(crate) fn judge(
             if old_path.is_some() && matches!(policy, AdmissionPolicy::Apply) {
                 return None;
             }
-            let removed_resource = if matches!(policy, AdmissionPolicy::Apply) {
-                components[component].iter().find_map(|&index| {
-                    let member = members[index].as_ref().unwrap();
-                    if !member.generation.is_current()
-                        || deferred_replace_teardowns.contains(&index)
-                    {
-                        return None;
-                    }
-                    // A removed block spares only this current object, not its old objects.
-                    let remaining = components[component]
-                        .iter()
-                        .copied()
-                        .filter(|&other| other != index)
-                        .collect();
-                    dependency_cycle_components(edges, &remaining)
-                        .is_empty()
-                        .then(|| member.resource_id.clone())
-                })
-            } else {
-                None
-            };
+            let removed_resource = components[component].iter().find_map(|&index| {
+                let member = members[index].as_ref().unwrap();
+                if !member.generation.is_current() || deferred_replace_teardowns.contains(&index) {
+                    return None;
+                }
+                // A removed block spares only this current object, not its old objects.
+                let remaining = components[component]
+                    .iter()
+                    .copied()
+                    .filter(|&other| other != index)
+                    .collect();
+                dependency_cycle_components(edges, &remaining)
+                    .is_empty()
+                    .then(|| member.resource_id.clone())
+            });
             Some(DeleteCycle {
                 members: member_path(path),
                 old_cycle: old_path.map(|path| member_path(path.clone())),
@@ -967,48 +971,95 @@ mod tests {
     #[test]
     fn removed_guidance_keeps_old_objects_when_choosing_a_resource() {
         let effects = [delete("a", false), delete("a", true), delete("d", false)];
-        let cycles = check(
-            &effects,
-            &edges(&[(0, 2), (1, 2), (2, 0), (2, 1)]),
+        let kept_targets = Default::default();
+        for policy in [
             AdmissionPolicy::Apply,
-        )
-        .unwrap_err();
-        let errors = cycles.into_plan_errors();
-        let text = errors[0]
-            .display_with_project_dir(Path::new("."))
-            .to_string();
-        assert!(
-            text.contains("Or add `removed { from = mock.test.resource \"d\" }`"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("removed { from = mock.test.resource \"a\" }"),
-            "{text}"
-        );
+            AdmissionPolicy::Destroy {
+                aliases: &[],
+                kept_targets: &kept_targets,
+            },
+        ] {
+            let destroy = matches!(policy, AdmissionPolicy::Destroy { .. });
+            let cycles =
+                check(&effects, &edges(&[(0, 2), (1, 2), (2, 0), (2, 1)]), policy).unwrap_err();
+            let project_dir = Path::new("infra dir");
+            let text = if destroy {
+                cycles
+                    .display_destroy_with_project_dir(project_dir)
+                    .to_string()
+            } else {
+                cycles.into_plan_errors()[0]
+                    .display_with_project_dir(project_dir)
+                    .to_string()
+            };
+            let instruction = if destroy {
+                " (its definition can stay for `destroy`) and run `carina destroy 'infra dir'`, "
+            } else {
+                " in place of its definition, and take out every reference to it, "
+            };
+            let cleanup = if destroy {
+                " Note its identifier from the state first, and delete it yourself outside Carina."
+            } else {
+                ""
+            };
+            assert!(
+                text.contains(&format!(
+                    "\nOr add `removed {{ from = mock.test.resource \"d\" }}`{instruction}\
+                     to stop managing that resource without deleting it. The real resource remains, \
+                     and the provider may refuse to delete the others while it uses them or they use it.{cleanup}"
+                )),
+                "{text}"
+            );
+            assert!(
+                !text.contains("removed { from = mock.test.resource \"a\" }"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
     fn removed_guidance_is_omitted_when_no_single_member_breaks_all_cycles() {
         let effects = [delete("a", false), delete("b", false), delete("c", false)];
-        let cycles = check(
-            &effects,
-            &edges(&[(0, 1), (1, 0), (1, 2), (2, 1), (2, 0), (0, 2)]),
+        let kept_targets = Default::default();
+        for policy in [
             AdmissionPolicy::Apply,
-        )
-        .unwrap_err();
-        let errors = cycles.into_plan_errors();
-        let text = errors[0]
-            .display_with_project_dir(Path::new("."))
-            .to_string();
-        assert!(!text.contains("removed {"), "{text}");
-        assert!(
-            text.ends_with(concat!(
-                "If that `carina apply` reports no changes, the recorded dependencies stay as they are: ",
-                "change one attribute of any resource and run `carina apply` again.\n",
-                "If this error comes back after one of these, try another.",
-            )),
-            "{text}"
-        );
+            AdmissionPolicy::Destroy {
+                aliases: &[],
+                kept_targets: &kept_targets,
+            },
+        ] {
+            let destroy = matches!(policy, AdmissionPolicy::Destroy { .. });
+            let cycles = check(
+                &effects,
+                &edges(&[(0, 1), (1, 0), (1, 2), (2, 1), (2, 0), (0, 2)]),
+                policy,
+            )
+            .unwrap_err();
+            let text = if destroy {
+                cycles
+                    .display_destroy_with_project_dir(Path::new("."))
+                    .to_string()
+            } else {
+                cycles.into_plan_errors()[0]
+                    .display_with_project_dir(Path::new("."))
+                    .to_string()
+            };
+            assert!(!text.contains("removed {"), "{text}");
+            let ending = if destroy {
+                concat!(
+                    "only taking that attribute out, or removing the use, does.\n",
+                    "If this error comes back for the same resources, try another of these. ",
+                    "If it names other resources, follow the new error as well.",
+                )
+            } else {
+                concat!(
+                    "If that `carina apply` reports no changes, the recorded dependencies stay as they are: ",
+                    "change one attribute of any resource and run `carina apply` again.\n",
+                    "If this error comes back after one of these, try another.",
+                )
+            };
+            assert!(text.ends_with(ending), "{text}");
+        }
     }
 
     #[test]
@@ -1073,6 +1124,11 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("To continue, do one of:"), "{text}");
+        assert!(!text.contains("removed {"), "{text}");
+        assert!(
+            !text.contains("If this error comes back for the same resources"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1290,7 +1346,14 @@ mod tests {
                 "If that `carina apply` reports no changes, the recorded dependencies stay as they are: ",
                 "change one attribute of any resource, run `carina apply`, then run `carina destroy`. ",
                 "This does not release a value held through `ignore_changes`: ",
-                "only taking that attribute out, or removing the use, does.",
+                "only taking that attribute out, or removing the use, does.\n",
+                "Or add `removed { from = mock.test.resource \"a\" }` (its definition can stay for `destroy`) ",
+                "and run `carina destroy`, to stop managing that resource without deleting it. ",
+                "The real resource remains, and the provider may refuse to delete the others ",
+                "while it uses them or they use it. ",
+                "Note its identifier from the state first, and delete it yourself outside Carina.\n",
+                "If this error comes back for the same resources, try another of these. ",
+                "If it names other resources, follow the new error as well.",
             )
         );
     }
