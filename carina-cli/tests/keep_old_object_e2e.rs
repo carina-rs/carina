@@ -288,6 +288,37 @@ impl Scenario {
         (s, r)
     }
 
+    fn kept_on_instance(label: &str, instance: Option<&str>) -> (Self, Value) {
+        let s = Self::new(
+            label,
+            &(producer("a", "a", "k1", "") + &reader("e", "a", true)),
+        );
+        s.write(
+            "providers.crn",
+            "provider mock {}\nlet east = provider mock {}\n",
+        );
+        s.run(APPLY, 0);
+        let old = s.row("a");
+        assert!(old["directives"]["provider_instance"].is_null());
+        let provider = instance
+            .map(|instance| format!("directives {{ provider = {instance} }}"))
+            .unwrap_or_default();
+        s.write(
+            "main.crn",
+            producer("a", "a2", "k2", &provider)
+                + &resource(
+                    "e",
+                    "e",
+                    "comment = 'x' directives { ignore_changes = [comment] }",
+                ),
+        );
+        s.run(APPLY, 0);
+        s.mutations_are(&["create test.resource.a"]);
+        s.kept_object_is("a", &old);
+        s.edge_is_on("e", "a", None);
+        (s, old)
+    }
+
     fn pending(label: &str) -> (Self, Value) {
         let a = producer("a", "a", "k1", "");
         let s = Self::applied(label, &a);
@@ -339,6 +370,31 @@ impl Scenario {
         );
     }
 
+    fn kept_object_is(&self, identity: &str, old: &Value) {
+        let mock = self.json(MOCK);
+        assert_eq!(
+            mock["states"][identifier(old)],
+            old["current"]["attributes"],
+            "{}: old object disappeared or changed: {mock}",
+            self.label
+        );
+        let generations = self.deposed(identity);
+        let generation = generations
+            .iter()
+            .find(|generation| generation["identifier"] == old["current"]["identifier"])
+            .unwrap_or_else(|| panic!("{}: missing old object: {generations:?}", self.label));
+        assert_eq!(generation["attributes"], old["current"]["attributes"]);
+        assert_eq!(
+            generation["dependency_bindings"],
+            old["dependency_bindings"]
+        );
+        assert_eq!(
+            generation["provider_instance"], old["directives"]["provider_instance"],
+            "{}: old object changed provider instance: {generation}",
+            self.label
+        );
+    }
+
     fn edges_are(&self, identity: &str, expected: &[&str]) {
         let row = self.row(identity);
         let edges = row["dependency_bindings"].as_array().unwrap();
@@ -355,6 +411,17 @@ impl Scenario {
         let mut expected = expected.to_vec();
         expected.sort_unstable();
         assert_eq!(actual, expected, "{}: {identity}", self.label);
+    }
+
+    fn edge_is_on(&self, identity: &str, target: &str, instance: Option<&str>) {
+        self.edges_are(identity, &[target]);
+        let row = self.row(identity);
+        assert_eq!(
+            row["dependency_bindings"][0]["provider_instance"],
+            json!(instance),
+            "{}: {row}",
+            self.label
+        );
     }
 
     fn actual(&self, identity: &str) -> Value {
@@ -1843,6 +1910,282 @@ fn old_only_destroy_cycle_guidance_recovers_after_manual_deletion() {
     s.mutations_are(&["delete test.resource.r", "delete test.resource.v"]);
     assert!(s.rows().is_empty());
     s.objects_are(&[]);
+}
+
+#[test]
+fn a_kept_old_object_on_another_provider_instance_survives_state_writes() {
+    let mut failures = Vec::new();
+    for (variant, renamed, unrelated, update_reader, replace_again) in [
+        ("rename only", true, false, false, false),
+        ("unrelated create", false, true, false, false),
+        ("reader update", false, false, true, false),
+        ("second replacement", false, false, false, true),
+        ("rename and unrelated create", true, true, false, false),
+    ] {
+        for saved in [false, true] {
+            // Keep the same state writes as controls when the current and old
+            // objects both belong to the default provider instance.
+            for east in [false, true] {
+                let label = format!("#5020/{variant}/saved={saved}/east={east}");
+                if std::panic::catch_unwind(|| {
+                    let (s, old) = Scenario::kept_on_instance(&label, east.then_some("east"));
+                    let provider = if east {
+                        "directives { provider = east }"
+                    } else {
+                        ""
+                    };
+                    let ignored = "comment = 'x' directives { ignore_changes = [comment] }";
+
+                    let binding = if renamed { "m" } else { "a" };
+                    let (name, key) = if replace_again {
+                        ("a3", "k3")
+                    } else {
+                        ("a2", "k2")
+                    };
+                    let parent = if update_reader { "parent = 'p'" } else { "" };
+                    let extra = if unrelated {
+                        resource("u", "u", "")
+                    } else {
+                        String::new()
+                    };
+                    let current = producer(binding, name, key, provider) + &extra;
+                    let main =
+                        current.clone() + &resource("e", "e", &format!("{ignored} {parent}"));
+                    let moved = if renamed {
+                        "moved { from = mock.test.resource 'a' to = mock.test.resource 'm' }\n"
+                    } else {
+                        ""
+                    };
+                    let serial = s.json(STATE)["serial"].clone();
+                    for remove_moved in [false, true] {
+                        s.write(
+                            "main.crn",
+                            main.clone() + if remove_moved { "" } else { moved },
+                        );
+                        if saved {
+                            s.unchanged(SAVE, 0);
+                        }
+                        s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
+                        if remove_moved {
+                            s.mutations_are(&[]);
+                        } else {
+                            let expected: &[&str] = if unrelated {
+                                &["create test.resource.u"]
+                            } else if update_reader {
+                                &["update test.resource.e"]
+                            } else if replace_again {
+                                &["create test.resource.a", "delete test.resource.a"]
+                            } else {
+                                &[]
+                            };
+                            s.mutations_are(expected);
+                            assert_ne!(
+                                s.json(STATE)["serial"],
+                                serial,
+                                "{label}: state must be written"
+                            );
+                        }
+                        s.kept_object_is(binding, &old);
+                        assert_eq!(s.deposed(binding).len(), 1, "{label}");
+                        s.edge_is_on("e", binding, None);
+                        assert_eq!(
+                            s.actual("e")["comment"],
+                            old["current"]["attributes"]["identifier"]
+                        );
+                        assert_eq!(s.actual(binding)["name"], name);
+                        if update_reader {
+                            assert_eq!(s.actual("e")["parent"], "p");
+                        }
+                        assert_eq!(
+                            s.row(binding)["directives"]["provider_instance"],
+                            json!(east.then_some("east"))
+                        );
+                        assert_eq!(s.rows().len(), if unrelated { 3 } else { 2 }, "{label}");
+                        if renamed {
+                            assert!(
+                                !s.rows().iter().any(|row| row["identity"] == "a"),
+                                "{label}"
+                            );
+                        }
+                        let text = s.unchanged(SAVE, 0);
+                        s.saved_deletes_are(&[]);
+                        mentions(&text, &["Plan: 0 to add, 0 to change, 0 to destroy."]);
+                    }
+
+                    s.write(
+                        "main.crn",
+                        current + &resource("e", "e", &format!("comment = 'y' {parent}")),
+                    );
+                    if saved {
+                        s.unchanged(SAVE, 0);
+                        s.saved_deletes_are(&[identifier(&old)]);
+                    }
+                    s.run(if saved { SAVED_APPLY } else { APPLY }, 0);
+                    let delete = format!("delete test.resource.{binding}");
+                    s.mutations_are(&["update test.resource.e", &delete]);
+                    s.before("update test.resource.e", &delete);
+                    assert_eq!(s.actual("e")["comment"], "y");
+                    s.edges_are("e", &[]);
+                    assert!(s.deposed(binding).is_empty(), "{label}");
+                    assert!(
+                        s.json(MOCK)["states"].get(identifier(&old)).is_none(),
+                        "{label}"
+                    );
+                    let rows = s.rows();
+                    let ids: Vec<_> = rows.iter().map(identifier).collect();
+                    assert!(!ids.contains(&identifier(&old)), "{label}: {rows:?}");
+                    s.objects_are(&ids);
+                    let text = s.unchanged(PLAN, 0);
+                    mentions(&text, &["No changes. Infrastructure is up-to-date."]);
+                })
+                .is_err()
+                {
+                    failures.push(label);
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "failing variants:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn a_kept_old_object_on_another_provider_instance_survives_reader_delete_failure() {
+    for destroy in [false, true] {
+        let label = format!("#5020/reader delete failure/destroy={destroy}");
+        let (s, old) = Scenario::kept_on_instance(&label, Some("east"));
+        s.write("unrelated.crn", resource("u", "u", ""));
+        s.run(APPLY, 0);
+        s.mutations_are(&["create test.resource.u"]);
+        s.kept_object_is("a", &old);
+        s.edge_is_on("e", "a", None);
+        assert_eq!(s.row("a")["directives"]["provider_instance"], "east");
+        assert_eq!(
+            s.actual("e")["comment"],
+            old["current"]["attributes"]["identifier"]
+        );
+
+        let args = if destroy {
+            s.run(&["state", "refresh", "."], 0);
+            s.mutations_are(&[]);
+            s.kept_object_is("a", &old);
+            s.edge_is_on("e", "a", None);
+            DESTROY
+        } else {
+            s.write(
+                "main.crn",
+                producer("a", "a2", "k2", "directives { provider = east }"),
+            );
+            APPLY
+        };
+        let text = s.run_env(
+            args,
+            &[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.e")],
+            1,
+        );
+        mentions(
+            &text,
+            &["CARINA_MOCK_DELETE_FAIL_FOR requested delete failure for test.resource.e"],
+        );
+        s.kept_object_is("a", &old);
+        s.edge_is_on("e", "a", None);
+        if !destroy {
+            s.mutations_are(&[]);
+        }
+
+        s.run(args, 0);
+        if destroy {
+            assert!(s.rows().is_empty());
+            s.objects_are(&[]);
+        } else {
+            s.mutations_are(&["delete test.resource.e", "delete test.resource.a"]);
+            s.before("delete test.resource.e", "delete test.resource.a");
+            assert!(s.deposed("a").is_empty());
+            let (a, u) = (s.row("a"), s.row("u"));
+            assert_eq!(s.rows().len(), 2);
+            s.objects_are(&[identifier(&a), identifier(&u)]);
+        }
+    }
+}
+
+#[test]
+fn two_kept_old_objects_on_different_provider_instances_survive_state_writes() {
+    let s = Scenario::new(
+        "#5020/two kept provider instances",
+        &(producer("a", "a", "k1", "") + &reader("e", "a", true)),
+    );
+    s.write(
+        "providers.crn",
+        "provider mock {}\nlet east = provider mock {}\n",
+    );
+    s.run(APPLY, 0);
+    let first = s.row("a");
+    assert!(first["directives"]["provider_instance"].is_null());
+    let e = resource(
+        "e",
+        "e",
+        "comment = 'x' directives { ignore_changes = [comment] }",
+    );
+    // h acquires the east object's value as that object is created.
+    s.write(
+        "main.crn",
+        producer("a", "a2", "k2", "directives { provider = east }") + &e + &reader("h", "a", true),
+    );
+    s.run(APPLY, 0);
+    let second = s.row("a");
+    assert_eq!(second["directives"]["provider_instance"], "east");
+    s.kept_object_is("a", &first);
+    s.edge_is_on("e", "a", None);
+    s.edge_is_on("h", "a", Some("east"));
+    assert_eq!(
+        s.actual("h")["comment"],
+        second["current"]["attributes"]["identifier"]
+    );
+
+    s.write(
+        "main.crn",
+        producer("a", "a3", "k3", "")
+            + &e
+            + &resource(
+                "h",
+                "h",
+                "comment = 'x' directives { ignore_changes = [comment] }",
+            ),
+    );
+    s.run(APPLY, 0);
+    s.kept_object_is("a", &first);
+    s.kept_object_is("a", &second);
+    s.write("unrelated.crn", resource("u", "u", ""));
+    for pass in 1..=2 {
+        s.run(APPLY, 0);
+        s.mutations_are(if pass == 1 {
+            &["create test.resource.u"]
+        } else {
+            &[]
+        });
+        s.kept_object_is("a", &first);
+        s.kept_object_is("a", &second);
+        assert_eq!(s.deposed("a").len(), 2);
+        assert_eq!(s.rows().len(), 4);
+        assert!(s.row("a")["directives"]["provider_instance"].is_null());
+        assert_eq!(s.actual("a")["name"], "a3");
+        s.edge_is_on("e", "a", None);
+        s.edge_is_on("h", "a", Some("east"));
+        assert_eq!(
+            s.actual("e")["comment"],
+            first["current"]["attributes"]["identifier"]
+        );
+        assert_eq!(
+            s.actual("h")["comment"],
+            second["current"]["attributes"]["identifier"]
+        );
+        let text = s.unchanged(SAVE, 0);
+        s.saved_deletes_are(&[]);
+        mentions(&text, &["Plan: 0 to add, 0 to change, 0 to destroy."]);
+    }
 }
 
 #[test]
